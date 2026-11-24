@@ -236,7 +236,11 @@ async function startSocket() {
 
   // Handle inbound messages
   sock.ev.on("messages.upsert", async (m) => {
-    if (m.type !== "notify" || !Array.isArray(m.messages)) {
+    if (!Array.isArray(m.messages)) {
+      return;
+    }
+    // Accept 'notify' (live incoming messages) and 'append' (multi-device messages synced from owner's phone)
+    if (m.type !== "notify" && m.type !== "append") {
       return;
     }
 
@@ -248,6 +252,12 @@ async function startSocket() {
 
         // Skip broadcast messages
         if (remoteJid === "status@broadcast") continue;
+
+        // Drop old historical messages older than 2 minutes to prevent replay on connect/sync
+        const msgTime = Number(msg.messageTimestamp) * 1000 || 0;
+        if (msgTime > 0 && Date.now() - msgTime > 120000) {
+          continue;
+        }
 
         // Anti-self-loop filter: drop echoes of bot-sent messages
         if (msgId && sentMessageIds.has(msgId)) {
@@ -265,11 +275,11 @@ async function startSocket() {
         const isGroup = Boolean(remoteJid?.endsWith("@g.us"));
         const fromMe = Boolean(msg.key?.fromMe);
 
-        // Determine sender identifier
+        // Determine sender identifier (handles Baileys self-group participant fallback)
         const senderRaw = isGroup
-          ? msg.key?.participant || remoteJid
+          ? (fromMe ? (sock?.user?.id || msg.key?.participant || remoteJid) : (msg.key?.participant || remoteJid))
           : fromMe
-          ? sock?.user?.id || remoteJid
+          ? (sock?.user?.id || remoteJid)
           : remoteJid;
 
         const senderResolved = await resolver.resolve(sock, senderRaw);
@@ -288,19 +298,21 @@ async function startSocket() {
           }
         }
 
-        // Unwrap ephemeral / viewOnce wrappers
+        // Unwrap ephemeral / viewOnce / edited wrappers
         let messageContent = msg.message;
         while (
           messageContent?.ephemeralMessage ||
           messageContent?.viewOnceMessage ||
           messageContent?.viewOnceMessageV2 ||
-          messageContent?.documentWithCaptionMessage
+          messageContent?.documentWithCaptionMessage ||
+          messageContent?.editedMessage
         ) {
           messageContent =
             messageContent.ephemeralMessage?.message ||
             messageContent.viewOnceMessage?.message ||
             messageContent.viewOnceMessageV2?.message ||
             messageContent.documentWithCaptionMessage?.message ||
+            messageContent.editedMessage?.message ||
             messageContent;
         }
 
@@ -388,19 +400,10 @@ async function startSocket() {
         }
 
         let ownerDmMatched = false;
-        if (ALLOW_OWNER_DM_DIRECT && !isGroup && isOwner) {
-          if (BOT_MODE === "self") {
-            // In self mode: ONLY trigger directly in the owner's own self-chat ("Message Yourself")
-            const isSelfChat =
-              chatResolved.normalized === senderResolved.normalized ||
-              resolver.isOwner(chatResolved);
-            if (isSelfChat) {
-              ownerDmMatched = true;
-            }
-          } else {
-            // In dedicated mode: any direct DM from owner triggers
-            ownerDmMatched = true;
-          }
+        // In self mode: NEVER auto-trigger on DM self-chat without prefix!
+        // User explicitly wants !agent required even in self-chat.
+        if (ALLOW_OWNER_DM_DIRECT && !isGroup && isOwner && BOT_MODE !== "self") {
+          ownerDmMatched = true;
         }
 
         const triggerMatched = prefixMatched || mentionMatched || ownerDmMatched;
@@ -411,6 +414,17 @@ async function startSocket() {
           : ownerDmMatched
           ? "owner_dm"
           : "none";
+
+        const senderLabel = msg.pushName || senderResolved.pn || senderResolved.normalized;
+        const chatLabel = isGroup ? `Group (${remoteJid})` : `DM (${chatResolved.normalized})`;
+        const textSnippet = text ? (text.length > 70 ? `${text.slice(0, 70)}...` : text) : (mediaInfo ? `[Media: ${mediaInfo.mediaType}]` : "");
+
+        if (triggerMatched) {
+          console.log(`[WA:TRIGGER] 🎯 Trigger (${triggerType}) from "${senderLabel}" in ${chatLabel} | Text: "${textSnippet}"`);
+        } else if (textSnippet.startsWith("!")) {
+          // Log other ! commands so owner can see why they were skipped
+          console.log(`[WA:INBOUND] ⏭️ Non-agent command "${textSnippet}" from "${senderLabel}" in ${chatLabel} -> skipped`);
+        }
 
         // Dispatch incoming message event to parent orchestrator
         if (triggerMatched || (!isOwner && ANALYZE_NON_OWNER)) {

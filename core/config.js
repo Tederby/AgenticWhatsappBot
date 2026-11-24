@@ -24,10 +24,10 @@ export const config = {
   allowMentionTrigger: process.env.ALLOW_MENTION_TRIGGER !== "false",
   allowOwnerDmDirect: process.env.ALLOW_OWNER_DM_DIRECT !== "false",
   analyzeNonOwner: process.env.ANALYZE_NON_OWNER === "true",
-  groupCooldownMs: Number.parseInt(process.env.GROUP_COOLDOWN_MS, 10) || 15000,
-  userCooldownMs: Number.parseInt(process.env.USER_COOLDOWN_MS, 10) || 30000,
-  queueTtlMs: Number.parseInt(process.env.QUEUE_TTL_MS, 10) || 60000,
-  maxQueueSize: Number.parseInt(process.env.MAX_QUEUE_SIZE, 10) || 5,
+  groupCooldownMs: Number.parseInt(process.env.GROUP_COOLDOWN_MS, 10) || 3000,
+  userCooldownMs: Number.parseInt(process.env.USER_COOLDOWN_MS, 10) || 5000,
+  queueTtlMs: Number.parseInt(process.env.QUEUE_TTL_MS, 10) || 120000,
+  maxQueueSize: Number.parseInt(process.env.MAX_QUEUE_SIZE, 10) || 10,
 
   // Pairing parameters
   pairingPhoneNumber: (process.env.PAIRING_PHONE_NUMBER || "").replace(/\D/g, "") || null,

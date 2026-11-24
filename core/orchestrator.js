@@ -409,17 +409,19 @@ async function handleIncomingMessage(msgData) {
     }
   }
 
+  const senderLabel = msgData.senderName || msgData.senderJid;
+  const chatLabel = msgData.isGroup ? `Group (${msgData.remoteJid})` : `DM (${msgData.remoteJid})`;
+
   // Anti-Spam & Concurrency Protections for Groups (non-owners)
   if (msgData.isGroup && !msgData.isOwner) {
     const now = Date.now();
 
-    // 1. Per-User rate limit in groups
+    // 1. Per-User rapid spam throttle (e.g. within 5 seconds)
     const userLast = userLastRequestTime.get(msgData.senderJid) || 0;
     if (now - userLast < config.userCooldownMs) {
+      const waitSec = Math.ceil((config.userCooldownMs - (now - userLast)) / 1000);
       console.warn(
-        `[orchestrator] Spam throttle: User ${msgData.senderJid} in group ${msgData.remoteJid} is on cooldown (${Math.ceil(
-          (config.userCooldownMs - (now - userLast)) / 1000
-        )}s remaining)`
+        `[WA:THROTTLE] ⏱️ Rapid spam throttle: User "${senderLabel}" in ${chatLabel} is on cooldown (${waitSec}s remaining)`
       );
       sendWaAction("send_reaction", {
         to: msgData.remoteJid,
@@ -430,42 +432,27 @@ async function handleIncomingMessage(msgData) {
       return;
     }
 
-    // 2. Group cooldown between agent responses
-    const groupLast = groupLastResponseTime.get(msgData.remoteJid) || 0;
-    if (now - groupLast < config.groupCooldownMs) {
+    // 2. Global queue capacity check
+    if (messageQueue.length >= config.maxQueueSize) {
       console.warn(
-        `[orchestrator] Group cooldown: Group ${msgData.remoteJid} is on cooldown (${Math.ceil(
-          (config.groupCooldownMs - (now - groupLast)) / 1000
-        )}s remaining)`
+        `[WA:QUEUE] 🚫 Global queue full (${messageQueue.length}/${config.maxQueueSize}). Dropping message from "${senderLabel}"`
       );
       sendWaAction("send_reaction", {
         to: msgData.remoteJid,
         key: msgData.key,
         messageId: msgData.id,
-        emoji: "⏱️"
+        emoji: "🚫"
       }).catch(() => {});
       return;
     }
 
-    // 3. Concurrency Lock: Max 1 active in-flight request per group
-    if (activeGroupRequests.has(msgData.remoteJid)) {
-      console.warn(
-        `[orchestrator] Concurrency drop: Group ${msgData.remoteJid} already has an active agent turn running`
-      );
-      sendWaAction("send_reaction", {
-        to: msgData.remoteJid,
-        key: msgData.key,
-        messageId: msgData.id,
-        emoji: "⏳"
-      }).catch(() => {});
-      return;
-    }
-
-    // 4. Deduplicate / Replace queued message for the same group (keep latest)
-    const existingIdx = messageQueue.findIndex((m) => m.remoteJid === msgData.remoteJid);
+    // 3. User message deduplication in queue (if user already has a pending message in queue, replace with latest)
+    const existingIdx = messageQueue.findIndex(
+      (m) => m.remoteJid === msgData.remoteJid && m.senderJid === msgData.senderJid
+    );
     if (existingIdx !== -1) {
-      console.warn(
-        `[orchestrator] Group ${msgData.remoteJid} already has a queued message. Replacing with latest command.`
+      console.log(
+        `[WA:QUEUE] 🔄 User "${senderLabel}" updated their queued command in ${chatLabel}`
       );
       messageQueue[existingIdx] = msgData;
       sendWaAction("send_reaction", {
@@ -477,25 +464,14 @@ async function handleIncomingMessage(msgData) {
       return;
     }
 
-    // 5. Global queue capacity check
-    if (messageQueue.length >= config.maxQueueSize) {
-      console.warn(
-        `[orchestrator] Global queue full (${messageQueue.length}/${config.maxQueueSize}). Dropping message from ${msgData.senderJid}`
-      );
-      sendWaAction("send_reaction", {
-        to: msgData.remoteJid,
-        key: msgData.key,
-        messageId: msgData.id,
-        emoji: "🚫"
-      }).catch(() => {});
-      return;
-    }
-
     userLastRequestTime.set(msgData.senderJid, now);
   }
 
   // Queue incoming message
   messageQueue.push(msgData);
+  console.log(
+    `[WA:QUEUE] 📥 Enqueued message from "${senderLabel}" in ${chatLabel} | Queue size: ${messageQueue.length}`
+  );
   processQueue();
 }
 
@@ -523,7 +499,7 @@ async function processQueue() {
   const now = Date.now();
   if (msgData.timestamp && now - msgData.timestamp > config.queueTtlMs) {
     console.warn(
-      `[orchestrator] Stale message expired (${Math.round((now - msgData.timestamp) / 1000)}s old) from ${msgData.senderJid}`
+      `[WA:QUEUE] ⏱️ Stale message expired (${Math.round((now - msgData.timestamp) / 1000)}s old) from ${msgData.senderJid}`
     );
     sendWaAction("send_reaction", {
       to: msgData.remoteJid,
@@ -543,6 +519,14 @@ async function processQueue() {
     activeGroupRequests.add(msgData.remoteJid);
   }
 
+  const senderLabel = msgData.senderName || msgData.senderJid;
+  const chatLabel = msgData.isGroup ? `Group (${msgData.remoteJid})` : `DM (${msgData.remoteJid})`;
+  const promptSnippet = (msgData.promptText || msgData.text || "").replace(/\n/g, " ").slice(0, 80);
+
+  console.log(`\n----------------------------------------------------------------`);
+  console.log(`[WA:DISPATCH] 🚀 Starting turn for "${senderLabel}" in ${chatLabel}`);
+  console.log(`[WA:DISPATCH] 📝 Prompt: "${promptSnippet}"`);
+
   // Instant Feedback: React with hourglass ⏳ to confirm Agentic AI is working on this turn
   sendWaAction("send_reaction", {
     to: msgData.remoteJid,
@@ -558,7 +542,7 @@ async function processQueue() {
     const dispatcherPrompt = buildDispatcherPrompt(msgData);
 
     console.log(
-      `[orchestrator] Running Tier 1 Dispatcher for ${msgData.isOwner ? "Owner" : "User"} in ${msgData.remoteJid} (Turn ${session.turnCount + 1}/${config.maxSessionTurns}, Model: ${config.dispatcherModel})...`
+      `[TIER-1:DISPATCHER] ⚡ Dispatcher started (Model: ${config.dispatcherModel}, Effort: ${config.dispatcherEffort}, Turn ${session.turnCount + 1}/${config.maxSessionTurns})...`
     );
 
     // =========================================================================
@@ -608,17 +592,23 @@ async function processQueue() {
     let workerOutputSnippet = "";
     if (deepWorkerTask) {
       console.log(
-        `[orchestrator] Invoking Tier 2 Deep Worker Specialist (Model: ${config.workerModel}, Effort: ${config.workerEffort})...`
+        `[TIER-1:DISPATCHER] 📋 Delegating task to Tier 2 Worker: "${deepWorkerTask.replace(/\n/g, " ").slice(0, 80)}..."`
+      );
+      console.log(
+        `[TIER-2:WORKER] 🛠️ Invoking deep sandbox specialist (Model: ${config.workerModel}, Effort: ${config.workerEffort})...`
       );
       workerRepliedDuringTurn = false; // Reset to track worker's tool deliveries
 
+      const turnStart = Date.now();
       const workerPrompt = buildWorkerPrompt(msgData, deepWorkerTask);
       const workerRes = await runWorkerAgy({
         prompt: workerPrompt,
         signal: currentWorkerAbortController.signal
       });
 
+      const elapsed = ((Date.now() - turnStart) / 1000).toFixed(1);
       turnSucceeded = Boolean(workerRes?.ok);
+      console.log(`[TIER-2:WORKER] 🏁 Execution completed in ${elapsed}s (Status: ${turnSucceeded ? "OK" : "FAILED"})`);
       workerOutputSnippet = (workerRes?.stdout || "").slice(0, 300);
 
       // Token & Disk Hygiene: Ephemeral Worker session brain cleanup
@@ -636,13 +626,16 @@ async function processQueue() {
           .slice(0, 3000);
 
         if (cleanStdout) {
-          console.log(`[orchestrator] Sending Worker stdout output to ${msgData.remoteJid}...`);
-          await sendWaAction("send_message", { to: msgData.remoteJid, text: cleanStdout }).catch(() => {});
+          console.log(`[WA:OUTBOUND] 📤 Sending Worker reply to ${msgData.remoteJid} (${cleanStdout.length} chars)...`);
+          await sendWaAction("send_message", { to: msgData.remoteJid, text: cleanStdout }).catch((err) => {
+            console.error(`[WA:OUTBOUND] ❌ Failed to send Worker reply:`, err.message);
+          });
         }
       }
     } else {
       // Tier 1 answered directly without requiring Tier 2
       turnSucceeded = Boolean(dispatcherRes?.ok);
+      console.log(`[TIER-1:DISPATCHER] 💬 Resolved directly by Dispatcher (Status: ${turnSucceeded ? "OK" : "FAILED"}).`);
       workerOutputSnippet = (dispatcherRes?.stdout || "").slice(0, 300);
 
       // Fallback: If Dispatcher didn't call wa_send_message, send its stdout
@@ -653,8 +646,10 @@ async function processQueue() {
           .slice(0, 1500);
 
         if (cleanStdout) {
-          console.log(`[orchestrator] Sending Dispatcher stdout reply to ${msgData.remoteJid}...`);
-          await sendWaAction("send_message", { to: msgData.remoteJid, text: cleanStdout }).catch(() => {});
+          console.log(`[WA:OUTBOUND] 📤 Sending Dispatcher reply to ${msgData.remoteJid} (${cleanStdout.length} chars)...`);
+          await sendWaAction("send_message", { to: msgData.remoteJid, text: cleanStdout }).catch((err) => {
+            console.error(`[WA:OUTBOUND] ❌ Failed to send Dispatcher reply:`, err.message);
+          });
         }
       }
     }
@@ -677,7 +672,7 @@ async function processQueue() {
     // =========================================================================
     if (session.turnCount >= config.maxSessionTurns) {
       console.log(
-        `[orchestrator] Chat session ${msgData.remoteJid} reached max turns (${config.maxSessionTurns}). Rotating session and scheduling compaction.`
+        `[TIER-3:SUPERVISOR] 🔄 Chat session ${msgData.remoteJid} reached max turns (${config.maxSessionTurns}). Scheduling compaction.`
       );
       if (session.sessionId && config.cleanupAgyHistory) {
         deleteAgySessionBrain(session.sessionId);
@@ -687,7 +682,7 @@ async function processQueue() {
       pendingCompaction = true;
     }
   } catch (err) {
-    console.error("[orchestrator] Error processing queue message:", err);
+    console.error("[WA:ERROR] ❌ Error processing queue message:", err.message);
     turnSucceeded = false;
   } finally {
     currentWorkerAbortController = null;
@@ -697,11 +692,14 @@ async function processQueue() {
     }
 
     // Feedback completion: React with checkmark ✅ on success or ❌ on failure
+    const reactionEmoji = turnSucceeded ? "✅" : "❌";
+    console.log(`[WA:FEEDBACK] ${reactionEmoji} Reacted on message ${msgData.id}`);
+    console.log(`----------------------------------------------------------------\n`);
     sendWaAction("send_reaction", {
       to: msgData.remoteJid,
       key: msgData.key,
       messageId: msgData.id,
-      emoji: turnSucceeded ? "✅" : "❌"
+      emoji: reactionEmoji
     }).catch(() => {});
 
     if (orchestratorState !== "STOPPED_LOGGED_OUT") {
