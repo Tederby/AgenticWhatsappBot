@@ -34,6 +34,8 @@ export const config = {
 
   // CLI & Agent execution parameters (uses existing CLI auth directly)
   agyBin: process.env.AGY_BIN || "agy",
+  agyModel: process.env.AGY_MODEL || "gemini-3.8-flash-medium",
+  agyEffort: process.env.AGY_EFFORT || "medium",
   maxSessionTurns: Number.parseInt(process.env.MAX_SESSION_TURNS, 10) || 10,
   idlePurgeMs: Number.parseInt(process.env.IDLE_PURGE_MS, 10) || 600000,
   overviewMaxChars: Number.parseInt(process.env.OVERVIEW_MAX_CHARS, 10) || 2000,

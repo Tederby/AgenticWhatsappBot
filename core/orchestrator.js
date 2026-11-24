@@ -36,12 +36,39 @@ let orchestratorState = "IDLE"; // "IDLE" | "BUSY" | "COMPACTING" | "STOPPED_LOG
 let pendingCompaction = false;
 let messageQueue = [];
 
-// Session tracking
-let hasActiveOwnerSession = false;
-let activeOwnerSessionId = null;
-let ownerTurnCount = 0;
-let ownerSessionLog = [];
-let idlePurgeTimer = null;
+// Per-Chat Session Management (independent sessions for each DM and Group)
+const chatSessions = new Map(); // chatJid -> { chatJid, sessionId, turnCount, lastActive, sessionLog, idleTimer }
+
+function getOrCreateSession(chatJid) {
+  let session = chatSessions.get(chatJid);
+  if (!session) {
+    session = {
+      chatJid,
+      sessionId: null,
+      turnCount: 0,
+      lastActive: Date.now(),
+      sessionLog: [],
+      idleTimer: null
+    };
+    chatSessions.set(chatJid, session);
+  }
+  return session;
+}
+
+function resetSessionIdleTimer(chatJid) {
+  const session = chatSessions.get(chatJid);
+  if (!session) return;
+  if (session.idleTimer) clearTimeout(session.idleTimer);
+  session.idleTimer = setTimeout(() => {
+    console.log(`[orchestrator] Idle session expired for ${chatJid} (${config.idlePurgeMs}ms). Purging session.`);
+    session.sessionId = null;
+    session.turnCount = 0;
+    session.sessionLog = [];
+    chatSessions.delete(chatJid);
+  }, config.idlePurgeMs);
+  if (session.idleTimer.unref) session.idleTimer.unref();
+}
+
 let currentWorkerAbortController = null;
 let workerRepliedDuringTurn = false;
 
@@ -110,10 +137,9 @@ function startInternalBridge() {
           botLid,
           orchestratorState,
           uptimeSeconds: Math.floor((Date.now() - startTime) / 1000),
-          ownerTurnCount,
+          activeSessionsCount: chatSessions.size,
           maxSessionTurns: config.maxSessionTurns,
-          queueLength: messageQueue.length,
-          hasActiveSession: hasActiveOwnerSession
+          queueLength: messageQueue.length
         })
       );
     }
@@ -339,7 +365,7 @@ async function handleIncomingMessage(msgData) {
 - Socket: ${waStatus} (${config.botMode} mode)
 - Orchestrator: ${orchestratorState}
 - Uptime: ${uptimeMin}m
-- Owner Session: ${hasActiveOwnerSession ? "Active" : "None"} (Turn ${ownerTurnCount}/${config.maxSessionTurns})
+- Active Chat Sessions: ${chatSessions.size}
 - Pending Compaction: ${pendingCompaction}
 - Queue Length: ${messageQueue.length}`;
       await sendWaAction("send_message", { to: remoteJid, text: reply }).catch(() => {});
@@ -521,66 +547,52 @@ async function processQueue() {
   let turnSucceeded = false;
 
   try {
-    let payloadFilePath = null;
+    const session = getOrCreateSession(msgData.remoteJid);
+    const prompt = buildWorkerPrompt(msgData);
 
-    if (!msgData.isOwner) {
-      // Non-owner: quarantine payload to sandbox/payloads/
-      const safeId = `payload_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      payloadFilePath = path.join(config.payloadsDir, `${safeId}.json`);
-      fs.writeFileSync(payloadFilePath, JSON.stringify(msgData, null, 2), "utf-8");
+    console.log(
+      `[orchestrator] Running Worker agy for ${msgData.isOwner ? "Owner" : "User"} in ${msgData.remoteJid} (Turn ${session.turnCount + 1}/${config.maxSessionTurns}, Session: ${session.sessionId || "new"})...`
+    );
 
-      const prompt = buildWorkerPrompt(msgData, { payloadFilePath });
-      console.log(`[orchestrator] Running stateless 1-shot Worker for untrusted non-owner payload: ${safeId}`);
+    const workerRes = await runWorkerAgy({
+      prompt,
+      continueSession: Boolean(session.sessionId),
+      sessionId: session.sessionId,
+      project: "whatsapp-bot",
+      signal: currentWorkerAbortController.signal
+    });
 
-      // Stateless 1-shot execution: never reuse session or update overview
-      const nonOwnerRes = await runWorkerAgy({
-        prompt,
-        continueSession: false,
-        sessionId: null,
-        signal: currentWorkerAbortController.signal
-      });
-      turnSucceeded = Boolean(nonOwnerRes?.ok);
-    } else {
-      // Owner turn
-      const prompt = buildWorkerPrompt(msgData);
-      console.log(`[orchestrator] Running Worker agy for owner (Turn ${ownerTurnCount + 1}/${config.maxSessionTurns})...`);
+    turnSucceeded = Boolean(workerRes?.ok);
+    if (workerRes.sessionId) {
+      session.sessionId = workerRes.sessionId;
+    }
+    session.turnCount++;
+    session.lastActive = Date.now();
 
-      const workerRes = await runWorkerAgy({
-        prompt,
-        continueSession: hasActiveOwnerSession,
-        sessionId: activeOwnerSessionId,
-        signal: currentWorkerAbortController.signal
-      });
+    session.sessionLog.push({
+      turn: session.turnCount,
+      sender: msgData.senderName || msgData.senderJid,
+      prompt: msgData.promptText || msgData.text,
+      replySnippet: (workerRes.stdout || "").slice(0, 300)
+    });
 
-      turnSucceeded = Boolean(workerRes?.ok);
-      hasActiveOwnerSession = true;
-      if (workerRes.sessionId) {
-        activeOwnerSessionId = workerRes.sessionId;
-      }
-      ownerTurnCount++;
+    // Safety fallback: if worker did not call wa_send_message or wa_send_media, send stdout snippet
+    if (workerRes.ok && !workerRepliedDuringTurn && workerRes.stdout && workerRes.stdout.trim().length > 0) {
+      const fallbackText = workerRes.stdout.trim().slice(0, 1500);
+      console.log(`[orchestrator] Sending stdout fallback reply to ${msgData.remoteJid}...`);
+      await sendWaAction("send_message", { to: msgData.remoteJid, text: fallbackText }).catch(() => {});
+    }
 
-      // Append concise turn summary for compaction
-      ownerSessionLog.push({
-        turn: ownerTurnCount,
-        prompt: msgData.promptText || msgData.text,
-        replySnippet: (workerRes.stdout || "").slice(0, 300)
-      });
+    // Reset idle timer for this specific chat
+    resetSessionIdleTimer(msgData.remoteJid);
 
-      // Safety fallback: if worker did not call wa_send_message, send stdout snippet
-      if (workerRes.ok && !workerRepliedDuringTurn && workerRes.stdout && workerRes.stdout.trim().length > 0) {
-        const fallbackText = workerRes.stdout.trim().slice(0, 1000);
-        console.log("[orchestrator] Sending stdout fallback reply to owner...");
-        await sendWaAction("send_message", { to: msgData.remoteJid, text: fallbackText }).catch(() => {});
-      }
-
-      // Reset idle purge timer
-      resetIdlePurgeTimer();
-
-      // Check turn count limit
-      if (ownerTurnCount >= config.maxSessionTurns) {
-        console.log(`[orchestrator] Session reached max turns (${config.maxSessionTurns}). Scheduling compaction.`);
-        pendingCompaction = true;
-      }
+    // Max turns check for this chat: rotate to fresh session
+    if (session.turnCount >= config.maxSessionTurns) {
+      console.log(
+        `[orchestrator] Chat session ${msgData.remoteJid} reached max turns (${config.maxSessionTurns}). Rotating to fresh session.`
+      );
+      session.sessionId = null;
+      session.turnCount = 0;
     }
   } catch (err) {
     console.error("[orchestrator] Error processing queue message:", err);
@@ -609,37 +621,28 @@ async function processQueue() {
 }
 
 // -----------------------------------------------------------------------------
-// Compaction & Session Purge
+// Supervisor Compaction & Session Purge
 // -----------------------------------------------------------------------------
-function resetIdlePurgeTimer() {
-  if (idlePurgeTimer) clearTimeout(idlePurgeTimer);
-  idlePurgeTimer = setTimeout(() => {
-    if (ownerTurnCount > 0) {
-      console.log(`[orchestrator] Idle timer expired (${config.idlePurgeMs}ms). Scheduling compaction.`);
-      pendingCompaction = true;
-      if (orchestratorState === "IDLE") {
-        runCompactionAndPurge();
-      }
-    }
-  }, config.idlePurgeMs);
-  if (idlePurgeTimer.unref) idlePurgeTimer.unref();
-}
-
 async function runCompactionAndPurge() {
   if (orchestratorState === "COMPACTING" || orchestratorState === "STOPPED_LOGGED_OUT") {
     return;
   }
 
   orchestratorState = "COMPACTING";
-  if (idlePurgeTimer) clearTimeout(idlePurgeTimer);
+  console.log("[orchestrator] Starting Supervisor compaction cycle...");
 
-  console.log("[orchestrator] Starting compaction cycle...");
+  const allLogs = [];
+  for (const [jid, s] of chatSessions.entries()) {
+    if (s.sessionLog.length > 0) {
+      allLogs.push({ chatJid: jid, turns: s.sessionLog });
+    }
+  }
 
   const handoffFile = path.join(config.rootDir, `temp_handoff_${Date.now()}.json`);
   fs.writeFileSync(
     handoffFile,
     JSON.stringify({
-      sessionLog: ownerSessionLog,
+      sessionLog: allLogs,
       timestamp: Date.now()
     }),
     "utf-8"
@@ -652,13 +655,16 @@ async function runCompactionAndPurge() {
     });
 
     compactorChild.on("close", (code) => {
-      console.log(`[orchestrator] Compactor finished with code ${code}. Purging Worker session.`);
+      console.log(`[orchestrator] Compactor finished with code ${code}. Purging active chat sessions.`);
 
-      // Purge Worker session state
-      hasActiveOwnerSession = false;
-      activeOwnerSessionId = null;
-      ownerTurnCount = 0;
-      ownerSessionLog = [];
+      // Purge all chat sessions
+      for (const [jid, s] of chatSessions.entries()) {
+        if (s.idleTimer) clearTimeout(s.idleTimer);
+        s.sessionId = null;
+        s.turnCount = 0;
+        s.sessionLog = [];
+      }
+      chatSessions.clear();
       pendingCompaction = false;
 
       if (orchestratorState !== "STOPPED_LOGGED_OUT") {
@@ -678,9 +684,10 @@ function gracefulShutdown(signal) {
   if (currentWorkerAbortController) {
     currentWorkerAbortController.abort();
   }
-  if (idlePurgeTimer) {
-    clearTimeout(idlePurgeTimer);
+  for (const [, s] of chatSessions.entries()) {
+    if (s.idleTimer) clearTimeout(s.idleTimer);
   }
+  chatSessions.clear();
   try {
     bridgeServer.close();
   } catch {}
