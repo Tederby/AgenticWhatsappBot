@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "whatsapp": {
+      "command": "node",
+      "args": ["core/wa-mcp-server.js"]
+    }
+  }
+}

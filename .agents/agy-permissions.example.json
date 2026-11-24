@@ -1,0 +1,51 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp(whatsapp/wa_status)",
+      "mcp(whatsapp/wa_send_message)",
+      "mcp(whatsapp/wa_send_media)",
+      "mcp(whatsapp/wa_read_logs)",
+      "mcp(whatsapp/wa_get_media)",
+      "read_file",
+      "edit_file:whatsapp/**",
+      "edit_file:sandbox/**",
+      "write_file:whatsapp/**",
+      "write_file:sandbox/**",
+      "bash:node --check *",
+      "bash:git status*",
+      "bash:git diff*",
+      "bash:git log*",
+      "bash:git branch*",
+      "bash:git checkout*",
+      "bash:git add whatsapp/*",
+      "bash:git add sandbox/*",
+      "bash:git commit*",
+      "bash:git clone*",
+      "bash:git push origin agent/*"
+    ],
+    "deny": [
+      "edit_file:core/**",
+      "edit_file:auth_info/**",
+      "edit_file:.env*",
+      "edit_file:AGENTS.md",
+      "edit_file:.agents/**",
+      "edit_file:docs/**",
+      "edit_file:overview.md",
+      "write_file:core/**",
+      "write_file:auth_info/**",
+      "write_file:.env*",
+      "write_file:AGENTS.md",
+      "write_file:.agents/**",
+      "write_file:docs/**",
+      "write_file:overview.md",
+      "read_file:.env*",
+      "read_file:auth_info/**",
+      "bash:rm -rf*",
+      "bash:git push --force*",
+      "bash:git push -f*",
+      "bash:git clean -fdx*",
+      "bash:git push origin main*",
+      "bash:git push origin master*"
+    ]
+  }
+}

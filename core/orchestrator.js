@@ -1,0 +1,540 @@
+#!/usr/bin/env node
+/**
+ * AgenticWhatsappBot - Master Orchestrator Process
+ *
+ * Coordinates the Baileys child socket process, Worker agy sessions,
+ * internal HTTP bridge, anti-race state locks, and Supervisor compaction.
+ */
+
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fork } from "node:child_process";
+import config from "./config.js";
+import { runWorkerAgy, buildWorkerPrompt } from "./agy-runner.js";
+
+// Ensure required directories and runtime files exist
+function bootstrapWorkspace() {
+  const dirs = [config.authDir, config.sandboxDir, config.payloadsDir, config.tempMediaDir, config.logsDir];
+  for (const dir of dirs) {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+  }
+  if (!fs.existsSync(config.overviewPath) && fs.existsSync(config.overviewTemplatePath)) {
+    fs.copyFileSync(config.overviewTemplatePath, config.overviewPath);
+    console.log("[orchestrator] Bootstrapped overview.md from template.");
+  }
+}
+
+bootstrapWorkspace();
+
+// -----------------------------------------------------------------------------
+// State Machine & Anti-Race Locks
+// -----------------------------------------------------------------------------
+let orchestratorState = "IDLE"; // "IDLE" | "BUSY" | "COMPACTING" | "STOPPED_LOGGED_OUT"
+let pendingCompaction = false;
+let messageQueue = [];
+
+// Session tracking
+let hasActiveOwnerSession = false;
+let activeOwnerSessionId = null;
+let ownerTurnCount = 0;
+let ownerSessionLog = [];
+let idlePurgeTimer = null;
+let currentWorkerAbortController = null;
+let workerRepliedDuringTurn = false;
+
+// WhatsApp process state
+let waChild = null;
+let waStatus = "disconnected";
+let botJid = null;
+let botLid = null;
+let consecutiveCrashes = 0;
+let lastCrashTime = 0;
+let isRestartingWa = false;
+const startTime = Date.now();
+
+// Pending IPC action promises (requestId -> { resolve, reject, timer })
+const pendingActions = new Map();
+
+// Helper to send action to Baileys child with timeout
+function sendWaAction(type, payload, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    if (!waChild || !waChild.connected) {
+      return reject(new Error("WhatsApp socket child process is offline"));
+    }
+    const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const timer = setTimeout(() => {
+      pendingActions.delete(requestId);
+      reject(new Error(`Action timeout (${timeoutMs}ms) waiting for WhatsApp response`));
+    }, timeoutMs);
+
+    pendingActions.set(requestId, { resolve, reject, timer });
+    try {
+      waChild.send({ type, payload: { ...payload, requestId } });
+    } catch (err) {
+      clearTimeout(timer);
+      pendingActions.delete(requestId);
+      reject(err);
+    }
+  });
+}
+
+// -----------------------------------------------------------------------------
+// Localhost-Only HTTP Internal Bridge
+// -----------------------------------------------------------------------------
+function startInternalBridge() {
+  const server = http.createServer(async (req, res) => {
+    const remoteIp = req.socket.remoteAddress;
+    // Strict loopback check
+    if (remoteIp !== "127.0.0.1" && remoteIp !== "::1" && remoteIp !== "::ffff:127.0.0.1") {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "Access Denied: Localhost only" }));
+    }
+
+    const { method, url } = req;
+
+    if (method === "GET" && url === "/status") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify({
+          status: waStatus,
+          botMode: config.botMode,
+          botJid,
+          botLid,
+          orchestratorState,
+          uptimeSeconds: Math.floor((Date.now() - startTime) / 1000),
+          ownerTurnCount,
+          maxSessionTurns: config.maxSessionTurns,
+          queueLength: messageQueue.length,
+          hasActiveSession: hasActiveOwnerSession
+        })
+      );
+    }
+
+    if (method === "POST" && (url === "/send-message" || url === "/send-media")) {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", async () => {
+        try {
+          const parsed = JSON.parse(body);
+
+          if (url === "/send-message") {
+            const { to, text, quoteMessageId } = parsed;
+            if (!to || !text) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              return res.end(JSON.stringify({ error: "Missing required fields: to, text" }));
+            }
+
+            workerRepliedDuringTurn = true;
+            const result = await sendWaAction("send_message", { to, text, quoteMessageId });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify(result));
+          }
+
+          if (url === "/send-media") {
+            const { to, filePath, caption } = parsed;
+            if (!to || !filePath) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              return res.end(JSON.stringify({ error: "Missing required fields: to, filePath" }));
+            }
+
+            // Path security check
+            const resolvedPath = path.isAbsolute(filePath) ? filePath : path.resolve(config.rootDir, filePath);
+            const inSandbox = resolvedPath.startsWith(config.sandboxDir);
+            const inTempMedia = resolvedPath.startsWith(config.tempMediaDir);
+
+            if (!inSandbox && !inTempMedia) {
+              res.writeHead(403, { "Content-Type": "application/json" });
+              return res.end(
+                JSON.stringify({
+                  error: "Security violation: Media must reside in sandbox/ or temp/media/"
+                })
+              );
+            }
+
+            workerRepliedDuringTurn = true;
+            const result = await sendWaAction("send_media", { to, filePath: resolvedPath, caption });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify(result));
+          }
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ error: err.message }));
+        }
+      });
+      return;
+    }
+
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "Not found" }));
+  });
+
+  server.listen(config.internalBridgePort, "127.0.0.1", () => {
+    console.log(`[orchestrator] Internal bridge active on 127.0.0.1:${config.internalBridgePort}`);
+  });
+
+  return server;
+}
+
+const bridgeServer = startInternalBridge();
+
+// -----------------------------------------------------------------------------
+// WhatsApp Child Process Management
+// -----------------------------------------------------------------------------
+function forkWhatsAppProcess() {
+  console.log("[orchestrator] Forking WhatsApp Baileys child process...");
+  isRestartingWa = false;
+
+  waChild = fork(config.whatsappEntryPath, [], {
+    cwd: config.rootDir,
+    env: process.env,
+    stdio: ["inherit", "inherit", "inherit", "ipc"]
+  });
+
+  waChild.on("message", (msg) => {
+    if (!msg || typeof msg !== "object") return;
+    const { type, payload } = msg;
+
+    if (type === "status") {
+      waStatus = payload?.status || "unknown";
+      if (payload?.botJid) botJid = payload.botJid;
+      if (payload?.botLid) botLid = payload.botLid;
+
+      if (waStatus === "connected") {
+        consecutiveCrashes = 0;
+      }
+
+      if (waStatus === "logged_out") {
+        handleLoggedOutHardStop();
+      }
+    }
+
+    if (type === "action_result") {
+      const { requestId, ok, messageId, error } = payload || {};
+      const pending = pendingActions.get(requestId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        pendingActions.delete(requestId);
+        if (ok) pending.resolve({ ok: true, messageId });
+        else pending.reject(new Error(error || "Unknown action failure"));
+      }
+    }
+
+    if (type === "incoming_message") {
+      handleIncomingMessage(payload);
+    }
+
+    if (type === "error") {
+      console.error("[orchestrator] WhatsApp child reported error:", payload?.message);
+    }
+  });
+
+  waChild.on("exit", (code, signal) => {
+    console.warn(`[orchestrator] WhatsApp child exited with code ${code}, signal ${signal}`);
+
+    // Resolve any remaining pending actions with error
+    for (const [id, pending] of pendingActions.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("WhatsApp process terminated unexpectedly"));
+    }
+    pendingActions.clear();
+
+    if (code === 42) {
+      handleLoggedOutHardStop();
+      return;
+    }
+
+    if (orchestratorState === "STOPPED_LOGGED_OUT" || isRestartingWa) {
+      return;
+    }
+
+    // Unexpected crash watchdog
+    const now = Date.now();
+    if (now - lastCrashTime < 120000) {
+      consecutiveCrashes++;
+    } else {
+      consecutiveCrashes = 1;
+    }
+    lastCrashTime = now;
+
+    if (consecutiveCrashes < 3) {
+      console.log(`[orchestrator] Re-forking WhatsApp process in 3s (attempt ${consecutiveCrashes}/3)...`);
+      setTimeout(forkWhatsAppProcess, 3000);
+    } else {
+      console.error("[orchestrator] CRITICAL: 3 consecutive crashes in 2 minutes.");
+      if (config.autoRollbackOnCrash) {
+        console.log("[orchestrator] Triggering emergency compactor recovery...");
+        fork(config.compactorPath, ["--mode", "recover"], { cwd: config.rootDir });
+      }
+      console.error("[orchestrator] WhatsApp child auto-restart halted. Inspect logs/ and check syntax.");
+    }
+  });
+}
+
+function handleLoggedOutHardStop() {
+  orchestratorState = "STOPPED_LOGGED_OUT";
+  console.error("\n=======================================================");
+  console.error("[orchestrator] FATAL: WhatsApp DisconnectReason.loggedOut (401)");
+  console.error("Credentials revoked. Halting automated execution.");
+  console.error("MANUAL ACTION REQUIRED: Run 'node whatsapp/index.js' to pair via Pairing Code.");
+  console.error("=======================================================\n");
+
+  if (currentWorkerAbortController) {
+    currentWorkerAbortController.abort();
+  }
+  if (idlePurgeTimer) {
+    clearTimeout(idlePurgeTimer);
+  }
+  try {
+    bridgeServer.close();
+  } catch {}
+  process.exit(0);
+}
+
+// -----------------------------------------------------------------------------
+// Message Routing & Built-in Commands
+// -----------------------------------------------------------------------------
+async function handleIncomingMessage(msgData) {
+  if (orchestratorState === "STOPPED_LOGGED_OUT") return;
+
+  const { isOwner, text, remoteJid } = msgData;
+  const trimmed = (text || "").trim();
+
+  // Built-in owner commands (instant execution, bypass Worker agy)
+  if (isOwner && trimmed.startsWith("!")) {
+    const cmd = trimmed.toLowerCase();
+
+    if (cmd === "!status") {
+      const uptimeMin = Math.floor((Date.now() - startTime) / 60000);
+      const reply = `[Agentic WhatsApp Bot Status]
+- Socket: ${waStatus} (${config.botMode} mode)
+- Orchestrator: ${orchestratorState}
+- Uptime: ${uptimeMin}m
+- Owner Session: ${hasActiveOwnerSession ? "Active" : "None"} (Turn ${ownerTurnCount}/${config.maxSessionTurns})
+- Pending Compaction: ${pendingCompaction}
+- Queue Length: ${messageQueue.length}`;
+      await sendWaAction("send_message", { to: remoteJid, text: reply }).catch(() => {});
+      return;
+    }
+
+    if (cmd === "!restart-wa") {
+      await sendWaAction("send_message", { to: remoteJid, text: "[System] Restarting WhatsApp socket..." }).catch(() => {});
+      isRestartingWa = true;
+      try {
+        waChild?.send({ type: "shutdown" });
+      } catch {}
+      setTimeout(forkWhatsAppProcess, 2000);
+      return;
+    }
+
+    if (cmd === "!purge") {
+      await sendWaAction("send_message", { to: remoteJid, text: "[System] Compaction & session purge scheduled." }).catch(() => {});
+      pendingCompaction = true;
+      if (orchestratorState === "IDLE") {
+        runCompactionAndPurge();
+      }
+      return;
+    }
+
+    if (cmd === "!abort") {
+      if (currentWorkerAbortController) {
+        currentWorkerAbortController.abort();
+        await sendWaAction("send_message", { to: remoteJid, text: "[System] Worker execution aborted." }).catch(() => {});
+      } else {
+        await sendWaAction("send_message", { to: remoteJid, text: "[System] No active Worker execution to abort." }).catch(() => {});
+      }
+      return;
+    }
+  }
+
+  // Queue incoming message
+  messageQueue.push(msgData);
+  processQueue();
+}
+
+// -----------------------------------------------------------------------------
+// Two-Way Anti-Race Queue Processor
+// -----------------------------------------------------------------------------
+async function processQueue() {
+  if (orchestratorState !== "IDLE") {
+    return;
+  }
+
+  // Two-way lock guarantee: Run pending compaction BEFORE processing new messages
+  if (pendingCompaction) {
+    await runCompactionAndPurge();
+    return;
+  }
+
+  if (messageQueue.length === 0) {
+    return;
+  }
+
+  const msgData = messageQueue.shift();
+  orchestratorState = "BUSY";
+  workerRepliedDuringTurn = false;
+  currentWorkerAbortController = new AbortController();
+
+  try {
+    let payloadFilePath = null;
+
+    if (!msgData.isOwner) {
+      // Non-owner: quarantine payload to sandbox/payloads/
+      const safeId = `payload_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      payloadFilePath = path.join(config.payloadsDir, `${safeId}.json`);
+      fs.writeFileSync(payloadFilePath, JSON.stringify(msgData, null, 2), "utf-8");
+
+      const prompt = buildWorkerPrompt(msgData, { payloadFilePath });
+      console.log(`[orchestrator] Running stateless 1-shot Worker for untrusted non-owner payload: ${safeId}`);
+
+      // Stateless 1-shot execution: never reuse session or update overview
+      await runWorkerAgy({
+        prompt,
+        continueSession: false,
+        sessionId: null,
+        signal: currentWorkerAbortController.signal
+      });
+    } else {
+      // Owner turn
+      const prompt = buildWorkerPrompt(msgData);
+      console.log(`[orchestrator] Running Worker agy for owner (Turn ${ownerTurnCount + 1}/${config.maxSessionTurns})...`);
+
+      const workerRes = await runWorkerAgy({
+        prompt,
+        continueSession: hasActiveOwnerSession,
+        sessionId: activeOwnerSessionId,
+        signal: currentWorkerAbortController.signal
+      });
+
+      hasActiveOwnerSession = true;
+      if (workerRes.sessionId) {
+        activeOwnerSessionId = workerRes.sessionId;
+      }
+      ownerTurnCount++;
+
+      // Append concise turn summary for compaction
+      ownerSessionLog.push({
+        turn: ownerTurnCount,
+        prompt: msgData.promptText || msgData.text,
+        replySnippet: (workerRes.stdout || "").slice(0, 300)
+      });
+
+      // Safety fallback: if worker did not call wa_send_message, send stdout snippet
+      if (workerRes.ok && !workerRepliedDuringTurn && workerRes.stdout && workerRes.stdout.trim().length > 0) {
+        const fallbackText = workerRes.stdout.trim().slice(0, 1000);
+        console.log("[orchestrator] Sending stdout fallback reply to owner...");
+        await sendWaAction("send_message", { to: msgData.remoteJid, text: fallbackText }).catch(() => {});
+      }
+
+      // Reset idle purge timer
+      resetIdlePurgeTimer();
+
+      // Check turn count limit
+      if (ownerTurnCount >= config.maxSessionTurns) {
+        console.log(`[orchestrator] Session reached max turns (${config.maxSessionTurns}). Scheduling compaction.`);
+        pendingCompaction = true;
+      }
+    }
+  } catch (err) {
+    console.error("[orchestrator] Error processing queue message:", err);
+  } finally {
+    currentWorkerAbortController = null;
+    if (orchestratorState !== "STOPPED_LOGGED_OUT") {
+      orchestratorState = "IDLE";
+      // Process next message or compaction
+      setImmediate(processQueue);
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Compaction & Session Purge
+// -----------------------------------------------------------------------------
+function resetIdlePurgeTimer() {
+  if (idlePurgeTimer) clearTimeout(idlePurgeTimer);
+  idlePurgeTimer = setTimeout(() => {
+    if (ownerTurnCount > 0) {
+      console.log(`[orchestrator] Idle timer expired (${config.idlePurgeMs}ms). Scheduling compaction.`);
+      pendingCompaction = true;
+      if (orchestratorState === "IDLE") {
+        runCompactionAndPurge();
+      }
+    }
+  }, config.idlePurgeMs);
+  if (idlePurgeTimer.unref) idlePurgeTimer.unref();
+}
+
+async function runCompactionAndPurge() {
+  if (orchestratorState === "COMPACTING" || orchestratorState === "STOPPED_LOGGED_OUT") {
+    return;
+  }
+
+  orchestratorState = "COMPACTING";
+  if (idlePurgeTimer) clearTimeout(idlePurgeTimer);
+
+  console.log("[orchestrator] Starting compaction cycle...");
+
+  const handoffFile = path.join(config.rootDir, `temp_handoff_${Date.now()}.json`);
+  fs.writeFileSync(
+    handoffFile,
+    JSON.stringify({
+      sessionLog: ownerSessionLog,
+      timestamp: Date.now()
+    }),
+    "utf-8"
+  );
+
+  return new Promise((resolve) => {
+    const compactorChild = fork(config.compactorPath, ["--input", handoffFile], {
+      cwd: config.rootDir,
+      stdio: "inherit"
+    });
+
+    compactorChild.on("close", (code) => {
+      console.log(`[orchestrator] Compactor finished with code ${code}. Purging Worker session.`);
+
+      // Purge Worker session state
+      hasActiveOwnerSession = false;
+      activeOwnerSessionId = null;
+      ownerTurnCount = 0;
+      ownerSessionLog = [];
+      pendingCompaction = false;
+
+      if (orchestratorState !== "STOPPED_LOGGED_OUT") {
+        orchestratorState = "IDLE";
+        setImmediate(processQueue);
+      }
+      resolve();
+    });
+  });
+}
+
+// -----------------------------------------------------------------------------
+// Graceful Shutdown
+// -----------------------------------------------------------------------------
+function gracefulShutdown(signal) {
+  console.log(`\n[orchestrator] Received ${signal}. Shutting down cleanly...`);
+  if (currentWorkerAbortController) {
+    currentWorkerAbortController.abort();
+  }
+  if (idlePurgeTimer) {
+    clearTimeout(idlePurgeTimer);
+  }
+  try {
+    bridgeServer.close();
+  } catch {}
+  try {
+    if (waChild?.connected) {
+      waChild.send({ type: "shutdown" });
+    }
+  } catch {}
+  setTimeout(() => process.exit(0), 1000);
+}
+
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+
+// Start WhatsApp child
+forkWhatsAppProcess();

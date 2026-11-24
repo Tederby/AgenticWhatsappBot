@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Environment Variables & Active Context
+.env
+overview.md
+
+# WhatsApp Session Auth Data
+auth_info/*
+!auth_info/.gitkeep
+
+# Sandboxed Execution & Repositories
+sandbox/*
+!sandbox/.gitkeep
+
+# Temporary Storage & Downloaded Media
+temp/*
+!temp/.gitkeep
+!temp/media/
+temp/media/*
+!temp/media/.gitkeep
+
+# System & Application Logs
+logs/*
+!logs/.gitkeep
+*.log

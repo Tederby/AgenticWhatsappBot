@@ -1,0 +1,538 @@
+#!/usr/bin/env node
+/**
+ * AgenticWhatsappBot - WhatsApp Baileys v7 Dedicated Child Process
+ *
+ * Runs standalone or forked via child_process.fork() by core/orchestrator.js.
+ * Authenticates via Baileys v7 Pairing Code (no QR terminal).
+ * Communicates with parent orchestrator via Node.js IPC.
+ */
+
+import "dotenv/config";
+import path from "node:path";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import readline from "node:readline/promises";
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  Browsers
+} from "@whiskeysockets/baileys";
+import pino from "pino";
+
+import { JidResolver } from "./jid-resolver.js";
+import {
+  appendChatLog,
+  saveIncomingMedia,
+  cleanupTempMedia
+} from "./media-and-logs.js";
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const AUTH_DIR = path.resolve(ROOT_DIR, "auth_info");
+
+const BOT_MODE = (process.env.BOT_MODE || "self").toLowerCase();
+const TRIGGER_PREFIX = process.env.TRIGGER_PREFIX || "!agent";
+const ALLOW_MENTION_TRIGGER = process.env.ALLOW_MENTION_TRIGGER !== "false";
+const ALLOW_OWNER_DM_DIRECT = process.env.ALLOW_OWNER_DM_DIRECT !== "false";
+const ANALYZE_NON_OWNER = process.env.ANALYZE_NON_OWNER === "true";
+
+// Helper to safely dispatch IPC messages to parent orchestrator
+function sendIpc(type, payload = {}) {
+  if (typeof process.send === "function") {
+    try {
+      process.send({ type, payload });
+    } catch (err) {
+      console.error("[whatsapp/index] IPC send failed:", err.message);
+    }
+  }
+}
+
+// Bounded anti-self-loop tracking for bot-sent message IDs (max 1,000)
+const sentMessageIds = new Set();
+const sentMessageIdsQueue = [];
+function recordSentMessageId(id) {
+  if (!id) return;
+  if (!sentMessageIds.has(id)) {
+    sentMessageIds.add(id);
+    sentMessageIdsQueue.push(id);
+    if (sentMessageIdsQueue.length > 1000) {
+      const oldest = sentMessageIdsQueue.shift();
+      if (oldest) sentMessageIds.delete(oldest);
+    }
+  }
+}
+
+// Bounded in-memory store for recent messages to support quoted replies (max 500)
+const messageStore = new Map();
+const messageStoreQueue = [];
+function recordMessage(id, msg) {
+  if (!id || !msg) return;
+  if (!messageStore.has(id)) {
+    messageStore.set(id, msg);
+    messageStoreQueue.push(id);
+    if (messageStoreQueue.length > 500) {
+      const oldest = messageStoreQueue.shift();
+      if (oldest) messageStore.delete(oldest);
+    }
+  }
+}
+
+// Instantiate JID / LID Resolver
+const resolver = new JidResolver();
+
+let sock = null;
+let reconnectAttempts = 0;
+let isShuttingDown = false;
+let pairingCodeRequested = false;
+
+/**
+ * Obtains the clean phone number for pairing code authentication.
+ */
+async function getPairingPhoneNumber() {
+  let phone = (process.env.PAIRING_PHONE_NUMBER || "").replace(/\D/g, "");
+  if (!phone && process.stdin.isTTY) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const answer = await rl.question(
+        "\nEnter WhatsApp phone number with country code (e.g. 6281234567890): "
+      );
+      phone = answer.replace(/\D/g, "");
+    } finally {
+      rl.close();
+    }
+  }
+  return phone;
+}
+
+async function startSocket() {
+  if (isShuttingDown) return;
+  pairingCodeRequested = false;
+
+  sendIpc("status", { status: "connecting", botMode: BOT_MODE });
+
+  if (!fs.existsSync(AUTH_DIR)) {
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+  }
+
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1015901307] }));
+
+  sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: "silent" }),
+    printQRInTerminal: false,
+    browser: Browsers.ubuntu("Chrome"),
+    markOnlineOnConnect: false
+  });
+
+  resolver.attachSocketEvents(sock);
+  sock.ev.on("creds.update", saveCreds);
+
+  // Pairing code request (if not yet registered)
+  if (!state.creds?.registered) {
+    setTimeout(async () => {
+      if (!pairingCodeRequested && sock && !state.creds?.registered && !isShuttingDown) {
+        pairingCodeRequested = true;
+        const phoneNumber = await getPairingPhoneNumber();
+        if (!phoneNumber) {
+          console.error(
+            "\n[whatsapp/index] WARNING: PAIRING_PHONE_NUMBER is not configured in .env and no TTY input available."
+          );
+          console.error("Set PAIRING_PHONE_NUMBER=<country_code_number> in .env to receive a pairing code.\n");
+          return;
+        }
+
+        try {
+          console.error(`[whatsapp/index] Requesting pairing code for +${phoneNumber}...`);
+          const code = await sock.requestPairingCode(phoneNumber);
+          const formattedCode = code?.match(/.{1,4}/g)?.join("-") || code;
+
+          console.log("\n=======================================================");
+          console.log(`WhatsApp Pairing Code: ${formattedCode}`);
+          console.log("Instructions: Open WhatsApp -> Linked Devices -> Link with phone number");
+          console.log("=======================================================\n");
+
+          sendIpc("pairing_code", { code: formattedCode, phoneNumber });
+        } catch (err) {
+          console.error("[whatsapp/index] Failed to request pairing code:", err.message);
+        }
+      }
+    }, 2500);
+  }
+
+  // Handle socket connection updates
+  sock.ev.on("connection.update", async (update) => {
+    const { connection, lastDisconnect } = update;
+
+    if (connection === "open") {
+      reconnectAttempts = 0;
+      if (sock?.user) {
+        resolver.registerBotUser(sock.user);
+      }
+
+      console.error(
+        `[whatsapp/index] Socket connected successfully. Bot Mode: ${BOT_MODE}, User: ${sock?.user?.id || "unknown"}`
+      );
+
+      sendIpc("status", {
+        status: "connected",
+        botMode: BOT_MODE,
+        botJid: sock?.user?.id || null,
+        botLid: sock?.user?.lid || null
+      });
+    }
+
+    if (connection === "close") {
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+      const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+
+      console.error(
+        `[whatsapp/index] Socket closed. Status code: ${statusCode || "unknown"}, Logged out: ${isLoggedOut}, Restart required: ${isRestartRequired}`
+      );
+
+      if (isLoggedOut) {
+        // Exit Code 42 Protocol: Hard stop, no auto-reconnect
+        sendIpc("status", {
+          status: "logged_out",
+          reason: "logged_out",
+          statusCode: 401
+        });
+        console.error(
+          "[whatsapp/index] FATAL: WhatsApp session logged out (Exit Code 42). Manual re-pairing required."
+        );
+        setTimeout(() => process.exit(42), 150);
+        return;
+      }
+
+      if (isRestartRequired) {
+        // Standard Baileys restart required (status 515, normal right after pairing code link)
+        console.error("[whatsapp/index] DisconnectReason.restartRequired (515) - Reconnecting immediately...");
+        sendIpc("status", { status: "connecting", reason: "restart_required" });
+        if (!isShuttingDown) {
+          setImmediate(startSocket);
+        }
+        return;
+      }
+
+      // Transient disconnection: schedule reconnect with exponential backoff
+      sendIpc("status", {
+        status: "disconnected",
+        reason: String(statusCode || "unknown"),
+        statusCode
+      });
+
+      if (!isShuttingDown) {
+        reconnectAttempts++;
+        const delayMs = Math.min(2000 * Math.pow(1.5, reconnectAttempts - 1), 30000);
+        console.error(
+          `[whatsapp/index] Scheduling reconnect attempt #${reconnectAttempts} in ${delayMs}ms...`
+        );
+        setTimeout(startSocket, delayMs);
+      }
+    }
+  });
+
+  // Handle inbound messages
+  sock.ev.on("messages.upsert", async (m) => {
+    if (m.type !== "notify" || !Array.isArray(m.messages)) {
+      return;
+    }
+
+    for (const msg of m.messages) {
+      try {
+        if (!msg.message) continue;
+        const msgId = msg.key?.id;
+        const remoteJid = msg.key?.remoteJid;
+
+        // Skip broadcast messages
+        if (remoteJid === "status@broadcast") continue;
+
+        // Anti-self-loop filter: drop echoes of bot-sent messages
+        if (msgId && sentMessageIds.has(msgId)) {
+          continue;
+        }
+
+        // Cache message for quoted replies
+        if (msgId) {
+          recordMessage(msgId, msg);
+        }
+
+        // Learn JID/LID pairs from message stanzas
+        resolver.learnFromMessage(msg);
+
+        const isGroup = Boolean(remoteJid?.endsWith("@g.us"));
+        const fromMe = Boolean(msg.key?.fromMe);
+
+        // Determine sender identifier
+        const senderRaw = isGroup
+          ? msg.key?.participant || remoteJid
+          : fromMe
+          ? sock?.user?.id || remoteJid
+          : remoteJid;
+
+        const senderResolved = await resolver.resolve(sock, senderRaw);
+        const chatResolved = await resolver.resolve(sock, remoteJid);
+
+        // Determine ownership
+        let isOwner = false;
+        if (BOT_MODE === "self") {
+          isOwner = fromMe || resolver.isOwner(senderResolved);
+        } else {
+          // Dedicated mode: only non-bot owner messages count as owner
+          isOwner = !fromMe && resolver.isOwner(senderResolved);
+          if (fromMe) {
+            // Drop bot echoes in dedicated mode
+            continue;
+          }
+        }
+
+        // Extract text content & contextInfo
+        let text = "";
+        let contextInfo = null;
+
+        if (msg.message.conversation) {
+          text = msg.message.conversation;
+        } else if (msg.message.extendedTextMessage) {
+          text = msg.message.extendedTextMessage.text || "";
+          contextInfo = msg.message.extendedTextMessage.contextInfo;
+        } else if (msg.message.imageMessage) {
+          text = msg.message.imageMessage.caption || "";
+          contextInfo = msg.message.imageMessage.contextInfo;
+        } else if (msg.message.videoMessage) {
+          text = msg.message.videoMessage.caption || "";
+          contextInfo = msg.message.videoMessage.contextInfo;
+        } else if (msg.message.documentMessage) {
+          text = msg.message.documentMessage.caption || "";
+          contextInfo = msg.message.documentMessage.contextInfo;
+        }
+
+        const mentionedJids = contextInfo?.mentionedJid || [];
+        const quoted = contextInfo?.stanzaId
+          ? {
+              id: contextInfo.stanzaId,
+              senderJid: contextInfo.participant || null,
+              text: contextInfo.quotedMessage?.conversation || ""
+            }
+          : null;
+
+        // Save incoming media if present
+        let mediaInfo = null;
+        try {
+          mediaInfo = await saveIncomingMedia(sock, msg);
+        } catch (mediaErr) {
+          console.error("[whatsapp/index] Media download failed:", mediaErr.message);
+        }
+
+        // Append to chat log
+        appendChatLog({
+          timestamp: Number(msg.messageTimestamp) * 1000 || Date.now(),
+          id: msgId,
+          chatJid: chatResolved.normalized,
+          chatAlt: chatResolved.lid || chatResolved.pn,
+          senderJid: senderResolved.pn || senderResolved.normalized,
+          senderLid: senderResolved.lid,
+          senderName: msg.pushName || null,
+          fromMe,
+          isGroup,
+          text,
+          quoted,
+          mediaId: mediaInfo?.mediaId || null,
+          mediaType: mediaInfo?.mediaType || null
+        });
+
+        // Trigger evaluations
+        let prefixMatched = false;
+        let promptText = text.trim();
+
+        if (text.toLowerCase().startsWith(TRIGGER_PREFIX.toLowerCase())) {
+          prefixMatched = true;
+          promptText = text.slice(TRIGGER_PREFIX.length).trim();
+        }
+
+        let mentionMatched = false;
+        if (ALLOW_MENTION_TRIGGER && mentionedJids.length > 0) {
+          mentionMatched = await resolver.isBotDirectlyMentioned(sock, mentionedJids, BOT_MODE);
+        }
+
+        let ownerDmMatched = false;
+        if (ALLOW_OWNER_DM_DIRECT && !isGroup && isOwner) {
+          if (BOT_MODE === "self") {
+            // In self mode: ONLY trigger directly in the owner's own self-chat ("Message Yourself")
+            const isSelfChat =
+              chatResolved.normalized === senderResolved.normalized ||
+              resolver.isOwner(chatResolved);
+            if (isSelfChat) {
+              ownerDmMatched = true;
+            }
+          } else {
+            // In dedicated mode: any direct DM from owner triggers
+            ownerDmMatched = true;
+          }
+        }
+
+        const triggerMatched = prefixMatched || mentionMatched || ownerDmMatched;
+        const triggerType = prefixMatched
+          ? "prefix"
+          : mentionMatched
+          ? "mention"
+          : ownerDmMatched
+          ? "owner_dm"
+          : "none";
+
+        // Dispatch incoming message event to parent orchestrator
+        if (triggerMatched || (!isOwner && ANALYZE_NON_OWNER)) {
+          sendIpc("incoming_message", {
+            id: msgId,
+            remoteJid: chatResolved.normalized,
+            remoteJidAlt: chatResolved.lid || chatResolved.pn,
+            chatResolved,
+            senderJid: senderResolved.pn || senderResolved.normalized,
+            senderLid: senderResolved.lid,
+            senderName: msg.pushName || null,
+            isOwner,
+            isGroup,
+            isMentioned: mentionMatched,
+            triggerMatched,
+            triggerType,
+            text,
+            promptText: promptText || text,
+            quoted,
+            mediaInfo,
+            timestamp: Date.now()
+          });
+        }
+      } catch (msgErr) {
+        console.error("[whatsapp/index] Error processing message stanza:", msgErr);
+      }
+    }
+  });
+}
+
+// Listen to parent orchestrator commands via Node.js IPC
+process.on("message", async (msg) => {
+  if (!msg || typeof msg !== "object") return;
+  const { type, payload } = msg;
+
+  if (type === "send_message") {
+    const { requestId, to, text, quoteMessageId } = payload || {};
+    try {
+      if (!sock) {
+        throw new Error("Socket not initialized");
+      }
+      const options = {};
+      if (quoteMessageId && messageStore.has(quoteMessageId)) {
+        options.quoted = messageStore.get(quoteMessageId);
+      }
+      const sent = await sock.sendMessage(to, { text }, options);
+      if (sent?.key?.id) {
+        recordSentMessageId(sent.key.id);
+      }
+      sendIpc("action_result", {
+        requestId,
+        ok: true,
+        messageId: sent?.key?.id
+      });
+    } catch (err) {
+      console.error("[whatsapp/index] send_message error:", err.message);
+      sendIpc("action_result", {
+        requestId,
+        ok: false,
+        error: err.message
+      });
+    }
+  }
+
+  if (type === "send_media") {
+    const { requestId, to, filePath, caption } = payload || {};
+    try {
+      if (!sock) {
+        throw new Error("Socket not initialized");
+      }
+      const fullPath = path.isAbsolute(filePath)
+        ? filePath
+        : path.resolve(ROOT_DIR, filePath);
+
+      if (!fs.existsSync(fullPath)) {
+        throw new Error(`File not found: ${fullPath}`);
+      }
+
+      const buffer = fs.readFileSync(fullPath);
+      const ext = path.extname(fullPath).toLowerCase();
+      let mediaPayload = null;
+
+      if ([".jpg", ".jpeg", ".png", ".webp"].includes(ext)) {
+        mediaPayload = { image: buffer, caption };
+      } else if ([".mp4", ".mov"].includes(ext)) {
+        mediaPayload = { video: buffer, caption };
+      } else if ([".mp3", ".ogg", ".m4a"].includes(ext)) {
+        mediaPayload = { audio: buffer, mimetype: ext === ".mp3" ? "audio/mpeg" : "audio/ogg" };
+      } else {
+        mediaPayload = {
+          document: buffer,
+          fileName: path.basename(fullPath),
+          caption,
+          mimetype: "application/octet-stream"
+        };
+      }
+
+      const sent = await sock.sendMessage(to, mediaPayload);
+      if (sent?.key?.id) {
+        recordSentMessageId(sent.key.id);
+      }
+      sendIpc("action_result", {
+        requestId,
+        ok: true,
+        messageId: sent?.key?.id
+      });
+    } catch (err) {
+      console.error("[whatsapp/index] send_media error:", err.message);
+      sendIpc("action_result", {
+        requestId,
+        ok: false,
+        error: err.message
+      });
+    }
+  }
+
+  if (type === "shutdown") {
+    console.error("[whatsapp/index] Shutdown instruction received.");
+    isShuttingDown = true;
+    try {
+      if (sock) sock.end();
+    } catch {
+      // Ignore closing errors
+    }
+    process.exit(0);
+  }
+});
+
+// Periodic temporary media garbage collection (every 60 minutes)
+cleanupTempMedia();
+const cleanupInterval = setInterval(() => {
+  cleanupTempMedia();
+}, 60 * 60 * 1000);
+cleanupInterval.unref();
+
+// Process error traps
+process.on("uncaughtException", (err) => {
+  console.error("[whatsapp/index] Uncaught Exception:", err);
+  sendIpc("error", { message: err.message, stack: err.stack });
+  process.exit(1);
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[whatsapp/index] Unhandled Rejection:", reason);
+  sendIpc("error", {
+    message: reason instanceof Error ? reason.message : String(reason),
+    stack: reason instanceof Error ? reason.stack : undefined
+  });
+  process.exit(1);
+});
+
+// Launch socket
+startSocket().catch((err) => {
+  console.error("[whatsapp/index] Failed to start socket:", err);
+  process.exit(1);
+});

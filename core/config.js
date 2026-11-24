@@ -1,0 +1,56 @@
+import "dotenv/config";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function parseList(val) {
+  if (!val || typeof val !== "string") return [];
+  return val
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+export const config = {
+  // Bot operating parameters
+  botMode: (process.env.BOT_MODE || "self").toLowerCase(),
+  ownerJids: parseList(process.env.OWNER_JIDS),
+  ownerLids: parseList(process.env.OWNER_LIDS),
+  botJids: parseList(process.env.BOT_JIDS),
+
+  // Trigger controls
+  triggerPrefix: process.env.TRIGGER_PREFIX || "!agent",
+  allowMentionTrigger: process.env.ALLOW_MENTION_TRIGGER !== "false",
+  allowOwnerDmDirect: process.env.ALLOW_OWNER_DM_DIRECT !== "false",
+  analyzeNonOwner: process.env.ANALYZE_NON_OWNER === "true",
+
+  // Pairing parameters
+  pairingPhoneNumber: (process.env.PAIRING_PHONE_NUMBER || "").replace(/\D/g, "") || null,
+
+  // CLI & Agent execution parameters (uses existing CLI auth directly)
+  agyBin: process.env.AGY_BIN || "agy",
+  maxSessionTurns: Number.parseInt(process.env.MAX_SESSION_TURNS, 10) || 10,
+  idlePurgeMs: Number.parseInt(process.env.IDLE_PURGE_MS, 10) || 600000,
+  overviewMaxChars: Number.parseInt(process.env.OVERVIEW_MAX_CHARS, 10) || 2000,
+  workerTimeoutMs: Number.parseInt(process.env.WORKER_TIMEOUT_MS, 10) || 300000,
+  autoRollbackOnCrash: process.env.AUTO_ROLLBACK_ON_CRASH === "true",
+  logLevel: process.env.LOG_LEVEL || "info",
+
+  // Network & Bridge parameters
+  internalBridgePort: Number.parseInt(process.env.INTERNAL_BRIDGE_PORT, 10) || 39173,
+
+  // Resolved filesystem paths
+  rootDir: ROOT_DIR,
+  authDir: path.join(ROOT_DIR, "auth_info"),
+  sandboxDir: path.join(ROOT_DIR, "sandbox"),
+  payloadsDir: path.join(ROOT_DIR, "sandbox", "payloads"),
+  tempMediaDir: path.join(ROOT_DIR, "temp", "media"),
+  logsDir: path.join(ROOT_DIR, "logs"),
+  overviewPath: path.join(ROOT_DIR, "overview.md"),
+  overviewTemplatePath: path.join(ROOT_DIR, "overview.template.md"),
+  whatsappEntryPath: path.join(ROOT_DIR, "whatsapp", "index.js"),
+  compactorPath: path.join(ROOT_DIR, "core", "compactor.js")
+};
+
+export default config;
