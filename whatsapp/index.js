@@ -33,6 +33,12 @@ const AUTH_DIR = path.resolve(ROOT_DIR, "auth_info");
 
 const BOT_MODE = (process.env.BOT_MODE || "self").toLowerCase();
 const TRIGGER_PREFIX = process.env.TRIGGER_PREFIX || "!agent";
+const TRIGGER_PREFIXES = Array.from(new Set([
+  TRIGGER_PREFIX.toLowerCase(),
+  ...((process.env.TRIGGER_PREFIXES || "!agent,!ai").split(",").map(p => p.trim().toLowerCase()).filter(Boolean)),
+  "!ai",
+  "!agent"
+]));
 const ALLOW_MENTION_TRIGGER = process.env.ALLOW_MENTION_TRIGGER !== "false";
 const ALLOW_OWNER_DM_DIRECT = process.env.ALLOW_OWNER_DM_DIRECT !== "false";
 const ANALYZE_NON_OWNER = process.env.ANALYZE_NON_OWNER === "true";
@@ -390,9 +396,13 @@ async function startSocket() {
         let prefixMatched = false;
         let promptText = text.trim();
 
-        if (text.toLowerCase().startsWith(TRIGGER_PREFIX.toLowerCase())) {
-          prefixMatched = true;
-          promptText = text.slice(TRIGGER_PREFIX.length).trim();
+        const lowerText = text.toLowerCase();
+        for (const pfx of TRIGGER_PREFIXES) {
+          if (lowerText.startsWith(pfx)) {
+            prefixMatched = true;
+            promptText = text.slice(pfx.length).trim();
+            break;
+          }
         }
 
         let mentionMatched = false;
