@@ -45,6 +45,11 @@ let idlePurgeTimer = null;
 let currentWorkerAbortController = null;
 let workerRepliedDuringTurn = false;
 
+// Anti-Spam & Concurrency Tracking for Groups
+const groupLastResponseTime = new Map(); // remoteJid -> timestamp
+const userLastRequestTime = new Map();   // senderJid -> timestamp
+const activeGroupRequests = new Set();   // remoteJid of currently running worker turn
+
 // WhatsApp process state
 let waChild = null;
 let waStatus = "disconnected";
@@ -113,7 +118,17 @@ function startInternalBridge() {
       );
     }
 
-    if (method === "POST" && (url === "/send-message" || url === "/send-media")) {
+    if (method === "POST" && (url === "/send-message" || url === "/send-media" || url === "/send-reaction")) {
+      // Compaction cycle lock: Strictly forbid outbound WhatsApp messages during compaction
+      if (orchestratorState === "COMPACTING") {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        return res.end(
+          JSON.stringify({
+            error: "Access Denied: Compactor instance / compaction cycle is active. WhatsApp messaging is strictly forbidden."
+          })
+        );
+      }
+
       let body = "";
       req.on("data", (chunk) => (body += chunk));
       req.on("end", async () => {
@@ -156,6 +171,18 @@ function startInternalBridge() {
 
             workerRepliedDuringTurn = true;
             const result = await sendWaAction("send_media", { to, filePath: resolvedPath, caption });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify(result));
+          }
+
+          if (url === "/send-reaction") {
+            const { to, messageId, emoji, key } = parsed;
+            if (!to && !key?.remoteJid) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              return res.end(JSON.stringify({ error: "Missing required fields: to or key" }));
+            }
+
+            const result = await sendWaAction("send_reaction", { to, messageId, emoji, key });
             res.writeHead(200, { "Content-Type": "application/json" });
             return res.end(JSON.stringify(result));
           }
@@ -349,6 +376,91 @@ async function handleIncomingMessage(msgData) {
     }
   }
 
+  // Anti-Spam & Concurrency Protections for Groups (non-owners)
+  if (msgData.isGroup && !msgData.isOwner) {
+    const now = Date.now();
+
+    // 1. Per-User rate limit in groups
+    const userLast = userLastRequestTime.get(msgData.senderJid) || 0;
+    if (now - userLast < config.userCooldownMs) {
+      console.warn(
+        `[orchestrator] Spam throttle: User ${msgData.senderJid} in group ${msgData.remoteJid} is on cooldown (${Math.ceil(
+          (config.userCooldownMs - (now - userLast)) / 1000
+        )}s remaining)`
+      );
+      sendWaAction("send_reaction", {
+        to: msgData.remoteJid,
+        key: msgData.key,
+        messageId: msgData.id,
+        emoji: "⏱️"
+      }).catch(() => {});
+      return;
+    }
+
+    // 2. Group cooldown between agent responses
+    const groupLast = groupLastResponseTime.get(msgData.remoteJid) || 0;
+    if (now - groupLast < config.groupCooldownMs) {
+      console.warn(
+        `[orchestrator] Group cooldown: Group ${msgData.remoteJid} is on cooldown (${Math.ceil(
+          (config.groupCooldownMs - (now - groupLast)) / 1000
+        )}s remaining)`
+      );
+      sendWaAction("send_reaction", {
+        to: msgData.remoteJid,
+        key: msgData.key,
+        messageId: msgData.id,
+        emoji: "⏱️"
+      }).catch(() => {});
+      return;
+    }
+
+    // 3. Concurrency Lock: Max 1 active in-flight request per group
+    if (activeGroupRequests.has(msgData.remoteJid)) {
+      console.warn(
+        `[orchestrator] Concurrency drop: Group ${msgData.remoteJid} already has an active agent turn running`
+      );
+      sendWaAction("send_reaction", {
+        to: msgData.remoteJid,
+        key: msgData.key,
+        messageId: msgData.id,
+        emoji: "⏳"
+      }).catch(() => {});
+      return;
+    }
+
+    // 4. Deduplicate / Replace queued message for the same group (keep latest)
+    const existingIdx = messageQueue.findIndex((m) => m.remoteJid === msgData.remoteJid);
+    if (existingIdx !== -1) {
+      console.warn(
+        `[orchestrator] Group ${msgData.remoteJid} already has a queued message. Replacing with latest command.`
+      );
+      messageQueue[existingIdx] = msgData;
+      sendWaAction("send_reaction", {
+        to: msgData.remoteJid,
+        key: msgData.key,
+        messageId: msgData.id,
+        emoji: "⏳"
+      }).catch(() => {});
+      return;
+    }
+
+    // 5. Global queue capacity check
+    if (messageQueue.length >= config.maxQueueSize) {
+      console.warn(
+        `[orchestrator] Global queue full (${messageQueue.length}/${config.maxQueueSize}). Dropping message from ${msgData.senderJid}`
+      );
+      sendWaAction("send_reaction", {
+        to: msgData.remoteJid,
+        key: msgData.key,
+        messageId: msgData.id,
+        emoji: "🚫"
+      }).catch(() => {});
+      return;
+    }
+
+    userLastRequestTime.set(msgData.senderJid, now);
+  }
+
   // Queue incoming message
   messageQueue.push(msgData);
   processQueue();
@@ -373,9 +485,40 @@ async function processQueue() {
   }
 
   const msgData = messageQueue.shift();
+
+  // Queue TTL Check: Drop stale messages waiting too long in the queue
+  const now = Date.now();
+  if (msgData.timestamp && now - msgData.timestamp > config.queueTtlMs) {
+    console.warn(
+      `[orchestrator] Stale message expired (${Math.round((now - msgData.timestamp) / 1000)}s old) from ${msgData.senderJid}`
+    );
+    sendWaAction("send_reaction", {
+      to: msgData.remoteJid,
+      key: msgData.key,
+      messageId: msgData.id,
+      emoji: "⏱️"
+    }).catch(() => {});
+    setImmediate(processQueue);
+    return;
+  }
+
   orchestratorState = "BUSY";
   workerRepliedDuringTurn = false;
   currentWorkerAbortController = new AbortController();
+
+  if (msgData.isGroup) {
+    activeGroupRequests.add(msgData.remoteJid);
+  }
+
+  // Instant Feedback: React with hourglass ⏳ to confirm Agentic AI is working on this turn
+  sendWaAction("send_reaction", {
+    to: msgData.remoteJid,
+    key: msgData.key,
+    messageId: msgData.id,
+    emoji: "⏳"
+  }).catch(() => {});
+
+  let turnSucceeded = false;
 
   try {
     let payloadFilePath = null;
@@ -390,12 +533,13 @@ async function processQueue() {
       console.log(`[orchestrator] Running stateless 1-shot Worker for untrusted non-owner payload: ${safeId}`);
 
       // Stateless 1-shot execution: never reuse session or update overview
-      await runWorkerAgy({
+      const nonOwnerRes = await runWorkerAgy({
         prompt,
         continueSession: false,
         sessionId: null,
         signal: currentWorkerAbortController.signal
       });
+      turnSucceeded = Boolean(nonOwnerRes?.ok);
     } else {
       // Owner turn
       const prompt = buildWorkerPrompt(msgData);
@@ -408,6 +552,7 @@ async function processQueue() {
         signal: currentWorkerAbortController.signal
       });
 
+      turnSucceeded = Boolean(workerRes?.ok);
       hasActiveOwnerSession = true;
       if (workerRes.sessionId) {
         activeOwnerSessionId = workerRes.sessionId;
@@ -439,8 +584,22 @@ async function processQueue() {
     }
   } catch (err) {
     console.error("[orchestrator] Error processing queue message:", err);
+    turnSucceeded = false;
   } finally {
     currentWorkerAbortController = null;
+    if (msgData.isGroup) {
+      activeGroupRequests.delete(msgData.remoteJid);
+      groupLastResponseTime.set(msgData.remoteJid, Date.now());
+    }
+
+    // Feedback completion: React with checkmark ✅ on success or ❌ on failure
+    sendWaAction("send_reaction", {
+      to: msgData.remoteJid,
+      key: msgData.key,
+      messageId: msgData.id,
+      emoji: turnSucceeded ? "✅" : "❌"
+    }).catch(() => {});
+
     if (orchestratorState !== "STOPPED_LOGGED_OUT") {
       orchestratorState = "IDLE";
       // Process next message or compaction

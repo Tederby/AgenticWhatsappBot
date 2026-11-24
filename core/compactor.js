@@ -146,7 +146,9 @@ async function main() {
   const sessionSummary = inputData?.sessionLog || [];
 
   // Step 2: Formulate Supervisor agy prompt
-  const supervisorPrompt = `You are the Supervisor AI running a compaction cycle for AgenticWhatsappBot.
+  const supervisorPrompt = `[ROLE ISOLATION: SUPERVISOR COMPACTOR INSTANCE]
+You are the dedicated offline Supervisor AI running a compaction cycle for AgenticWhatsappBot.
+CRITICAL CONSTRAINT: You are strictly an offline summarization agent. You DO NOT have access to WhatsApp messaging tools and you MUST NEVER attempt to communicate with WhatsApp users or send messages. Your ONLY purpose is to produce the updated Markdown for overview.md.
 Follow '.agents/skills/compact-overview/SKILL.md' strictly.
 
 TASK:
@@ -202,7 +204,11 @@ ${JSON.stringify(sessionSummary, null, 2)}
       ? `${config.agyBin}.cmd`
       : config.agyBin;
 
-  const env = { ...process.env };
+  const env = {
+    ...process.env,
+    AGY_ROLE: "compactor",
+    DISABLE_WA_MESSAGING: "true"
+  };
 
   try {
     const res = spawnSync(bin, ["-p", supervisorPrompt], {

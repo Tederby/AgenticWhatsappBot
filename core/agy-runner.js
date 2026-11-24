@@ -36,7 +36,7 @@ export async function runWorkerAgy({
   }
 
   const executable = resolveAgyBin();
-  const env = { ...process.env };
+  const env = { ...process.env, AGY_ROLE: "worker", DISABLE_WA_MESSAGING: "false" };
 
   return new Promise((resolve) => {
     let stdoutData = "";

@@ -22,6 +22,12 @@ dotenv.config({ quiet: true });
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INTERNAL_BRIDGE_PORT = process.env.INTERNAL_BRIDGE_PORT || "39173";
 const INTERNAL_BRIDGE_URL = `http://127.0.0.1:${INTERNAL_BRIDGE_PORT}`;
+const DISABLE_WA_MESSAGING =
+  process.env.DISABLE_WA_MESSAGING === "true" || process.env.AGY_ROLE === "compactor";
+
+if (DISABLE_WA_MESSAGING) {
+  console.error("[wa-mcp-server] Notice: Outbound WhatsApp messaging tools disabled for this instance.");
+}
 
 /**
  * Path security helper: enforces that resolved path stays within allowed base directory.
@@ -126,113 +132,150 @@ server.tool(
   }
 );
 
-// Tool 2: wa_send_message
-server.tool(
-  "wa_send_message",
-  "Send a text message or reply quote to a WhatsApp recipient",
-  {
-    to: z.string().describe("Target WhatsApp recipient JID (e.g. 628xxxxxxxxxx@s.whatsapp.net or group JID)"),
-    text: z.string().min(1).describe("Message text content to send"),
-    quoteMessageId: z.string().optional().describe("Optional message ID to quote as a contextual reply")
-  },
-  async ({ to, text, quoteMessageId }) => {
-    console.error(`[wa-mcp-server] Handling wa_send_message to ${to}`);
-    const payload = { to, text };
-    if (quoteMessageId) {
-      payload.quoteMessageId = quoteMessageId;
-    }
-    const result = await callBridge("/send-message", "POST", payload);
-    if (!result.ok) {
+if (!DISABLE_WA_MESSAGING) {
+  // Tool 2: wa_send_message
+  server.tool(
+    "wa_send_message",
+    "Send a text message or reply quote to a WhatsApp recipient",
+    {
+      to: z.string().describe("Target WhatsApp recipient JID (e.g. 628xxxxxxxxxx@s.whatsapp.net or group JID)"),
+      text: z.string().min(1).describe("Message text content to send"),
+      quoteMessageId: z.string().optional().describe("Optional message ID to quote as a contextual reply")
+    },
+    async ({ to, text, quoteMessageId }) => {
+      console.error(`[wa-mcp-server] Handling wa_send_message to ${to}`);
+      const payload = { to, text };
+      if (quoteMessageId) {
+        payload.quoteMessageId = quoteMessageId;
+      }
+      const result = await callBridge("/send-message", "POST", payload);
+      if (!result.ok) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Failed to send WhatsApp message: ${result.error || JSON.stringify(result.data)}`
+            }
+          ]
+        };
+      }
       return {
-        isError: true,
         content: [
           {
             type: "text",
-            text: `Failed to send WhatsApp message: ${result.error || JSON.stringify(result.data)}`
+            text: JSON.stringify(result.data, null, 2)
           }
         ]
       };
     }
-    return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(result.data, null, 2)
-        }
-      ]
-    };
-  }
-);
+  );
 
-// Tool 3: wa_send_media
-server.tool(
-  "wa_send_media",
-  "Send an image, document, video, or audio file from sandbox/ or temp/media/ to WhatsApp",
-  {
-    to: z.string().describe("Target WhatsApp recipient JID"),
-    filePath: z.string().describe("Local filesystem path to media file (must reside in sandbox/ or temp/media/)"),
-    caption: z.string().optional().describe("Optional caption text accompanying the media")
-  },
-  async ({ to, filePath, caption }) => {
-    console.error(`[wa-mcp-server] Handling wa_send_media to ${to}, file: ${filePath}`);
+  // Tool 3: wa_send_media
+  server.tool(
+    "wa_send_media",
+    "Send an image, document, video, or audio file from sandbox/ or temp/media/ to WhatsApp",
+    {
+      to: z.string().describe("Target WhatsApp recipient JID"),
+      filePath: z.string().describe("Local filesystem path to media file (must reside in sandbox/ or temp/media/)"),
+      caption: z.string().optional().describe("Optional caption text accompanying the media")
+    },
+    async ({ to, filePath, caption }) => {
+      console.error(`[wa-mcp-server] Handling wa_send_media to ${to}, file: ${filePath}`);
 
-    // Verify path boundaries: strictly sandbox/ or temp/media/
-    const safeSandbox = resolveSafePath("sandbox", filePath);
-    const safeTempMedia = resolveSafePath(path.join("temp", "media"), filePath);
-    const verifiedPath = safeSandbox || safeTempMedia;
+      // Verify path boundaries: strictly sandbox/ or temp/media/
+      const safeSandbox = resolveSafePath("sandbox", filePath);
+      const safeTempMedia = resolveSafePath(path.join("temp", "media"), filePath);
+      const verifiedPath = safeSandbox || safeTempMedia;
 
-    if (!verifiedPath) {
+      if (!verifiedPath) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Security Violation: File path '${filePath}' is not permitted. Media dispatch is strictly restricted to 'sandbox/' or 'temp/media/'.`
+            }
+          ]
+        };
+      }
+
+      if (!fs.existsSync(verifiedPath)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `File Not Found: Target file '${verifiedPath}' does not exist.`
+            }
+          ]
+        };
+      }
+
+      const payload = { to, filePath: verifiedPath };
+      if (caption) {
+        payload.caption = caption;
+      }
+
+      const result = await callBridge("/send-media", "POST", payload);
+      if (!result.ok) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Failed to send WhatsApp media: ${result.error || JSON.stringify(result.data)}`
+            }
+          ]
+        };
+      }
+
       return {
-        isError: true,
         content: [
           {
             type: "text",
-            text: `Security Violation: File path '${filePath}' is not permitted. Media dispatch is strictly restricted to 'sandbox/' or 'temp/media/'.`
+            text: JSON.stringify(result.data, null, 2)
           }
         ]
       };
     }
+  );
 
-    if (!fs.existsSync(verifiedPath)) {
+  // Tool 4: wa_react
+  server.tool(
+    "wa_react",
+    "React with an emoji (e.g. '⏳', '✅', '👍', or '' to clear) to a WhatsApp message",
+    {
+      to: z.string().describe("Target WhatsApp chat JID"),
+      messageId: z.string().describe("Message ID to react to"),
+      emoji: z.string().describe("Emoji symbol to react with, or empty string to clear reaction")
+    },
+    async ({ to, messageId, emoji }) => {
+      console.error(`[wa-mcp-server] Handling wa_react to ${to}, msg: ${messageId}, emoji: ${emoji}`);
+      const payload = { to, messageId, emoji };
+      const result = await callBridge("/send-reaction", "POST", payload);
+      if (!result.ok) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Failed to react to WhatsApp message: ${result.error || JSON.stringify(result.data)}`
+            }
+          ]
+        };
+      }
       return {
-        isError: true,
         content: [
           {
             type: "text",
-            text: `File Not Found: Target file '${verifiedPath}' does not exist.`
+            text: JSON.stringify(result.data, null, 2)
           }
         ]
       };
     }
-
-    const payload = { to, filePath: verifiedPath };
-    if (caption) {
-      payload.caption = caption;
-    }
-
-    const result = await callBridge("/send-media", "POST", payload);
-    if (!result.ok) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: `Failed to send WhatsApp media: ${result.error || JSON.stringify(result.data)}`
-          }
-        ]
-      };
-    }
-
-    return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(result.data, null, 2)
-        }
-      ]
-    };
-  }
-);
+  );
+}
 
 // Tool 4: wa_read_logs
 server.tool(

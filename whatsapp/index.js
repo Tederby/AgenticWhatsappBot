@@ -288,24 +288,50 @@ async function startSocket() {
           }
         }
 
+        // Unwrap ephemeral / viewOnce wrappers
+        let messageContent = msg.message;
+        while (
+          messageContent?.ephemeralMessage ||
+          messageContent?.viewOnceMessage ||
+          messageContent?.viewOnceMessageV2 ||
+          messageContent?.documentWithCaptionMessage
+        ) {
+          messageContent =
+            messageContent.ephemeralMessage?.message ||
+            messageContent.viewOnceMessage?.message ||
+            messageContent.viewOnceMessageV2?.message ||
+            messageContent.documentWithCaptionMessage?.message ||
+            messageContent;
+        }
+
+        // Ignore pure protocol, reaction, and key distribution stanzas
+        if (
+          !messageContent ||
+          messageContent.protocolMessage ||
+          messageContent.reactionMessage ||
+          messageContent.senderKeyDistributionMessage
+        ) {
+          continue;
+        }
+
         // Extract text content & contextInfo
         let text = "";
         let contextInfo = null;
 
-        if (msg.message.conversation) {
-          text = msg.message.conversation;
-        } else if (msg.message.extendedTextMessage) {
-          text = msg.message.extendedTextMessage.text || "";
-          contextInfo = msg.message.extendedTextMessage.contextInfo;
-        } else if (msg.message.imageMessage) {
-          text = msg.message.imageMessage.caption || "";
-          contextInfo = msg.message.imageMessage.contextInfo;
-        } else if (msg.message.videoMessage) {
-          text = msg.message.videoMessage.caption || "";
-          contextInfo = msg.message.videoMessage.contextInfo;
-        } else if (msg.message.documentMessage) {
-          text = msg.message.documentMessage.caption || "";
-          contextInfo = msg.message.documentMessage.contextInfo;
+        if (messageContent.conversation) {
+          text = messageContent.conversation;
+        } else if (messageContent.extendedTextMessage) {
+          text = messageContent.extendedTextMessage.text || "";
+          contextInfo = messageContent.extendedTextMessage.contextInfo;
+        } else if (messageContent.imageMessage) {
+          text = messageContent.imageMessage.caption || "";
+          contextInfo = messageContent.imageMessage.contextInfo;
+        } else if (messageContent.videoMessage) {
+          text = messageContent.videoMessage.caption || "";
+          contextInfo = messageContent.videoMessage.contextInfo;
+        } else if (messageContent.documentMessage) {
+          text = messageContent.documentMessage.caption || "";
+          contextInfo = messageContent.documentMessage.contextInfo;
         }
 
         const mentionedJids = contextInfo?.mentionedJid || [];
@@ -323,6 +349,11 @@ async function startSocket() {
           mediaInfo = await saveIncomingMedia(sock, msg);
         } catch (mediaErr) {
           console.error("[whatsapp/index] Media download failed:", mediaErr.message);
+        }
+
+        // Ignore empty messages that contain neither text nor media
+        if (!text.trim() && !mediaInfo) {
+          continue;
         }
 
         // Append to chat log
@@ -385,6 +416,7 @@ async function startSocket() {
         if (triggerMatched || (!isOwner && ANALYZE_NON_OWNER)) {
           sendIpc("incoming_message", {
             id: msgId,
+            key: msg.key,
             remoteJid: chatResolved.normalized,
             remoteJidAlt: chatResolved.lid || chatResolved.pn,
             chatResolved,
@@ -488,6 +520,42 @@ process.on("message", async (msg) => {
       });
     } catch (err) {
       console.error("[whatsapp/index] send_media error:", err.message);
+      sendIpc("action_result", {
+        requestId,
+        ok: false,
+        error: err.message
+      });
+    }
+  }
+
+  if (type === "send_reaction") {
+    const { requestId, to, key, messageId, emoji } = payload || {};
+    try {
+      if (!sock) {
+        throw new Error("Socket not initialized");
+      }
+      let targetKey = key;
+      if (!targetKey && messageId && messageStore.has(messageId)) {
+        targetKey = messageStore.get(messageId).key;
+      }
+      if (!targetKey) {
+        targetKey = {
+          remoteJid: to,
+          id: messageId
+        };
+      }
+      await sock.sendMessage(to || targetKey.remoteJid, {
+        react: {
+          text: emoji || "",
+          key: targetKey
+        }
+      });
+      sendIpc("action_result", {
+        requestId,
+        ok: true
+      });
+    } catch (err) {
+      console.error("[whatsapp/index] send_reaction error:", err.message);
       sendIpc("action_result", {
         requestId,
         ok: false,
