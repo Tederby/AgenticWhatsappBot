@@ -151,9 +151,9 @@ function startInternalBridge() {
       );
     }
 
-    if (method === "POST" && (url === "/send-message" || url === "/send-media" || url === "/send-reaction")) {
+    if (method === "POST" && (url === "/send-message" || url === "/send-media" || url === "/send-sticker" || url === "/send-reaction" || url === "/group-info")) {
       // Compaction cycle lock: Strictly forbid outbound WhatsApp messages during compaction
-      if (orchestratorState === "COMPACTING") {
+      if (orchestratorState === "COMPACTING" && url !== "/group-info") {
         res.writeHead(403, { "Content-Type": "application/json" });
         return res.end(
           JSON.stringify({
@@ -169,14 +169,14 @@ function startInternalBridge() {
           const parsed = JSON.parse(body);
 
           if (url === "/send-message") {
-            const { to, text, quoteMessageId } = parsed;
+            const { to, text, quoteMessageId, mentions } = parsed;
             if (!to || !text) {
               res.writeHead(400, { "Content-Type": "application/json" });
               return res.end(JSON.stringify({ error: "Missing required fields: to, text" }));
             }
 
             workerRepliedDuringTurn = true;
-            const result = await sendWaAction("send_message", { to, text, quoteMessageId });
+            const result = await sendWaAction("send_message", { to, text, quoteMessageId, mentions });
             res.writeHead(200, { "Content-Type": "application/json" });
             return res.end(JSON.stringify(result));
           }
@@ -208,6 +208,32 @@ function startInternalBridge() {
             return res.end(JSON.stringify(result));
           }
 
+          if (url === "/send-sticker") {
+            const { to, filePath } = parsed;
+            if (!to || !filePath) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              return res.end(JSON.stringify({ error: "Missing required fields: to, filePath" }));
+            }
+
+            const resolvedPath = path.isAbsolute(filePath) ? filePath : path.resolve(config.rootDir, filePath);
+            const inSandbox = resolvedPath.startsWith(config.sandboxDir);
+            const inTempMedia = resolvedPath.startsWith(config.tempMediaDir);
+
+            if (!inSandbox && !inTempMedia) {
+              res.writeHead(403, { "Content-Type": "application/json" });
+              return res.end(
+                JSON.stringify({
+                  error: "Security violation: Sticker media must reside in sandbox/ or temp/media/"
+                })
+              );
+            }
+
+            workerRepliedDuringTurn = true;
+            const result = await sendWaAction("send_sticker", { to, filePath: resolvedPath });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify(result));
+          }
+
           if (url === "/send-reaction") {
             const { to, messageId, emoji, key } = parsed;
             if (!to && !key?.remoteJid) {
@@ -216,6 +242,18 @@ function startInternalBridge() {
             }
 
             const result = await sendWaAction("send_reaction", { to, messageId, emoji, key });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify(result));
+          }
+
+          if (url === "/group-info") {
+            const { groupJid } = parsed;
+            if (!groupJid) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              return res.end(JSON.stringify({ error: "Missing required field: groupJid" }));
+            }
+
+            const result = await sendWaAction("group_info", { groupJid });
             res.writeHead(200, { "Content-Type": "application/json" });
             return res.end(JSON.stringify(result));
           }

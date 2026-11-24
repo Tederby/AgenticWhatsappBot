@@ -136,17 +136,21 @@ if (!DISABLE_WA_MESSAGING) {
   // Tool 2: wa_send_message
   server.tool(
     "wa_send_message",
-    "Send a text message or reply quote to a WhatsApp recipient",
+    "Send a text message or reply quote to a WhatsApp recipient with optional @mentions",
     {
       to: z.string().describe("Target WhatsApp recipient JID (e.g. 628xxxxxxxxxx@s.whatsapp.net or group JID)"),
-      text: z.string().min(1).describe("Message text content to send"),
-      quoteMessageId: z.string().optional().describe("Optional message ID to quote as a contextual reply")
+      text: z.string().min(1).describe("Message text content to send (can include @phone or @lid to tag)"),
+      quoteMessageId: z.string().optional().describe("Optional message ID to quote as a contextual reply"),
+      mentions: z.array(z.string()).optional().describe("Optional list of JIDs or phone numbers to tag/mention in this message")
     },
-    async ({ to, text, quoteMessageId }) => {
+    async ({ to, text, quoteMessageId, mentions }) => {
       console.error(`[wa-mcp-server] Handling wa_send_message to ${to}`);
       const payload = { to, text };
       if (quoteMessageId) {
         payload.quoteMessageId = quoteMessageId;
+      }
+      if (Array.isArray(mentions) && mentions.length > 0) {
+        payload.mentions = mentions;
       }
       const result = await callBridge("/send-message", "POST", payload);
       if (!result.ok) {
@@ -230,6 +234,101 @@ if (!DISABLE_WA_MESSAGING) {
         };
       }
 
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(result.data, null, 2)
+          }
+        ]
+      };
+    }
+  );
+
+  // Tool 3b: wa_send_sticker
+  server.tool(
+    "wa_send_sticker",
+    "Send an image, video, or WebP file as a native WhatsApp sticker (automatically converted via ffmpeg if needed)",
+    {
+      to: z.string().describe("Target WhatsApp recipient JID"),
+      filePath: z.string().describe("Local filesystem path to sticker or image file in sandbox/ or temp/media/")
+    },
+    async ({ to, filePath }) => {
+      console.error(`[wa-mcp-server] Handling wa_send_sticker to ${to}, file: ${filePath}`);
+
+      const safeSandbox = resolveSafePath("sandbox", filePath);
+      const safeTempMedia = resolveSafePath(path.join("temp", "media"), filePath);
+      const verifiedPath = safeSandbox || safeTempMedia;
+
+      if (!verifiedPath) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Security Violation: File path '${filePath}' is not permitted. Must reside in sandbox/ or temp/media/.`
+            }
+          ]
+        };
+      }
+
+      if (!fs.existsSync(verifiedPath)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `File Not Found: Target file '${verifiedPath}' does not exist.`
+            }
+          ]
+        };
+      }
+
+      const result = await callBridge("/send-sticker", "POST", { to, filePath: verifiedPath });
+      if (!result.ok) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Failed to send WhatsApp sticker: ${result.error || JSON.stringify(result.data)}`
+            }
+          ]
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(result.data, null, 2)
+          }
+        ]
+      };
+    }
+  );
+
+  // Tool 3c: wa_group_info
+  server.tool(
+    "wa_group_info",
+    "Fetch WhatsApp group metadata, member count, and participant lists (including admin roles and member IDs to tag)",
+    {
+      groupJid: z.string().describe("Target WhatsApp group JID (e.g. 123456789-987654@g.us)")
+    },
+    async ({ groupJid }) => {
+      console.error(`[wa-mcp-server] Handling wa_group_info for ${groupJid}`);
+      const result = await callBridge("/group-info", "POST", { groupJid });
+      if (!result.ok) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Failed to fetch group info: ${result.error || JSON.stringify(result.data)}`
+            }
+          ]
+        };
+      }
       return {
         content: [
           {

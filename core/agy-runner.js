@@ -287,12 +287,12 @@ export function buildDispatcherPrompt(msgData) {
   lines.push(`"""`);
   lines.push(``);
   lines.push(`DISPATCHER DIRECTIVES:`);
-  lines.push(`1. INSTANT ACKNOWLEDGEMENT: WhatsApp users dislike long delays. Immediately call 'wa_send_message' to acknowledge receipt (e.g., "Tunggu dulu ya, aku coba cek...", "Sedang mengunduh...", atau sapaan ramah).`);
-  lines.push(`2. TASK TRIAGE & CLASSIFICATION:`);
-  lines.push(`   - Case A: Simple chat, greeting, or direct question you can answer immediately without running scripts or external research.`);
-  lines.push(`     -> Reply directly to the user with 'wa_send_message' or in your final response. DO NOT invoke Deep Worker.`);
-  lines.push(`   - Case B: The request requires deep research (e.g. AniList search, scraping, checking recent news), bash execution, video/audio download (yt-dlp), code generation/execution, or file analysis in sandbox.`);
-  lines.push(`     -> You MUST output a structured task directive block in your output for the Tier 2 Worker specialist:`);
+  lines.push(`1. INSTANT ACKNOWLEDGEMENT / FAST ACTION: WhatsApp users dislike delays. Be snappy and responsive!`);
+  lines.push(`2. TASK TRIAGE & TOOLS:`);
+  lines.push(`   - Case A: Simple chat, greeting, tag/mention someone, send sticker, group check, or direct question.`);
+  lines.push(`     -> Execute DIRECTLY! You have local tools: 'wa_send_message' (supports mentions array or @phone in text), 'wa_send_sticker' (sends/converts stickers), 'wa_group_info' (lists group members), and 'wa_react'. DO NOT delegate to Deep Worker if you can do it directly!`);
+  lines.push(`   - Case B: The request requires heavy research (e.g. AniList search, scraping, checking recent news), bash execution, video/audio download (yt-dlp), complex code generation/execution, or file analysis in sandbox.`);
+  lines.push(`     -> First send a quick ack via 'wa_send_message' ("Tunggu sebentar, aku coba cek..."), then output a structured task directive block for Tier 2 Worker:`);
   lines.push(`        <<<DEEP_WORKER_TASK>>>`);
   lines.push(`        [Detailed description of what the Tier 2 Worker must research, execute, or download]`);
   lines.push(`        <<<END_DEEP_WORKER_TASK>>>`);
@@ -341,10 +341,13 @@ export function buildWorkerPrompt(msgData, workerTask) {
   lines.push(`1. You have access to bash, tools, and the sandbox environment. All code execution, downloads (yt-dlp), and temporary file creation MUST take place inside 'sandbox/'.`);
   lines.push(`2. For research tasks (like AniList, Anime season, or web queries): use curl, python scripts, or web endpoints to retrieve authentic, high-quality data.`);
   lines.push(`3. Deliberately check and verify your results before completing.`);
-  lines.push(`4. Deliver your results:`);
-  lines.push(`   - Call 'wa_send_message' to send formatted results, OR`);
-  lines.push(`   - Call 'wa_send_media' if sending downloaded media from 'sandbox/' or 'temp/media/', OR`);
-  lines.push(`   - Print your clean, comprehensive answer in your final output so the orchestrator can deliver it.`);
+  lines.push(`4. Deliver your results using the appropriate WhatsApp tools:`);
+  lines.push(`   - 'wa_send_message': Send text with optional mentions (array of JIDs or @phone in text).`);
+  lines.push(`   - 'wa_send_sticker': Send an image/video as a native WhatsApp sticker (auto-converts via ffmpeg).`);
+  lines.push(`   - 'wa_send_media': Send media files (video, audio, image, doc) from sandbox/ or temp/media/.`);
+  lines.push(`   - 'wa_group_info': Retrieve group members, participant list, and admin roles.`);
+  lines.push(`   - 'wa_react': Send an emoji reaction.`);
+  lines.push(`   - Or print your clean answer in your final output so orchestrator can deliver it.`);
   lines.push(`5. Language: Indonesian. Never access .env or secret server files.`);
 
   return lines.join("\n");

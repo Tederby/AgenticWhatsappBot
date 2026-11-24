@@ -10,6 +10,7 @@
 import "dotenv/config";
 import path from "node:path";
 import fs from "node:fs";
+import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import readline from "node:readline/promises";
 import makeWASocket, {
@@ -462,7 +463,7 @@ process.on("message", async (msg) => {
   const { type, payload } = msg;
 
   if (type === "send_message") {
-    const { requestId, to, text, quoteMessageId } = payload || {};
+    const { requestId, to, text, quoteMessageId, mentions = [] } = payload || {};
     try {
       if (!sock) {
         throw new Error("Socket not initialized");
@@ -471,7 +472,46 @@ process.on("message", async (msg) => {
       if (quoteMessageId && messageStore.has(quoteMessageId)) {
         options.quoted = messageStore.get(quoteMessageId);
       }
-      const sent = await sock.sendMessage(to, { text }, options);
+
+      // Auto-extract any @tag mentions from text (e.g., @628123456789 or @249847424774241)
+      const extractedMentions = [];
+      const tagRegex = /@(\d{7,16})/g;
+      let match;
+      while ((match = tagRegex.exec(text)) !== null) {
+        const idNumber = match[1];
+        if (idNumber.length >= 14) {
+          extractedMentions.push(`${idNumber}@lid`);
+        } else {
+          extractedMentions.push(`${idNumber}@s.whatsapp.net`);
+        }
+      }
+
+      const rawMentions = [...(Array.isArray(mentions) ? mentions : []), ...extractedMentions];
+      const resolvedMentions = [];
+
+      for (const m of rawMentions) {
+        if (!m || typeof m !== "string") continue;
+        let clean = m.trim().replace(/^@/, "");
+        if (!clean.includes("@")) {
+          const digits = clean.replace(/\D/g, "");
+          if (digits.length >= 14) {
+            clean = `${digits}@lid`;
+          } else if (digits.length > 0) {
+            clean = `${digits}@s.whatsapp.net`;
+          }
+        }
+        if (clean.includes("@")) {
+          resolvedMentions.push(clean);
+        }
+      }
+
+      const uniqueMentions = [...new Set(resolvedMentions)];
+      const messageContent = { text };
+      if (uniqueMentions.length > 0) {
+        messageContent.mentions = uniqueMentions;
+      }
+
+      const sent = await sock.sendMessage(to, messageContent, options);
       if (sent?.key?.id) {
         recordSentMessageId(sent.key.id);
       }
@@ -508,7 +548,10 @@ process.on("message", async (msg) => {
       const ext = path.extname(fullPath).toLowerCase();
       let mediaPayload = null;
 
-      if ([".jpg", ".jpeg", ".png", ".webp"].includes(ext)) {
+      if (ext === ".webp") {
+        // WebP in WhatsApp must be dispatched strictly as sticker
+        mediaPayload = { sticker: buffer };
+      } else if ([".jpg", ".jpeg", ".png"].includes(ext)) {
         mediaPayload = { image: buffer, caption };
       } else if ([".mp4", ".mov"].includes(ext)) {
         mediaPayload = { video: buffer, caption };
@@ -534,6 +577,102 @@ process.on("message", async (msg) => {
       });
     } catch (err) {
       console.error("[whatsapp/index] send_media error:", err.message);
+      sendIpc("action_result", {
+        requestId,
+        ok: false,
+        error: err.message
+      });
+    }
+  }
+
+  if (type === "send_sticker") {
+    const { requestId, to, filePath } = payload || {};
+    try {
+      if (!sock) {
+        throw new Error("Socket not initialized");
+      }
+      const fullPath = path.isAbsolute(filePath)
+        ? filePath
+        : path.resolve(ROOT_DIR, filePath);
+
+      if (!fs.existsSync(fullPath)) {
+        throw new Error(`File not found: ${fullPath}`);
+      }
+
+      const ext = path.extname(fullPath).toLowerCase();
+      let stickerBuffer = null;
+
+      if (ext === ".webp") {
+        stickerBuffer = fs.readFileSync(fullPath);
+      } else {
+        // Convert image/video to 512x512 WebP sticker using ffmpeg
+        const tmpSticker = path.join(ROOT_DIR, "sandbox", `stk_${Date.now()}.webp`);
+        try {
+          execSync(
+            `ffmpeg -y -i "${fullPath}" -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=15,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000" -vcodec libwebp -lossless 0 -compression_level 4 -q:v 70 -loop 0 -an -vsync 0 "${tmpSticker}"`,
+            { stdio: "ignore", timeout: 20000 }
+          );
+          if (fs.existsSync(tmpSticker)) {
+            stickerBuffer = fs.readFileSync(tmpSticker);
+            try {
+              fs.unlinkSync(tmpSticker);
+            } catch {}
+          }
+        } catch (convErr) {
+          console.error("[whatsapp/index] ffmpeg sticker conversion failed:", convErr.message);
+        }
+
+        if (!stickerBuffer) {
+          throw new Error("Failed to convert media to WhatsApp sticker via ffmpeg");
+        }
+      }
+
+      const sent = await sock.sendMessage(to, { sticker: stickerBuffer });
+      if (sent?.key?.id) {
+        recordSentMessageId(sent.key.id);
+      }
+      sendIpc("action_result", {
+        requestId,
+        ok: true,
+        messageId: sent?.key?.id
+      });
+    } catch (err) {
+      console.error("[whatsapp/index] send_sticker error:", err.message);
+      sendIpc("action_result", {
+        requestId,
+        ok: false,
+        error: err.message
+      });
+    }
+  }
+
+  if (type === "group_info") {
+    const { requestId, groupJid } = payload || {};
+    try {
+      if (!sock) {
+        throw new Error("Socket not initialized");
+      }
+      const metadata = await sock.groupMetadata(groupJid);
+      const participants = (metadata.participants || []).map((p) => {
+        return {
+          id: p.id,
+          admin: p.admin || null
+        };
+      });
+      sendIpc("action_result", {
+        requestId,
+        ok: true,
+        data: {
+          id: metadata.id,
+          subject: metadata.subject,
+          owner: metadata.owner,
+          desc: metadata.desc,
+          size: participants.length,
+          participants
+        }
+      });
+    } catch (err) {
+      console.error("[whatsapp/index] group_info error:", err.message);
       sendIpc("action_result", {
         requestId,
         ok: false,

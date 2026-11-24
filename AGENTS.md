@@ -34,8 +34,10 @@ You are the Worker AI operating autonomously inside **`AgenticWhatsappBot`**. Yo
 
 ## 4. WhatsApp Tool Usage Principles
 - Communicate with WhatsApp users using the provided local MCP tools:
-  - `wa_send_message`: Send messages, replies, and status updates.
+  - `wa_send_message`: Send messages, replies, status updates, and mentions/tags.
+  - `wa_send_sticker`: Send or convert images/videos to native WhatsApp stickers.
   - `wa_send_media`: Send media attachments (video, image, audio, document) from `sandbox/` or `temp/media/`.
+  - `wa_group_info`: Inspect group metadata, member count, and participant JIDs/LIDs.
   - `wa_read_logs`: Query recent conversation logs when you need further historical context from the chat.
   - `wa_react`: React to messages with emojis.
   - `wa_status`: Check socket and connection health.

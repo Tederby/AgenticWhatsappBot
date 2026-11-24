@@ -43,7 +43,7 @@ export const config = {
 
   // Tier 2: Deep Sandbox Specialist (Code, tools, scraper, media)
   workerModel: process.env.WORKER_MODEL || process.env.AGY_MODEL || "gemini-3.8-flash",
-  workerEffort: process.env.WORKER_EFFORT || "high",
+  workerEffort: process.env.WORKER_EFFORT || "medium",
   workerTimeoutMs: Number.parseInt(process.env.WORKER_TIMEOUT_MS, 10) || 300000,
 
   // Tier 3: Supervisor Compactor & Memory Auditor (Offline, no WA messaging)
