@@ -11,7 +11,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fork } from "node:child_process";
 import config from "./config.js";
-import { runWorkerAgy, buildWorkerPrompt } from "./agy-runner.js";
+import {
+  runDispatcherAgy,
+  runWorkerAgy,
+  buildDispatcherPrompt,
+  buildWorkerPrompt,
+  pruneAgyBrainHistory,
+  deleteAgySessionBrain
+} from "./agy-runner.js";
 
 // Ensure required directories and runtime files exist
 function bootstrapWorkspace() {
@@ -548,24 +555,110 @@ async function processQueue() {
 
   try {
     const session = getOrCreateSession(msgData.remoteJid);
-    const prompt = buildWorkerPrompt(msgData);
+    const dispatcherPrompt = buildDispatcherPrompt(msgData);
 
     console.log(
-      `[orchestrator] Running Worker agy for ${msgData.isOwner ? "Owner" : "User"} in ${msgData.remoteJid} (Turn ${session.turnCount + 1}/${config.maxSessionTurns}, Session: ${session.sessionId || "new"})...`
+      `[orchestrator] Running Tier 1 Dispatcher for ${msgData.isOwner ? "Owner" : "User"} in ${msgData.remoteJid} (Turn ${session.turnCount + 1}/${config.maxSessionTurns}, Model: ${config.dispatcherModel})...`
     );
 
-    const workerRes = await runWorkerAgy({
-      prompt,
+    // =========================================================================
+    // TIER 1: Fast Interactive Dispatcher (Instant ack & triage)
+    // =========================================================================
+    const dispatcherRes = await runDispatcherAgy({
+      prompt: dispatcherPrompt,
       continueSession: Boolean(session.sessionId),
       sessionId: session.sessionId,
       project: "whatsapp-bot",
       signal: currentWorkerAbortController.signal
     });
 
-    turnSucceeded = Boolean(workerRes?.ok);
-    if (workerRes.sessionId) {
-      session.sessionId = workerRes.sessionId;
+    if (dispatcherRes?.sessionId) {
+      session.sessionId = dispatcherRes.sessionId;
     }
+
+    // Check if Tier 1 identified a task requiring Tier 2 Deep Sandbox Worker
+    let deepWorkerTask = null;
+    const taskMatch = (dispatcherRes?.stdout || "").match(
+      /(?:<<<DEEP_WORKER_TASK>>>|\[DEEP_WORKER_TASK\])([\s\S]*?)(?:<<<END_DEEP_WORKER_TASK>>>|\[\/DEEP_WORKER_TASK\])/i
+    );
+    if (taskMatch) {
+      deepWorkerTask = taskMatch[1].trim();
+    }
+
+    // Heuristic fallback: if user prompt includes media URLs, code scripts, or research keywords and worker was not explicitly invoked
+    const promptText = (msgData.promptText || msgData.text || "").toLowerCase();
+    const needsDeepWorkerHeuristic =
+      !deepWorkerTask &&
+      !workerRepliedDuringTurn &&
+      (promptText.includes("http://") ||
+        promptText.includes("https://") ||
+        promptText.includes("anilist") ||
+        promptText.includes("download") ||
+        promptText.includes("unduh") ||
+        promptText.includes("rekomendasikan") ||
+        promptText.includes("cari"));
+
+    if (needsDeepWorkerHeuristic) {
+      deepWorkerTask = msgData.promptText || msgData.text;
+    }
+
+    // =========================================================================
+    // TIER 2: Deep Sandbox Worker Specialist (Bash, Tools, Ephemeral Sandbox)
+    // =========================================================================
+    let workerOutputSnippet = "";
+    if (deepWorkerTask) {
+      console.log(
+        `[orchestrator] Invoking Tier 2 Deep Worker Specialist (Model: ${config.workerModel}, Effort: ${config.workerEffort})...`
+      );
+      workerRepliedDuringTurn = false; // Reset to track worker's tool deliveries
+
+      const workerPrompt = buildWorkerPrompt(msgData, deepWorkerTask);
+      const workerRes = await runWorkerAgy({
+        prompt: workerPrompt,
+        signal: currentWorkerAbortController.signal
+      });
+
+      turnSucceeded = Boolean(workerRes?.ok);
+      workerOutputSnippet = (workerRes?.stdout || "").slice(0, 300);
+
+      // Token & Disk Hygiene: Ephemeral Worker session brain cleanup
+      if (workerRes?.sessionId && config.cleanupAgyHistory) {
+        deleteAgySessionBrain(workerRes.sessionId);
+      }
+
+      // Fallback: If Worker didn't call wa_send_message or wa_send_media, dispatch clean stdout
+      if (workerRes?.ok && !workerRepliedDuringTurn && workerRes.stdout && workerRes.stdout.trim().length > 0) {
+        // Strip any internal directive tags from output before sending to WhatsApp
+        const cleanStdout = workerRes.stdout
+          .replace(/<<<DEEP_WORKER_TASK>>>[\s\S]*?<<<END_DEEP_WORKER_TASK>>>/gi, "")
+          .replace(/\[DEEP_WORKER_TASK\][\s\S]*?\[\/DEEP_WORKER_TASK\]/gi, "")
+          .trim()
+          .slice(0, 3000);
+
+        if (cleanStdout) {
+          console.log(`[orchestrator] Sending Worker stdout output to ${msgData.remoteJid}...`);
+          await sendWaAction("send_message", { to: msgData.remoteJid, text: cleanStdout }).catch(() => {});
+        }
+      }
+    } else {
+      // Tier 1 answered directly without requiring Tier 2
+      turnSucceeded = Boolean(dispatcherRes?.ok);
+      workerOutputSnippet = (dispatcherRes?.stdout || "").slice(0, 300);
+
+      // Fallback: If Dispatcher didn't call wa_send_message, send its stdout
+      if (dispatcherRes?.ok && !workerRepliedDuringTurn && dispatcherRes.stdout && dispatcherRes.stdout.trim().length > 0) {
+        const cleanStdout = dispatcherRes.stdout
+          .replace(/<<<DEEP_WORKER_TASK>>>[\s\S]*?<<<END_DEEP_WORKER_TASK>>>/gi, "")
+          .trim()
+          .slice(0, 1500);
+
+        if (cleanStdout) {
+          console.log(`[orchestrator] Sending Dispatcher stdout reply to ${msgData.remoteJid}...`);
+          await sendWaAction("send_message", { to: msgData.remoteJid, text: cleanStdout }).catch(() => {});
+        }
+      }
+    }
+
     session.turnCount++;
     session.lastActive = Date.now();
 
@@ -573,26 +666,25 @@ async function processQueue() {
       turn: session.turnCount,
       sender: msgData.senderName || msgData.senderJid,
       prompt: msgData.promptText || msgData.text,
-      replySnippet: (workerRes.stdout || "").slice(0, 300)
+      replySnippet: workerOutputSnippet
     });
-
-    // Safety fallback: if worker did not call wa_send_message or wa_send_media, send stdout snippet
-    if (workerRes.ok && !workerRepliedDuringTurn && workerRes.stdout && workerRes.stdout.trim().length > 0) {
-      const fallbackText = workerRes.stdout.trim().slice(0, 1500);
-      console.log(`[orchestrator] Sending stdout fallback reply to ${msgData.remoteJid}...`);
-      await sendWaAction("send_message", { to: msgData.remoteJid, text: fallbackText }).catch(() => {});
-    }
 
     // Reset idle timer for this specific chat
     resetSessionIdleTimer(msgData.remoteJid);
 
-    // Max turns check for this chat: rotate to fresh session
+    // =========================================================================
+    // TIER 3 TRIGGER: Max turns check for this chat (Hard limit 10 turns)
+    // =========================================================================
     if (session.turnCount >= config.maxSessionTurns) {
       console.log(
-        `[orchestrator] Chat session ${msgData.remoteJid} reached max turns (${config.maxSessionTurns}). Rotating to fresh session.`
+        `[orchestrator] Chat session ${msgData.remoteJid} reached max turns (${config.maxSessionTurns}). Rotating session and scheduling compaction.`
       );
+      if (session.sessionId && config.cleanupAgyHistory) {
+        deleteAgySessionBrain(session.sessionId);
+      }
       session.sessionId = null;
       session.turnCount = 0;
+      pendingCompaction = true;
     }
   } catch (err) {
     console.error("[orchestrator] Error processing queue message:", err);
@@ -657,15 +749,23 @@ async function runCompactionAndPurge() {
     compactorChild.on("close", (code) => {
       console.log(`[orchestrator] Compactor finished with code ${code}. Purging active chat sessions.`);
 
-      // Purge all chat sessions
+      // Purge all chat sessions and cleanup brain history
       for (const [jid, s] of chatSessions.entries()) {
         if (s.idleTimer) clearTimeout(s.idleTimer);
+        if (s.sessionId && config.cleanupAgyHistory) {
+          deleteAgySessionBrain(s.sessionId);
+        }
         s.sessionId = null;
         s.turnCount = 0;
         s.sessionLog = [];
       }
       chatSessions.clear();
       pendingCompaction = false;
+
+      // Routine brain history garbage collection
+      if (config.cleanupAgyHistory) {
+        pruneAgyBrainHistory({ maxAgeHours: config.historyRetentionHours });
+      }
 
       if (orchestratorState !== "STOPPED_LOGGED_OUT") {
         orchestratorState = "IDLE";

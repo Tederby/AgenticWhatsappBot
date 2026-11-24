@@ -34,14 +34,35 @@ export const config = {
 
   // CLI & Agent execution parameters (uses existing CLI auth directly)
   agyBin: process.env.AGY_BIN || "agy",
-  agyModel: process.env.AGY_MODEL || "gemini-3.8-flash-medium",
+
+  // Multi-tier model configurations
+  // Tier 1: Fast Interactive Dispatcher (Instant ack & triage)
+  dispatcherModel: process.env.DISPATCHER_MODEL || process.env.AGY_MODEL || "gemini-3.8-flash",
+  dispatcherEffort: process.env.DISPATCHER_EFFORT || "low",
+  dispatcherTimeoutMs: Number.parseInt(process.env.DISPATCHER_TIMEOUT_MS, 10) || 60000,
+
+  // Tier 2: Deep Sandbox Specialist (Code, tools, scraper, media)
+  workerModel: process.env.WORKER_MODEL || process.env.AGY_MODEL || "gemini-3.8-flash",
+  workerEffort: process.env.WORKER_EFFORT || "high",
+  workerTimeoutMs: Number.parseInt(process.env.WORKER_TIMEOUT_MS, 10) || 300000,
+
+  // Tier 3: Supervisor Compactor & Memory Auditor (Offline, no WA messaging)
+  supervisorModel: process.env.SUPERVISOR_MODEL || process.env.AGY_MODEL || "gemini-3.8-flash",
+  supervisorEffort: process.env.SUPERVISOR_EFFORT || "low",
+
+  // Backward compatibility alias
+  agyModel: process.env.AGY_MODEL || "gemini-3.8-flash",
   agyEffort: process.env.AGY_EFFORT || "medium",
+
   maxSessionTurns: Number.parseInt(process.env.MAX_SESSION_TURNS, 10) || 10,
   idlePurgeMs: Number.parseInt(process.env.IDLE_PURGE_MS, 10) || 600000,
   overviewMaxChars: Number.parseInt(process.env.OVERVIEW_MAX_CHARS, 10) || 2000,
-  workerTimeoutMs: Number.parseInt(process.env.WORKER_TIMEOUT_MS, 10) || 300000,
   autoRollbackOnCrash: process.env.AUTO_ROLLBACK_ON_CRASH === "true",
   logLevel: process.env.LOG_LEVEL || "info",
+
+  // Brain & Session Cleanliness
+  cleanupAgyHistory: process.env.CLEANUP_AGY_HISTORY !== "false",
+  historyRetentionHours: Number.parseInt(process.env.HISTORY_RETENTION_HOURS, 10) || 24,
 
   // Network & Bridge parameters
   internalBridgePort: Number.parseInt(process.env.INTERNAL_BRIDGE_PORT, 10) || 39173,

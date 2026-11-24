@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import config from "./config.js";
 
 /**
@@ -13,27 +15,28 @@ function resolveAgyBin() {
 }
 
 /**
- * Runs a Worker agy process with abort signal, timeout, and session management.
+ * Base executor for spawning an agy process with timeout, abort signal, and env controls.
  */
-export async function runWorkerAgy({
+async function executeAgy({
   prompt,
   continueSession = false,
   sessionId = null,
-  timeoutMs = config.workerTimeoutMs,
+  timeoutMs = 120000,
   signal = null,
   cwd = config.rootDir,
   project = "whatsapp-bot",
   model = config.agyModel,
-  effort = config.agyEffort
+  effort = config.agyEffort,
+  extraEnv = {}
 }) {
   const args = [];
 
-  // Isolate sessions under dedicated project to avoid polluting personal CLI history
+  // Isolate sessions under dedicated project
   if (project) {
     args.push("--project", project);
   }
 
-  // Fast & responsive model and reasoning effort settings
+  // Model & reasoning effort
   if (model) {
     args.push("--model", model);
   }
@@ -41,21 +44,23 @@ export async function runWorkerAgy({
     args.push("--effort", effort);
   }
 
-  // Auto-approve tool calls for headless non-interactive execution
+  // Headless execution: auto-approve tools
   args.push("--dangerously-skip-permissions");
 
-  // Build CLI arguments according to session continuity
+  // Session flags
   if (sessionId) {
     args.push("-r", sessionId, "-p", prompt);
   } else if (continueSession) {
     args.push("-c", "-p", prompt);
   } else {
-    // Guaranteed fresh session (first turn or post-purge)
     args.push("-p", prompt);
   }
 
   const executable = resolveAgyBin();
-  const env = { ...process.env, AGY_ROLE: "worker", DISABLE_WA_MESSAGING: "false" };
+  const env = {
+    ...process.env,
+    ...extraEnv
+  };
 
   return new Promise((resolve) => {
     let stdoutData = "";
@@ -84,7 +89,6 @@ export async function runWorkerAgy({
       });
     }
 
-    // Handle AbortSignal
     if (signal) {
       if (signal.aborted) {
         try {
@@ -118,7 +122,6 @@ export async function runWorkerAgy({
       );
     }
 
-    // Handle hard execution timeout
     if (timeoutMs > 0) {
       timeoutTimer = setTimeout(() => {
         timedOut = true;
@@ -161,7 +164,6 @@ export async function runWorkerAgy({
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (killTimer) clearTimeout(killTimer);
 
-      // Attempt to extract session / conversation ID from output if present
       let extractedSessionId = null;
       const sessionMatch = stdoutData.match(/Session ID:\s*([a-zA-Z0-9_-]+)/i);
       if (sessionMatch) {
@@ -182,9 +184,70 @@ export async function runWorkerAgy({
 }
 
 /**
- * Builds a structured, high-signal prompt for Worker agy.
+ * TIER 1: Fast Interactive Dispatcher
+ * Instant latency, acknowledges the user on WhatsApp, answers simple questions directly,
+ * or formulates a structured task for the Tier 2 Worker AI.
  */
-export function buildWorkerPrompt(msgData, options = {}) {
+export async function runDispatcherAgy({
+  prompt,
+  continueSession = false,
+  sessionId = null,
+  timeoutMs = config.dispatcherTimeoutMs,
+  signal = null,
+  cwd = config.rootDir,
+  project = "whatsapp-bot"
+}) {
+  return executeAgy({
+    prompt,
+    continueSession,
+    sessionId,
+    timeoutMs,
+    signal,
+    cwd,
+    project,
+    model: config.dispatcherModel,
+    effort: config.dispatcherEffort,
+    extraEnv: {
+      AGY_ROLE: "dispatcher",
+      DISABLE_WA_MESSAGING: "false"
+    }
+  });
+}
+
+/**
+ * TIER 2: Deep Sandbox Worker Specialist
+ * Runs with high reasoning effort in an EPHEMERAL task session (isolated from multi-turn chat history),
+ * executing bash commands, media processing, or deep code analysis inside sandbox/.
+ */
+export async function runWorkerAgy({
+  prompt,
+  timeoutMs = config.workerTimeoutMs,
+  signal = null,
+  cwd = config.rootDir,
+  project = "whatsapp-bot-worker"
+}) {
+  // Always run ephemeral without session resume (-p only) to prevent token bloat
+  return executeAgy({
+    prompt,
+    continueSession: false,
+    sessionId: null,
+    timeoutMs,
+    signal,
+    cwd,
+    project,
+    model: config.workerModel,
+    effort: config.workerEffort,
+    extraEnv: {
+      AGY_ROLE: "worker",
+      DISABLE_WA_MESSAGING: "false"
+    }
+  });
+}
+
+/**
+ * Builds the prompt for Tier 1: Fast Dispatcher.
+ */
+export function buildDispatcherPrompt(msgData) {
   const {
     id,
     remoteJid,
@@ -200,63 +263,156 @@ export function buildWorkerPrompt(msgData, options = {}) {
   } = msgData;
 
   const lines = [
-    `[INCOMING WHATSAPP MESSAGE]`,
+    `[TIER 1: INTERACTIVE WHATSAPP DISPATCHER]`,
     `- Message ID: ${id}`,
-    `- Chat JID (Target Recipient for replies): ${remoteJid}`,
-    `- Sender JID: ${senderJid}`,
-    `- Sender Name: ${senderName || "WhatsApp User"}`,
-    `- Role: ${isOwner ? "Owner (Full Authorization)" : "User"}`,
-    `- Chat Type: ${isGroup ? "Group Chat" : "Direct Message (1-on-1)"}`,
-    `- Trigger Type: ${triggerType || "Direct"}`
+    `- Recipient Chat JID: ${remoteJid}`,
+    `- Sender: ${senderName || "User"} (${senderJid})`,
+    `- Role: ${isOwner ? "Owner (Full Privilege)" : "User"}`,
+    `- Chat Type: ${isGroup ? "Group Chat" : "Direct Message"}`,
+    `- Trigger: ${triggerType || "Direct"}`
   ];
 
   if (quoted) {
-    lines.push(`- Quoted Context:`);
-    lines.push(`  ID: ${quoted.id}`);
-    lines.push(`  Sender: ${quoted.senderJid}`);
-    lines.push(`  Text: "${quoted.text}"`);
+    lines.push(`- Quoted Context: ID ${quoted.id} from ${quoted.senderJid}: "${quoted.text}"`);
   }
 
   if (mediaInfo) {
-    lines.push(`- Attached Inbound Media:`);
-    lines.push(`  Type: ${mediaInfo.mediaType}`);
-    lines.push(`  MIME: ${mediaInfo.mimetype}`);
-    lines.push(`  File Path: ${mediaInfo.filePath}`);
-    lines.push(`  Size: ${mediaInfo.sizeBytes} bytes`);
+    lines.push(`- Attached Media: ${mediaInfo.mediaType} (${mediaInfo.mimetype}, ${mediaInfo.filePath})`);
   }
 
   lines.push(``);
-  lines.push(`User Request / Prompt:`);
+  lines.push(`User Message:`);
   lines.push(`"""`);
   lines.push(promptText || text);
   lines.push(`"""`);
   lines.push(``);
-  lines.push(`AUTONOMOUS AGENT INSTRUCTIONS:`);
-  lines.push(`1. YOU ARE AN AUTONOMOUS AGENTIC AI ASSISTANT on WhatsApp. You think independently and decide which tools and calls to execute to fulfill the user's directive.`);
-  lines.push(`2. REAL-TIME PROGRESSIVE CHAT UPDATES (MULTI-STEP MESSAGING):`);
-  lines.push(`   - WhatsApp users dislike long silent pauses! When performing multi-step operations (like downloading videos, running code, analyzing data):`);
-  lines.push(`   - Immediately call 'wa_send_message' to acknowledge receipt (e.g., "⏳ Sedang memproses dan mengunduh video..."). This reassures the user instantly in chat!`);
-  lines.push(`   - You can call 'wa_send_message' MULTIPLE TIMES during your turn to report progress between tool executions.`);
-  lines.push(`   - Then perform the background work (bash / yt-dlp / script) and deliver the final result via 'wa_send_media' or 'wa_send_message'.`);
-  lines.push(`3. Handling Media Downloads & Code Tasks:`);
-  lines.push(`   - If the user asks to download a video or audio (e.g. TikTok, YouTube, Reddit, Instagram, Twitter/X, URL):`);
-  lines.push(`     * Step 1: Immediately send a quick status via 'wa_send_message' (e.g. "Sedang mengunduh video dari tautan...").`);
-  lines.push(`     * Step 2: Use bash to run: yt-dlp -o "sandbox/%(title)s.%(ext)s" "<url>"`);
-  lines.push(`     * Step 3: Once downloaded, dispatch the media file via 'wa_send_media' with a caption.`);
-  lines.push(`   - If the user asks for code execution, calculations, or data processing, execute scripts strictly inside 'sandbox/'.`);
-  lines.push(`4. Available Tool Calls:`);
-  lines.push(`   - 'wa_send_message': Send text messages (can be called multiple times during one turn!).`);
-  lines.push(`   - 'wa_send_media': Send media files from sandbox/ or temp/media/ (video, image, audio, doc).`);
-  lines.push(`   - 'wa_read_logs': If you need further chat context or historical messages from this group/DM, call wa_read_logs({ chatJid: "${remoteJid}", limit: 20 }).`);
-  lines.push(`   - 'wa_react': Send an emoji reaction to a message.`);
-  lines.push(`5. Communication & Speed:`);
-  lines.push(`   - Be fast, concise, and helpful (reply in Indonesian).`);
-  lines.push(`   - Keep sandbox writes strictly within 'sandbox/'. Never read or expose .env or server secrets.`);
+  lines.push(`DISPATCHER DIRECTIVES:`);
+  lines.push(`1. INSTANT ACKNOWLEDGEMENT: WhatsApp users dislike long delays. Immediately call 'wa_send_message' to acknowledge receipt (e.g., "Tunggu dulu ya, aku coba cek...", "Sedang mengunduh...", atau sapaan ramah).`);
+  lines.push(`2. TASK TRIAGE & CLASSIFICATION:`);
+  lines.push(`   - Case A: Simple chat, greeting, or direct question you can answer immediately without running scripts or external research.`);
+  lines.push(`     -> Reply directly to the user with 'wa_send_message' or in your final response. DO NOT invoke Deep Worker.`);
+  lines.push(`   - Case B: The request requires deep research (e.g. AniList search, scraping, checking recent news), bash execution, video/audio download (yt-dlp), code generation/execution, or file analysis in sandbox.`);
+  lines.push(`     -> You MUST output a structured task directive block in your output for the Tier 2 Worker specialist:`);
+  lines.push(`        <<<DEEP_WORKER_TASK>>>`);
+  lines.push(`        [Detailed description of what the Tier 2 Worker must research, execute, or download]`);
+  lines.push(`        <<<END_DEEP_WORKER_TASK>>>`);
+  lines.push(`3. Language: Always communicate naturally in Indonesian.`);
 
   return lines.join("\n");
 }
 
+/**
+ * Builds the prompt for Tier 2: Deep Sandbox Specialist.
+ */
+export function buildWorkerPrompt(msgData, workerTask) {
+  const {
+    id,
+    remoteJid,
+    senderJid,
+    senderName,
+    isOwner,
+    isGroup,
+    text,
+    promptText,
+    mediaInfo
+  } = msgData;
+
+  const lines = [
+    `[TIER 2: DEEP SANDBOX WORKER SPECIALIST]`,
+    `- Target WhatsApp Chat JID: ${remoteJid}`,
+    `- User: ${senderName || "User"} (${senderJid}) [${isOwner ? "Owner" : "User"}]`,
+    `- Chat Type: ${isGroup ? "Group" : "DM"}`,
+    `- Message ID: ${id}`
+  ];
+
+  if (mediaInfo) {
+    lines.push(`- Inbound File: ${mediaInfo.filePath} (${mediaInfo.mediaType})`);
+  }
+
+  lines.push(``);
+  lines.push(`Original User Prompt: "${promptText || text}"`);
+  lines.push(``);
+  lines.push(`Assigned Task Objective:`);
+  lines.push(`"""`);
+  lines.push(workerTask || promptText || text);
+  lines.push(`"""`);
+  lines.push(``);
+  lines.push(`SPECIALIST INSTRUCTIONS:`);
+  lines.push(`1. You have access to bash, tools, and the sandbox environment. All code execution, downloads (yt-dlp), and temporary file creation MUST take place inside 'sandbox/'.`);
+  lines.push(`2. For research tasks (like AniList, Anime season, or web queries): use curl, python scripts, or web endpoints to retrieve authentic, high-quality data.`);
+  lines.push(`3. Deliberately check and verify your results before completing.`);
+  lines.push(`4. Deliver your results:`);
+  lines.push(`   - Call 'wa_send_message' to send formatted results, OR`);
+  lines.push(`   - Call 'wa_send_media' if sending downloaded media from 'sandbox/' or 'temp/media/', OR`);
+  lines.push(`   - Print your clean, comprehensive answer in your final output so the orchestrator can deliver it.`);
+  lines.push(`5. Language: Indonesian. Never access .env or secret server files.`);
+
+  return lines.join("\n");
+}
+
+/**
+ * Safe cleanup of agy-cli brain transcripts and conversation files on the VPS to prevent disk bloat.
+ */
+export function pruneAgyBrainHistory({ maxAgeHours = 24, excludeSessionIds = [] } = {}) {
+  try {
+    const home = process.env.HOME || "/root";
+    const brainDir = path.join(home, ".gemini", "antigravity-cli", "brain");
+    if (!fs.existsSync(brainDir)) return { prunedCount: 0 };
+
+    const now = Date.now();
+    const maxAgeMs = maxAgeHours * 60 * 60 * 1000;
+    const entries = fs.readdirSync(brainDir, { withFileTypes: true });
+    let prunedCount = 0;
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (excludeSessionIds.includes(entry.name)) continue;
+
+      const entryPath = path.join(brainDir, entry.name);
+      try {
+        const stat = fs.statSync(entryPath);
+        if (now - stat.mtimeMs > maxAgeMs) {
+          fs.rmSync(entryPath, { recursive: true, force: true });
+          prunedCount++;
+          console.log(`[history-cleaner] Pruned expired agy brain directory: ${entry.name}`);
+        }
+      } catch {}
+    }
+
+    return { prunedCount };
+  } catch (err) {
+    console.warn(`[history-cleaner] Warning during brain history pruning: ${err.message}`);
+    return { prunedCount: 0, error: err.message };
+  }
+}
+
+/**
+ * Deletes a specific purged agy session brain directory.
+ */
+export function deleteAgySessionBrain(sessionId) {
+  if (!sessionId || typeof sessionId !== "string") return false;
+  // Strictly validate ID shape to prevent directory traversal
+  if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) return false;
+
+  try {
+    const home = process.env.HOME || "/root";
+    const targetDir = path.join(home, ".gemini", "antigravity-cli", "brain", sessionId);
+    if (fs.existsSync(targetDir)) {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+      console.log(`[history-cleaner] Deleted purged agy session: ${sessionId}`);
+      return true;
+    }
+  } catch (err) {
+    console.warn(`[history-cleaner] Failed to delete session brain ${sessionId}: ${err.message}`);
+  }
+  return false;
+}
+
 export default {
+  runDispatcherAgy,
   runWorkerAgy,
-  buildWorkerPrompt
+  buildDispatcherPrompt,
+  buildWorkerPrompt,
+  pruneAgyBrainHistory,
+  deleteAgySessionBrain
 };

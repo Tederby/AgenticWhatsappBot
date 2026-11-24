@@ -211,7 +211,19 @@ ${JSON.stringify(sessionSummary, null, 2)}
   };
 
   try {
-    const res = spawnSync(bin, ["-p", supervisorPrompt], {
+    const compactorArgs = [
+      "--project",
+      "whatsapp-bot-compactor",
+      "--model",
+      config.supervisorModel,
+      "--effort",
+      config.supervisorEffort,
+      "--dangerously-skip-permissions",
+      "-p",
+      supervisorPrompt
+    ];
+
+    const res = spawnSync(bin, compactorArgs, {
       cwd: config.rootDir,
       env,
       encoding: "utf-8",
