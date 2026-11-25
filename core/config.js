@@ -28,6 +28,7 @@ export const config = {
   userCooldownMs: Number.parseInt(process.env.USER_COOLDOWN_MS, 10) || 5000,
   queueTtlMs: Number.parseInt(process.env.QUEUE_TTL_MS, 10) || 120000,
   maxQueueSize: Number.parseInt(process.env.MAX_QUEUE_SIZE, 10) || 10,
+  maxConcurrentWorkers: Number.parseInt(process.env.MAX_CONCURRENT_WORKERS, 10) || 3,
 
   // Pairing parameters
   pairingPhoneNumber: (process.env.PAIRING_PHONE_NUMBER || "").replace(/\D/g, "") || null,
@@ -71,6 +72,7 @@ export const config = {
   rootDir: ROOT_DIR,
   authDir: path.join(ROOT_DIR, "auth_info"),
   sandboxDir: path.join(ROOT_DIR, "sandbox"),
+  runsDir: path.join(ROOT_DIR, "sandbox", "runs"),
   payloadsDir: path.join(ROOT_DIR, "sandbox", "payloads"),
   tempMediaDir: path.join(ROOT_DIR, "temp", "media"),
   logsDir: path.join(ROOT_DIR, "logs"),

@@ -304,7 +304,7 @@ export function buildDispatcherPrompt(msgData) {
 /**
  * Builds the prompt for Tier 2: Deep Sandbox Specialist.
  */
-export function buildWorkerPrompt(msgData, workerTask) {
+export function buildWorkerPrompt(msgData, workerTask, taskSandboxDir = null) {
   const {
     id,
     remoteJid,
@@ -325,6 +325,10 @@ export function buildWorkerPrompt(msgData, workerTask) {
     `- Message ID: ${id}`
   ];
 
+  if (taskSandboxDir) {
+    lines.push(`- Dedicated Task Sandbox: ${taskSandboxDir}`);
+  }
+
   if (mediaInfo) {
     lines.push(`- Inbound File: ${mediaInfo.filePath} (${mediaInfo.mediaType})`);
   }
@@ -338,7 +342,13 @@ export function buildWorkerPrompt(msgData, workerTask) {
   lines.push(`"""`);
   lines.push(``);
   lines.push(`SPECIALIST INSTRUCTIONS:`);
-  lines.push(`1. You have access to bash, tools, and the sandbox environment. All code execution, downloads (yt-dlp), and temporary file creation MUST take place inside 'sandbox/'.`);
+  lines.push(`1. You have access to bash, tools, and an isolated ephemeral sub-sandbox workspace.`);
+  if (taskSandboxDir) {
+    lines.push(`   - Your working directory is: ${taskSandboxDir}`);
+    lines.push(`   - All code execution, downloads (yt-dlp), scripts, and temporary files MUST be created inside this workspace directory or 'sandbox/'.`);
+  } else {
+    lines.push(`   - All code execution, downloads (yt-dlp), and temporary file creation MUST take place inside 'sandbox/'.`);
+  }
   lines.push(`2. For research tasks (like AniList, Anime season, or web queries): use curl, python scripts, or web endpoints to retrieve authentic, high-quality data.`);
   lines.push(`3. Deliberately check and verify your results before completing.`);
   lines.push(`4. Deliver your results using the appropriate WhatsApp tools:`);
@@ -411,11 +421,29 @@ export function deleteAgySessionBrain(sessionId) {
   return false;
 }
 
+/**
+ * Safe cleanup of an ephemeral task run directory in sandbox/runs/<taskId>.
+ */
+export function cleanupTaskRunDir(taskDir) {
+  if (!taskDir || typeof taskDir !== "string") return false;
+  try {
+    if (fs.existsSync(taskDir)) {
+      fs.rmSync(taskDir, { recursive: true, force: true });
+      console.log(`[sandbox-cleaner] Cleaned up ephemeral task directory: ${path.basename(taskDir)}`);
+      return true;
+    }
+  } catch (err) {
+    console.warn(`[sandbox-cleaner] Warning: Failed to cleanup task directory ${taskDir}: ${err.message}`);
+  }
+  return false;
+}
+
 export default {
   runDispatcherAgy,
   runWorkerAgy,
   buildDispatcherPrompt,
   buildWorkerPrompt,
   pruneAgyBrainHistory,
-  deleteAgySessionBrain
+  deleteAgySessionBrain,
+  cleanupTaskRunDir
 };

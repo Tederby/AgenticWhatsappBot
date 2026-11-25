@@ -2,7 +2,7 @@
 /**
  * AgenticWhatsappBot - Master Orchestrator Process
  *
- * Coordinates the Baileys child socket process, Worker agy sessions,
+ * Coordinates the Baileys child socket process, Dual-Lane Concurrent Worker Pool,
  * internal HTTP bridge, anti-race state locks, and Supervisor compaction.
  */
 
@@ -17,17 +17,44 @@ import {
   buildDispatcherPrompt,
   buildWorkerPrompt,
   pruneAgyBrainHistory,
-  deleteAgySessionBrain
+  deleteAgySessionBrain,
+  cleanupTaskRunDir
 } from "./agy-runner.js";
 
-// Ensure required directories and runtime files exist
+// -----------------------------------------------------------------------------
+// Workspace Initialization & Hygiene
+// -----------------------------------------------------------------------------
 function bootstrapWorkspace() {
-  const dirs = [config.authDir, config.sandboxDir, config.payloadsDir, config.tempMediaDir, config.logsDir];
+  const dirs = [
+    config.authDir,
+    config.sandboxDir,
+    config.runsDir,
+    config.payloadsDir,
+    config.tempMediaDir,
+    config.logsDir
+  ];
   for (const dir of dirs) {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
   }
+
+  // Startup hygiene: clean any leftover ephemeral sub-sandbox directories
+  try {
+    if (fs.existsSync(config.runsDir)) {
+      const leftoverRuns = fs.readdirSync(config.runsDir);
+      for (const run of leftoverRuns) {
+        const runPath = path.join(config.runsDir, run);
+        fs.rmSync(runPath, { recursive: true, force: true });
+      }
+      if (leftoverRuns.length > 0) {
+        console.log(`[orchestrator] Cleaned ${leftoverRuns.length} stale sub-sandbox run directories.`);
+      }
+    }
+  } catch (err) {
+    console.warn(`[orchestrator] Stale runs cleanup warning: ${err.message}`);
+  }
+
   if (!fs.existsSync(config.overviewPath) && fs.existsSync(config.overviewTemplatePath)) {
     fs.copyFileSync(config.overviewTemplatePath, config.overviewPath);
     console.log("[orchestrator] Bootstrapped overview.md from template.");
@@ -37,14 +64,15 @@ function bootstrapWorkspace() {
 bootstrapWorkspace();
 
 // -----------------------------------------------------------------------------
-// State Machine & Anti-Race Locks
+// State Machine & Concurrency Management
 // -----------------------------------------------------------------------------
-let orchestratorState = "IDLE"; // "IDLE" | "BUSY" | "COMPACTING" | "STOPPED_LOGGED_OUT"
+// Overall bot state: "RUNNING" | "COMPACTING" | "STOPPED_LOGGED_OUT"
+let botOperationalState = "RUNNING";
 let pendingCompaction = false;
-let messageQueue = [];
+let isCompacting = false;
 
-// Per-Chat Session Management (independent sessions for each DM and Group)
-const chatSessions = new Map(); // chatJid -> { chatJid, sessionId, turnCount, lastActive, sessionLog, idleTimer }
+// Per-Chat Session Management (chatJid -> session object)
+const chatSessions = new Map();
 
 function getOrCreateSession(chatJid) {
   let session = chatSessions.get(chatJid);
@@ -76,13 +104,40 @@ function resetSessionIdleTimer(chatJid) {
   if (session.idleTimer.unref) session.idleTimer.unref();
 }
 
-let currentWorkerAbortController = null;
-let workerRepliedDuringTurn = false;
+// -----------------------------------------------------------------------------
+// Dual-Lane Concurrency Architecture
+// -----------------------------------------------------------------------------
+// 1. Fast Lane (Tier 1 Dispatcher): Serialized per chat, parallel across chats
+const chatQueues = new Map();         // chatJid -> Array<msgData>
+const activeChatTurns = new Map();    // chatJid -> { abortController, startTime }
 
-// Anti-Spam & Concurrency Tracking for Groups
+// 2. Heavy Worker Pool (Tier 2 Worker): Ephemeral sub-sandboxes, pool capacity limit
+const activeHeavyWorkers = new Map(); // taskId -> { taskId, task, abortController, startTime, targetJid }
+const heavyTaskQueue = [];            // FIFO queue of heavy tasks waiting for worker capacity
+
+// 3. Outbound Message Tracking: Records timestamp of messages sent to each chat
+const lastOutboundTimePerChat = new Map(); // chatJid -> timestamp
+
+// 4. Anti-spam & Cooldown tracking
 const groupLastResponseTime = new Map(); // remoteJid -> timestamp
 const userLastRequestTime = new Map();   // senderJid -> timestamp
-const activeGroupRequests = new Set();   // remoteJid of currently running worker turn
+
+function getChatQueue(chatJid) {
+  let q = chatQueues.get(chatJid);
+  if (!q) {
+    q = [];
+    chatQueues.set(chatJid, q);
+  }
+  return q;
+}
+
+function getTotalPendingMessages() {
+  let count = 0;
+  for (const q of chatQueues.values()) {
+    count += q.length;
+  }
+  return count;
+}
 
 // WhatsApp process state
 let waChild = null;
@@ -142,18 +197,22 @@ function startInternalBridge() {
           botMode: config.botMode,
           botJid,
           botLid,
-          orchestratorState,
+          operationalState: botOperationalState,
+          isCompacting,
           uptimeSeconds: Math.floor((Date.now() - startTime) / 1000),
+          activeFastTurnsCount: activeChatTurns.size,
+          activeHeavyWorkersCount: activeHeavyWorkers.size,
+          maxConcurrentWorkers: config.maxConcurrentWorkers,
+          heavyQueueLength: heavyTaskQueue.length,
           activeSessionsCount: chatSessions.size,
-          maxSessionTurns: config.maxSessionTurns,
-          queueLength: messageQueue.length
+          totalQueuedMessages: getTotalPendingMessages()
         })
       );
     }
 
     if (method === "POST" && (url === "/send-message" || url === "/send-media" || url === "/send-sticker" || url === "/send-reaction" || url === "/group-info")) {
       // Compaction cycle lock: Strictly forbid outbound WhatsApp messages during compaction
-      if (orchestratorState === "COMPACTING" && url !== "/group-info") {
+      if (isCompacting && url !== "/group-info") {
         res.writeHead(403, { "Content-Type": "application/json" });
         return res.end(
           JSON.stringify({
@@ -175,7 +234,7 @@ function startInternalBridge() {
               return res.end(JSON.stringify({ error: "Missing required fields: to, text" }));
             }
 
-            workerRepliedDuringTurn = true;
+            lastOutboundTimePerChat.set(to, Date.now());
             const result = await sendWaAction("send_message", { to, text, quoteMessageId, mentions });
             res.writeHead(200, { "Content-Type": "application/json" });
             return res.end(JSON.stringify(result));
@@ -202,7 +261,7 @@ function startInternalBridge() {
               );
             }
 
-            workerRepliedDuringTurn = true;
+            lastOutboundTimePerChat.set(to, Date.now());
             const result = await sendWaAction("send_media", { to, filePath: resolvedPath, caption });
             res.writeHead(200, { "Content-Type": "application/json" });
             return res.end(JSON.stringify(result));
@@ -228,7 +287,7 @@ function startInternalBridge() {
               );
             }
 
-            workerRepliedDuringTurn = true;
+            lastOutboundTimePerChat.set(to, Date.now());
             const result = await sendWaAction("send_sticker", { to, filePath: resolvedPath });
             res.writeHead(200, { "Content-Type": "application/json" });
             return res.end(JSON.stringify(result));
@@ -332,8 +391,7 @@ function forkWhatsAppProcess() {
   waChild.on("exit", (code, signal) => {
     console.warn(`[orchestrator] WhatsApp child exited with code ${code}, signal ${signal}`);
 
-    // Resolve any remaining pending actions with error
-    for (const [id, pending] of pendingActions.entries()) {
+    for (const [, pending] of pendingActions.entries()) {
       clearTimeout(pending.timer);
       pending.reject(new Error("WhatsApp process terminated unexpectedly"));
     }
@@ -344,7 +402,7 @@ function forkWhatsAppProcess() {
       return;
     }
 
-    if (orchestratorState === "STOPPED_LOGGED_OUT" || isRestartingWa) {
+    if (botOperationalState === "STOPPED_LOGGED_OUT" || isRestartingWa) {
       return;
     }
 
@@ -372,19 +430,32 @@ function forkWhatsAppProcess() {
 }
 
 function handleLoggedOutHardStop() {
-  orchestratorState = "STOPPED_LOGGED_OUT";
+  botOperationalState = "STOPPED_LOGGED_OUT";
   console.error("\n=======================================================");
   console.error("[orchestrator] FATAL: WhatsApp DisconnectReason.loggedOut (401)");
   console.error("Credentials revoked. Halting automated execution.");
   console.error("MANUAL ACTION REQUIRED: Run 'node whatsapp/index.js' to pair via Pairing Code.");
   console.error("=======================================================\n");
 
-  if (currentWorkerAbortController) {
-    currentWorkerAbortController.abort();
+  for (const [, turn] of activeChatTurns.entries()) {
+    try {
+      turn.abortController.abort();
+    } catch {}
   }
-  if (idlePurgeTimer) {
-    clearTimeout(idlePurgeTimer);
+  for (const [, worker] of activeHeavyWorkers.entries()) {
+    try {
+      worker.abortController.abort();
+    } catch {}
   }
+  activeChatTurns.clear();
+  activeHeavyWorkers.clear();
+  heavyTaskQueue.length = 0;
+
+  for (const [, s] of chatSessions.entries()) {
+    if (s.idleTimer) clearTimeout(s.idleTimer);
+  }
+  chatSessions.clear();
+
   try {
     bridgeServer.close();
   } catch {}
@@ -395,7 +466,7 @@ function handleLoggedOutHardStop() {
 // Message Routing & Built-in Commands
 // -----------------------------------------------------------------------------
 async function handleIncomingMessage(msgData) {
-  if (orchestratorState === "STOPPED_LOGGED_OUT") return;
+  if (botOperationalState === "STOPPED_LOGGED_OUT") return;
 
   const { isOwner, text, remoteJid } = msgData;
   const trimmed = (text || "").trim();
@@ -408,11 +479,11 @@ async function handleIncomingMessage(msgData) {
       const uptimeMin = Math.floor((Date.now() - startTime) / 60000);
       const reply = `[Agentic WhatsApp Bot Status]
 - Socket: ${waStatus} (${config.botMode} mode)
-- Orchestrator: ${orchestratorState}
-- Uptime: ${uptimeMin}m
+- Fast Lane Active: ${activeChatTurns.size} chat(s)
+- Heavy Worker Pool: ${activeHeavyWorkers.size}/${config.maxConcurrentWorkers} active
+- Heavy Task Queue: ${heavyTaskQueue.length} pending
 - Active Chat Sessions: ${chatSessions.size}
-- Pending Compaction: ${pendingCompaction}
-- Queue Length: ${messageQueue.length}`;
+- Uptime: ${uptimeMin}m`;
       await sendWaAction("send_message", { to: remoteJid, text: reply }).catch(() => {});
       return;
     }
@@ -430,19 +501,35 @@ async function handleIncomingMessage(msgData) {
     if (cmd === "!purge") {
       await sendWaAction("send_message", { to: remoteJid, text: "[System] Compaction & session purge scheduled." }).catch(() => {});
       pendingCompaction = true;
-      if (orchestratorState === "IDLE") {
+      if (activeHeavyWorkers.size === 0 && activeChatTurns.size === 0) {
         runCompactionAndPurge();
       }
       return;
     }
 
     if (cmd === "!abort") {
-      if (currentWorkerAbortController) {
-        currentWorkerAbortController.abort();
-        await sendWaAction("send_message", { to: remoteJid, text: "[System] Worker execution aborted." }).catch(() => {});
-      } else {
-        await sendWaAction("send_message", { to: remoteJid, text: "[System] No active Worker execution to abort." }).catch(() => {});
+      let abortedWorkersCount = 0;
+      for (const [, worker] of activeHeavyWorkers.entries()) {
+        try {
+          worker.abortController.abort();
+          abortedWorkersCount++;
+        } catch {}
       }
+      activeHeavyWorkers.clear();
+      const clearedQueue = heavyTaskQueue.length;
+      heavyTaskQueue.length = 0;
+
+      const currentFast = activeChatTurns.get(remoteJid);
+      if (currentFast) {
+        try {
+          currentFast.abortController.abort();
+        } catch {}
+      }
+
+      await sendWaAction("send_message", {
+        to: remoteJid,
+        text: `[System] Aborted ${abortedWorkersCount} active worker(s) and cleared ${clearedQueue} pending task(s).`
+      }).catch(() => {});
       return;
     }
   }
@@ -454,7 +541,7 @@ async function handleIncomingMessage(msgData) {
   if (msgData.isGroup && !msgData.isOwner) {
     const now = Date.now();
 
-    // 1. Per-User rapid spam throttle (e.g. within 5 seconds)
+    // 1. Per-User rapid spam throttle
     const userLast = userLastRequestTime.get(msgData.senderJid) || 0;
     if (now - userLast < config.userCooldownMs) {
       const waitSec = Math.ceil((config.userCooldownMs - (now - userLast)) / 1000);
@@ -470,10 +557,11 @@ async function handleIncomingMessage(msgData) {
       return;
     }
 
-    // 2. Global queue capacity check
-    if (messageQueue.length >= config.maxQueueSize) {
+    // 2. Chat queue capacity check
+    const q = getChatQueue(msgData.remoteJid);
+    if (q.length >= config.maxQueueSize || getTotalPendingMessages() >= config.maxQueueSize * 3) {
       console.warn(
-        `[WA:QUEUE] 🚫 Global queue full (${messageQueue.length}/${config.maxQueueSize}). Dropping message from "${senderLabel}"`
+        `[WA:QUEUE] 🚫 Queue capacity reached. Dropping message from "${senderLabel}"`
       );
       sendWaAction("send_reaction", {
         to: msgData.remoteJid,
@@ -484,15 +572,11 @@ async function handleIncomingMessage(msgData) {
       return;
     }
 
-    // 3. User message deduplication in queue (if user already has a pending message in queue, replace with latest)
-    const existingIdx = messageQueue.findIndex(
-      (m) => m.remoteJid === msgData.remoteJid && m.senderJid === msgData.senderJid
-    );
+    // 3. User message deduplication in queue (replace with latest)
+    const existingIdx = q.findIndex((m) => m.senderJid === msgData.senderJid);
     if (existingIdx !== -1) {
-      console.log(
-        `[WA:QUEUE] 🔄 User "${senderLabel}" updated their queued command in ${chatLabel}`
-      );
-      messageQueue[existingIdx] = msgData;
+      console.log(`[WA:QUEUE] 🔄 User "${senderLabel}" updated their queued command in ${chatLabel}`);
+      q[existingIdx] = msgData;
       sendWaAction("send_reaction", {
         to: msgData.remoteJid,
         key: msgData.key,
@@ -505,35 +589,36 @@ async function handleIncomingMessage(msgData) {
     userLastRequestTime.set(msgData.senderJid, now);
   }
 
-  // Queue incoming message
-  messageQueue.push(msgData);
+  // Enqueue message into its chat queue
+  const q = getChatQueue(msgData.remoteJid);
+  q.push(msgData);
   console.log(
-    `[WA:QUEUE] 📥 Enqueued message from "${senderLabel}" in ${chatLabel} | Queue size: ${messageQueue.length}`
+    `[WA:QUEUE] 📥 Enqueued message from "${senderLabel}" in ${chatLabel} | Chat queue size: ${q.length}`
   );
-  processQueue();
+  drainChatQueue(msgData.remoteJid);
 }
 
 // -----------------------------------------------------------------------------
-// Two-Way Anti-Race Queue Processor
+// Fast-Lane Dispatcher (Per-Chat FIFO, Parallel across chats)
 // -----------------------------------------------------------------------------
-async function processQueue() {
-  if (orchestratorState !== "IDLE") {
+async function drainChatQueue(chatJid) {
+  if (botOperationalState === "STOPPED_LOGGED_OUT" || isCompacting) {
     return;
   }
 
-  // Two-way lock guarantee: Run pending compaction BEFORE processing new messages
-  if (pendingCompaction) {
-    await runCompactionAndPurge();
+  // Per-chat serializer: If this chat already has an active fast dispatcher turn, wait
+  if (activeChatTurns.has(chatJid)) {
     return;
   }
 
-  if (messageQueue.length === 0) {
+  const q = chatQueues.get(chatJid);
+  if (!q || q.length === 0) {
     return;
   }
 
-  const msgData = messageQueue.shift();
+  const msgData = q.shift();
 
-  // Queue TTL Check: Drop stale messages waiting too long in the queue
+  // Queue TTL Check: Drop stale messages waiting too long in queue
   const now = Date.now();
   if (msgData.timestamp && now - msgData.timestamp > config.queueTtlMs) {
     console.warn(
@@ -545,27 +630,23 @@ async function processQueue() {
       messageId: msgData.id,
       emoji: "⏱️"
     }).catch(() => {});
-    setImmediate(processQueue);
+    setImmediate(() => drainChatQueue(chatJid));
     return;
   }
 
-  orchestratorState = "BUSY";
-  workerRepliedDuringTurn = false;
-  currentWorkerAbortController = new AbortController();
-
-  if (msgData.isGroup) {
-    activeGroupRequests.add(msgData.remoteJid);
-  }
+  const turnAbortController = new AbortController();
+  const turnStartTime = Date.now();
+  activeChatTurns.set(chatJid, { abortController: turnAbortController, startTime: turnStartTime });
 
   const senderLabel = msgData.senderName || msgData.senderJid;
   const chatLabel = msgData.isGroup ? `Group (${msgData.remoteJid})` : `DM (${msgData.remoteJid})`;
   const promptSnippet = (msgData.promptText || msgData.text || "").replace(/\n/g, " ").slice(0, 80);
 
   console.log(`\n----------------------------------------------------------------`);
-  console.log(`[WA:DISPATCH] 🚀 Starting turn for "${senderLabel}" in ${chatLabel}`);
-  console.log(`[WA:DISPATCH] 📝 Prompt: "${promptSnippet}"`);
+  console.log(`[WA:FAST-LANE] ⚡ Starting Fast Dispatcher for "${senderLabel}" in ${chatLabel}`);
+  console.log(`[WA:FAST-LANE] 📝 Prompt: "${promptSnippet}"`);
 
-  // Instant Feedback: React with hourglass ⏳ to confirm Agentic AI is working on this turn
+  // Instant Feedback: React with hourglass ⏳ to confirm AI received the prompt
   sendWaAction("send_reaction", {
     to: msgData.remoteJid,
     key: msgData.key,
@@ -574,24 +655,23 @@ async function processQueue() {
   }).catch(() => {});
 
   let turnSucceeded = false;
+  let isHandedOffToWorker = false;
 
   try {
-    const session = getOrCreateSession(msgData.remoteJid);
+    const session = getOrCreateSession(chatJid);
     const dispatcherPrompt = buildDispatcherPrompt(msgData);
 
     console.log(
       `[TIER-1:DISPATCHER] ⚡ Dispatcher started (Model: ${config.dispatcherModel}, Effort: ${config.dispatcherEffort}, Turn ${session.turnCount + 1}/${config.maxSessionTurns})...`
     );
 
-    // =========================================================================
-    // TIER 1: Fast Interactive Dispatcher (Instant ack & triage)
-    // =========================================================================
+    // Run Tier 1 Fast Dispatcher
     const dispatcherRes = await runDispatcherAgy({
       prompt: dispatcherPrompt,
       continueSession: Boolean(session.sessionId),
       sessionId: session.sessionId,
       project: "whatsapp-bot",
-      signal: currentWorkerAbortController.signal
+      signal: turnAbortController.signal
     });
 
     if (dispatcherRes?.sessionId) {
@@ -607,11 +687,12 @@ async function processQueue() {
       deepWorkerTask = taskMatch[1].trim();
     }
 
-    // Heuristic fallback: if user prompt includes media URLs, code scripts, or research keywords and worker was not explicitly invoked
+    // Heuristic fallback for research, downloads, or media queries
     const promptText = (msgData.promptText || msgData.text || "").toLowerCase();
+    const hasOutbound = (lastOutboundTimePerChat.get(chatJid) || 0) >= turnStartTime;
     const needsDeepWorkerHeuristic =
       !deepWorkerTask &&
-      !workerRepliedDuringTurn &&
+      !hasOutbound &&
       (promptText.includes("http://") ||
         promptText.includes("https://") ||
         promptText.includes("anilist") ||
@@ -624,60 +705,36 @@ async function processQueue() {
       deepWorkerTask = msgData.promptText || msgData.text;
     }
 
-    // =========================================================================
-    // TIER 2: Deep Sandbox Worker Specialist (Bash, Tools, Ephemeral Sandbox)
-    // =========================================================================
-    let workerOutputSnippet = "";
     if (deepWorkerTask) {
+      isHandedOffToWorker = true;
       console.log(
-        `[TIER-1:DISPATCHER] 📋 Delegating task to Tier 2 Worker: "${deepWorkerTask.replace(/\n/g, " ").slice(0, 80)}..."`
+        `[TIER-1:DISPATCHER] 📋 Delegating task to Tier 2 Worker Pool: "${deepWorkerTask.replace(/\n/g, " ").slice(0, 80)}..."`
       );
-      console.log(
-        `[TIER-2:WORKER] 🛠️ Invoking deep sandbox specialist (Model: ${config.workerModel}, Effort: ${config.workerEffort})...`
-      );
-      workerRepliedDuringTurn = false; // Reset to track worker's tool deliveries
 
-      const turnStart = Date.now();
-      const workerPrompt = buildWorkerPrompt(msgData, deepWorkerTask);
-      const workerRes = await runWorkerAgy({
-        prompt: workerPrompt,
-        signal: currentWorkerAbortController.signal
+      // If Dispatcher hasn't sent an acknowledgment to user yet, send one now
+      if (!hasOutbound) {
+        await sendWaAction("send_message", {
+          to: msgData.remoteJid,
+          text: "⏳ Tunggu sebentar, permintaanmu sedang diproses di background..."
+        }).catch(() => {});
+      }
+
+      // Hand off to Worker Pool (async, non-blocking!)
+      dispatchHeavyTask({
+        taskId: `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        msgData,
+        deepWorkerTask,
+        createdAt: Date.now()
       });
 
-      const elapsed = ((Date.now() - turnStart) / 1000).toFixed(1);
-      turnSucceeded = Boolean(workerRes?.ok);
-      console.log(`[TIER-2:WORKER] 🏁 Execution completed in ${elapsed}s (Status: ${turnSucceeded ? "OK" : "FAILED"})`);
-      workerOutputSnippet = (workerRes?.stdout || "").slice(0, 300);
-
-      // Token & Disk Hygiene: Ephemeral Worker session brain cleanup
-      if (workerRes?.sessionId && config.cleanupAgyHistory) {
-        deleteAgySessionBrain(workerRes.sessionId);
-      }
-
-      // Fallback: If Worker didn't call wa_send_message or wa_send_media, dispatch clean stdout
-      if (workerRes?.ok && !workerRepliedDuringTurn && workerRes.stdout && workerRes.stdout.trim().length > 0) {
-        // Strip any internal directive tags from output before sending to WhatsApp
-        const cleanStdout = workerRes.stdout
-          .replace(/<<<DEEP_WORKER_TASK>>>[\s\S]*?<<<END_DEEP_WORKER_TASK>>>/gi, "")
-          .replace(/\[DEEP_WORKER_TASK\][\s\S]*?\[\/DEEP_WORKER_TASK\]/gi, "")
-          .trim()
-          .slice(0, 3000);
-
-        if (cleanStdout) {
-          console.log(`[WA:OUTBOUND] 📤 Sending Worker reply to ${msgData.remoteJid} (${cleanStdout.length} chars)...`);
-          await sendWaAction("send_message", { to: msgData.remoteJid, text: cleanStdout }).catch((err) => {
-            console.error(`[WA:OUTBOUND] ❌ Failed to send Worker reply:`, err.message);
-          });
-        }
-      }
+      turnSucceeded = true;
     } else {
-      // Tier 1 answered directly without requiring Tier 2
+      // Tier 1 resolved directly!
       turnSucceeded = Boolean(dispatcherRes?.ok);
       console.log(`[TIER-1:DISPATCHER] 💬 Resolved directly by Dispatcher (Status: ${turnSucceeded ? "OK" : "FAILED"}).`);
-      workerOutputSnippet = (dispatcherRes?.stdout || "").slice(0, 300);
 
-      // Fallback: If Dispatcher didn't call wa_send_message, send its stdout
-      if (dispatcherRes?.ok && !workerRepliedDuringTurn && dispatcherRes.stdout && dispatcherRes.stdout.trim().length > 0) {
+      const repliedDuringTurn = (lastOutboundTimePerChat.get(chatJid) || 0) >= turnStartTime;
+      if (dispatcherRes?.ok && !repliedDuringTurn && dispatcherRes.stdout && dispatcherRes.stdout.trim().length > 0) {
         const cleanStdout = dispatcherRes.stdout
           .replace(/<<<DEEP_WORKER_TASK>>>[\s\S]*?<<<END_DEEP_WORKER_TASK>>>/gi, "")
           .trim()
@@ -694,23 +751,18 @@ async function processQueue() {
 
     session.turnCount++;
     session.lastActive = Date.now();
-
     session.sessionLog.push({
       turn: session.turnCount,
       sender: msgData.senderName || msgData.senderJid,
       prompt: msgData.promptText || msgData.text,
-      replySnippet: workerOutputSnippet
+      replySnippet: (dispatcherRes?.stdout || "").slice(0, 300)
     });
+    resetSessionIdleTimer(chatJid);
 
-    // Reset idle timer for this specific chat
-    resetSessionIdleTimer(msgData.remoteJid);
-
-    // =========================================================================
-    // TIER 3 TRIGGER: Max turns check for this chat (Hard limit 10 turns)
-    // =========================================================================
+    // Max turns check for this chat (Hard limit turns)
     if (session.turnCount >= config.maxSessionTurns) {
       console.log(
-        `[TIER-3:SUPERVISOR] 🔄 Chat session ${msgData.remoteJid} reached max turns (${config.maxSessionTurns}). Scheduling compaction.`
+        `[TIER-3:SUPERVISOR] 🔄 Chat session ${chatJid} reached max turns (${config.maxSessionTurns}). Scheduling compaction.`
       );
       if (session.sessionId && config.cleanupAgyHistory) {
         deleteAgySessionBrain(session.sessionId);
@@ -720,19 +772,127 @@ async function processQueue() {
       pendingCompaction = true;
     }
   } catch (err) {
-    console.error("[WA:ERROR] ❌ Error processing queue message:", err.message);
+    console.error(`[WA:ERROR] ❌ Error in Fast Lane for ${chatJid}:`, err.message);
     turnSucceeded = false;
   } finally {
-    currentWorkerAbortController = null;
+    activeChatTurns.delete(chatJid);
+
+    // If NOT handed off to heavy worker, react immediately with result of fast turn
+    if (!isHandedOffToWorker) {
+      const reactionEmoji = turnSucceeded ? "✅" : "❌";
+      console.log(`[WA:FEEDBACK] ${reactionEmoji} Reacted on message ${msgData.id}`);
+      sendWaAction("send_reaction", {
+        to: msgData.remoteJid,
+        key: msgData.key,
+        messageId: msgData.id,
+        emoji: reactionEmoji
+      }).catch(() => {});
+    }
+
     if (msgData.isGroup) {
-      activeGroupRequests.delete(msgData.remoteJid);
       groupLastResponseTime.set(msgData.remoteJid, Date.now());
     }
 
-    // Feedback completion: React with checkmark ✅ on success or ❌ on failure
-    const reactionEmoji = turnSucceeded ? "✅" : "❌";
-    console.log(`[WA:FEEDBACK] ${reactionEmoji} Reacted on message ${msgData.id}`);
+    console.log(`[WA:FAST-LANE] 🏁 Fast lane freed for ${chatJid}. Active fast turns: ${activeChatTurns.size}`);
     console.log(`----------------------------------------------------------------\n`);
+
+    // Process next queued message in this chat
+    setImmediate(() => drainChatQueue(chatJid));
+
+    // Check if compaction should trigger now
+    if (pendingCompaction && activeHeavyWorkers.size === 0 && activeChatTurns.size === 0) {
+      runCompactionAndPurge();
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Heavy Worker Pool (Concurrent, Bounded, Ephemeral Sub-sandboxes)
+// -----------------------------------------------------------------------------
+function dispatchHeavyTask(task) {
+  if (activeHeavyWorkers.size >= config.maxConcurrentWorkers) {
+    heavyTaskQueue.push(task);
+    console.log(
+      `[WORKER-POOL] ⏸️ Worker pool at capacity (${activeHeavyWorkers.size}/${config.maxConcurrentWorkers}). Enqueued task ${task.taskId} (Queue length: ${heavyTaskQueue.length})`
+    );
+    return;
+  }
+
+  executeHeavyTask(task);
+}
+
+async function executeHeavyTask(task) {
+  const { taskId, msgData, deepWorkerTask } = task;
+  const taskAbortController = new AbortController();
+  const taskStartTime = Date.now();
+  const taskSandboxDir = path.join(config.runsDir, taskId);
+
+  activeHeavyWorkers.set(taskId, {
+    taskId,
+    task,
+    abortController: taskAbortController,
+    startTime: taskStartTime,
+    targetJid: msgData.remoteJid
+  });
+
+  console.log(`\n================================================================`);
+  console.log(
+    `[TIER-2:WORKER-POOL] 🚀 Spawned Worker for ${taskId} (Active: ${activeHeavyWorkers.size}/${config.maxConcurrentWorkers}, Queued: ${heavyTaskQueue.length})`
+  );
+  console.log(`[TIER-2:WORKER-POOL] 📁 Sub-sandbox: ${taskSandboxDir}`);
+  console.log(`[TIER-2:WORKER-POOL] 🎯 Target: ${msgData.remoteJid}`);
+  console.log(`================================================================\n`);
+
+  let workerSucceeded = false;
+  try {
+    fs.mkdirSync(taskSandboxDir, { recursive: true });
+
+    const workerPrompt = buildWorkerPrompt(msgData, deepWorkerTask, taskSandboxDir);
+    const workerRes = await runWorkerAgy({
+      prompt: workerPrompt,
+      cwd: taskSandboxDir,
+      signal: taskAbortController.signal
+    });
+
+    const elapsed = ((Date.now() - taskStartTime) / 1000).toFixed(1);
+    workerSucceeded = Boolean(workerRes?.ok);
+    console.log(
+      `[TIER-2:WORKER-POOL] 🏁 Task ${taskId} completed in ${elapsed}s (Status: ${workerSucceeded ? "OK" : "FAILED"})`
+    );
+
+    // Check if worker sent any outbound message during this heavy task
+    const repliedDuringWorker = (lastOutboundTimePerChat.get(msgData.remoteJid) || 0) >= taskStartTime;
+
+    // Fallback: If Worker didn't call wa_send_message or wa_send_media, dispatch clean stdout
+    if (workerRes?.ok && !repliedDuringWorker && workerRes.stdout && workerRes.stdout.trim().length > 0) {
+      const cleanStdout = workerRes.stdout
+        .replace(/<<<DEEP_WORKER_TASK>>>[\s\S]*?<<<END_DEEP_WORKER_TASK>>>/gi, "")
+        .replace(/\[DEEP_WORKER_TASK\][\s\S]*?\[\/DEEP_WORKER_TASK\]/gi, "")
+        .trim()
+        .slice(0, 3000);
+
+      if (cleanStdout) {
+        console.log(`[WA:OUTBOUND] 📤 Sending Worker reply to ${msgData.remoteJid} (${cleanStdout.length} chars)...`);
+        await sendWaAction("send_message", { to: msgData.remoteJid, text: cleanStdout }).catch((err) => {
+          console.error(`[WA:OUTBOUND] ❌ Failed to send Worker reply:`, err.message);
+        });
+      }
+    }
+
+    // Ephemeral brain cleanup
+    if (workerRes?.sessionId && config.cleanupAgyHistory) {
+      deleteAgySessionBrain(workerRes.sessionId);
+    }
+  } catch (err) {
+    console.error(`[TIER-2:WORKER-POOL] ❌ Error executing heavy task ${taskId}:`, err.message);
+    workerSucceeded = false;
+  } finally {
+    // 1. Safe Ephemeral Sandbox Cleanup: delete sandbox/runs/<taskId>
+    cleanupTaskRunDir(taskSandboxDir);
+
+    // 2. React with final completion status emoji
+    const reactionEmoji = workerSucceeded ? "✅" : "❌";
+    console.log(`[WA:FEEDBACK] ${reactionEmoji} Final Worker reaction on message ${msgData.id}`);
     sendWaAction("send_reaction", {
       to: msgData.remoteJid,
       key: msgData.key,
@@ -740,10 +900,22 @@ async function processQueue() {
       emoji: reactionEmoji
     }).catch(() => {});
 
-    if (orchestratorState !== "STOPPED_LOGGED_OUT") {
-      orchestratorState = "IDLE";
-      // Process next message or compaction
-      setImmediate(processQueue);
+    // 3. Remove worker from active pool
+    activeHeavyWorkers.delete(taskId);
+    console.log(
+      `[TIER-2:WORKER-POOL] 📉 Active workers: ${activeHeavyWorkers.size}/${config.maxConcurrentWorkers}, Queued: ${heavyTaskQueue.length}`
+    );
+
+    // 4. Drain next queued heavy task if available
+    if (heavyTaskQueue.length > 0) {
+      const nextTask = heavyTaskQueue.shift();
+      console.log(`[TIER-2:WORKER-POOL] ⏩ Pulling next task ${nextTask.taskId} from heavy queue...`);
+      setImmediate(() => executeHeavyTask(nextTask));
+    }
+
+    // 5. Check if compaction is waiting
+    if (pendingCompaction && activeHeavyWorkers.size === 0 && activeChatTurns.size === 0) {
+      runCompactionAndPurge();
     }
   }
 }
@@ -752,11 +924,21 @@ async function processQueue() {
 // Supervisor Compaction & Session Purge
 // -----------------------------------------------------------------------------
 async function runCompactionAndPurge() {
-  if (orchestratorState === "COMPACTING" || orchestratorState === "STOPPED_LOGGED_OUT") {
+  if (isCompacting || botOperationalState === "STOPPED_LOGGED_OUT") {
     return;
   }
 
-  orchestratorState = "COMPACTING";
+  // If any heavy workers or fast turns are running, postpone compaction
+  if (activeHeavyWorkers.size > 0 || activeChatTurns.size > 0) {
+    pendingCompaction = true;
+    console.log(
+      `[orchestrator] Postponing compaction: ${activeHeavyWorkers.size} worker(s) and ${activeChatTurns.size} fast turn(s) active.`
+    );
+    return;
+  }
+
+  isCompacting = true;
+  botOperationalState = "COMPACTING";
   console.log("[orchestrator] Starting Supervisor compaction cycle...");
 
   const allLogs = [];
@@ -797,15 +979,19 @@ async function runCompactionAndPurge() {
       }
       chatSessions.clear();
       pendingCompaction = false;
+      isCompacting = false;
 
       // Routine brain history garbage collection
       if (config.cleanupAgyHistory) {
         pruneAgyBrainHistory({ maxAgeHours: config.historyRetentionHours });
       }
 
-      if (orchestratorState !== "STOPPED_LOGGED_OUT") {
-        orchestratorState = "IDLE";
-        setImmediate(processQueue);
+      if (botOperationalState !== "STOPPED_LOGGED_OUT") {
+        botOperationalState = "RUNNING";
+        // Drain any pending messages across all chat queues
+        for (const chatJid of chatQueues.keys()) {
+          setImmediate(() => drainChatQueue(chatJid));
+        }
       }
       resolve();
     });
@@ -817,13 +1003,29 @@ async function runCompactionAndPurge() {
 // -----------------------------------------------------------------------------
 function gracefulShutdown(signal) {
   console.log(`\n[orchestrator] Received ${signal}. Shutting down cleanly...`);
-  if (currentWorkerAbortController) {
-    currentWorkerAbortController.abort();
+
+  // Abort fast turns
+  for (const [, turn] of activeChatTurns.entries()) {
+    try {
+      turn.abortController.abort();
+    } catch {}
   }
+  activeChatTurns.clear();
+
+  // Abort heavy workers
+  for (const [, worker] of activeHeavyWorkers.entries()) {
+    try {
+      worker.abortController.abort();
+    } catch {}
+  }
+  activeHeavyWorkers.clear();
+  heavyTaskQueue.length = 0;
+
   for (const [, s] of chatSessions.entries()) {
     if (s.idleTimer) clearTimeout(s.idleTimer);
   }
   chatSessions.clear();
+
   try {
     bridgeServer.close();
   } catch {}

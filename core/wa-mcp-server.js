@@ -36,9 +36,17 @@ if (DISABLE_WA_MESSAGING) {
 function resolveSafePath(allowedBaseRelative, targetPath) {
   try {
     const allowedBase = path.resolve(ROOT_DIR, allowedBaseRelative);
-    const resolved = path.isAbsolute(targetPath)
-      ? path.resolve(targetPath)
-      : path.resolve(ROOT_DIR, targetPath);
+    let resolved;
+    if (path.isAbsolute(targetPath)) {
+      resolved = path.resolve(targetPath);
+    } else {
+      const cwdCandidate = path.resolve(process.cwd(), targetPath);
+      if (fs.existsSync(cwdCandidate)) {
+        resolved = cwdCandidate;
+      } else {
+        resolved = path.resolve(ROOT_DIR, targetPath);
+      }
+    }
 
     const normBase = path.normalize(allowedBase).toLowerCase();
     const normResolved = path.normalize(resolved).toLowerCase();
