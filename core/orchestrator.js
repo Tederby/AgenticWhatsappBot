@@ -18,6 +18,8 @@ import {
   runWorkerAgy,
   buildDispatcherPrompt,
   buildWorkerPrompt,
+  getTrackedBotSessionCount,
+  flushBotAgySessions,
   pruneAgyBrainHistory,
   deleteAgySessionBrain,
   cleanupTaskRunDir,
@@ -101,7 +103,7 @@ function purgeSingleChatSession(chatJid) {
   const session = chatSessions.get(chatJid);
   if (session) {
     if (session.idleTimer) clearTimeout(session.idleTimer);
-    if (session.sessionId && config.cleanupAgyHistory) {
+    if (session.sessionId && config.cleanupAgyHistory && config.agyHistoryMode === "auto") {
       deleteAgySessionBrain(session.sessionId);
     }
     chatSessions.delete(chatJid);
@@ -705,17 +707,58 @@ async function handleIncomingMessage(msgData) {
     if (cmdLower === "!status") {
       const uptimeMin = Math.floor((Date.now() - startTime) / 60000);
       const warmStats = warmDispatcherPool.getStats();
+      const trackedCount = getTrackedBotSessionCount();
       const reply = `*[Agentic WhatsApp Bot Status]*
 • Socket: ${waStatus} (${config.botMode} mode)
 • Dispatcher Model: ${config.dispatcherModel} (${config.dispatcherEffort})
 • Worker Model: ${config.workerModel} (${config.workerEffort})
-• Warm Pool: ${warmStats.readySessions}/${warmStats.activeSessions} ready (Standby: ${warmStats.standbyReady ? "🔥 Ready" : "warming"})
+• Warm Pool: ${warmStats.readySessions}/${warmStats.activeSessions} ready (Standby: ${warmStats.standbyReady ? "🔥 Ready" : "idle"})
 • Fast Lane Active: ${activeChatTurns.size}/${config.maxConcurrentFastTurns}
 • Heavy Worker Pool: ${activeHeavyWorkers.size}/${config.maxConcurrentWorkers} active
 • Heavy Task Queue: ${heavyTaskQueue.length} pending
 • Active Chat Sessions: ${chatSessions.size}
+• Agy History Mode: ${config.agyHistoryMode} (Tracked bot sessions: ${trackedCount})
 • Uptime: ${uptimeMin}m`;
       await sendWaAction("send_message", { to: remoteJid, text: reply }).catch(() => {});
+      return;
+    }
+
+    if (
+      cmdLower === "!flush" ||
+      cmdLower === "!flush-agy" ||
+      cmdLower === "!flush-history" ||
+      cmdLower === "!flush force" ||
+      cmdLower === "!flush-agy force"
+    ) {
+      const isForce = cmdLower.endsWith(" force");
+      const disposedWarm = warmDispatcherPool.disposeIdleSessions();
+
+      // Clear idle chat session pointers so next message starts fresh
+      for (const [jid, s] of chatSessions.entries()) {
+        if (!activeChatTurns.has(jid)) {
+          if (s.idleTimer) clearTimeout(s.idleTimer);
+          chatSessions.delete(jid);
+        }
+      }
+
+      // Brief wait for disposed child processes to release files before deleting
+      await new Promise((r) => setTimeout(r, 400));
+
+      const activeIds = warmDispatcherPool.getActiveSessionIds();
+      const stats = flushBotAgySessions({ excludeSessionIds: activeIds });
+
+      if (!isForce) {
+        warmDispatcherPool.prewarmStandby();
+      }
+
+      const reply = `🧹 *Agy History Flush Selesai!*
+• Mode: ${isForce ? "Force (standby tidak langsung dibuat ulang)" : "Standard"}
+• Warm session idle ditutup: ${disposedWarm}
+• Sesi agy bot dihapus: ${stats.flushedSessions} (${stats.removedArtifacts} file/folder dibersihkan)
+• Sesi aktif dilewati: ${stats.skippedActive}
+• Sisa sesi bot tercatat: ${stats.remainingTracked}
+_Chat agy pribadimu tidak disentuh._`;
+      await sendWaAction("send_message", { to: remoteJid, text: reply, quoteMessageId: msgData.id }).catch(() => {});
       return;
     }
 
@@ -1264,7 +1307,7 @@ async function executeHeavyTask(task) {
       }
     }
 
-    if (workerRes?.sessionId && config.cleanupAgyHistory) {
+    if (workerRes?.sessionId && config.cleanupAgyHistory && config.agyHistoryMode === "auto") {
       deleteAgySessionBrain(workerRes.sessionId);
     }
   } catch (err) {
@@ -1359,8 +1402,11 @@ async function runCompactionAndPurge() {
       pendingCompaction = false;
       isCompacting = false;
 
-      if (config.cleanupAgyHistory) {
-        pruneAgyBrainHistory({ maxAgeHours: config.historyRetentionHours });
+      if (config.cleanupAgyHistory && config.agyHistoryMode === "auto") {
+        pruneAgyBrainHistory({
+          maxAgeHours: config.historyRetentionHours,
+          excludeSessionIds: warmDispatcherPool.getActiveSessionIds()
+        });
       }
 
       if (botOperationalState !== "STOPPED_LOGGED_OUT") {

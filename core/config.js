@@ -72,7 +72,8 @@ export const config = {
   autoRollbackOnCrash: process.env.AUTO_ROLLBACK_ON_CRASH === "true",
   logLevel: process.env.LOG_LEVEL || "info",
 
-  // Brain & Session Cleanliness
+  // Brain & Session Cleanliness (auto = zero agy chat clutter; manual = keep until !flush)
+  agyHistoryMode: (process.env.AGY_HISTORY_MODE || "auto").toLowerCase(),
   cleanupAgyHistory: process.env.CLEANUP_AGY_HISTORY !== "false",
   historyRetentionHours: Number.parseInt(process.env.HISTORY_RETENTION_HOURS, 10) || 24,
 
@@ -88,6 +89,7 @@ export const config = {
   payloadsDir: path.join(ROOT_DIR, "sandbox", "payloads"),
   tempMediaDir: path.join(ROOT_DIR, "temp", "media"),
   logsDir: path.join(ROOT_DIR, "logs"),
+  botSessionsRegistryPath: path.join(ROOT_DIR, "logs", "bot-agy-sessions.json"),
   overviewPath: path.join(ROOT_DIR, "overview.md"),
   overviewTemplatePath: path.join(ROOT_DIR, "overview.template.md"),
   whatsappEntryPath: path.join(ROOT_DIR, "whatsapp", "index.js"),

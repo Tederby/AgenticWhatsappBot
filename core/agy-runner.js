@@ -213,6 +213,12 @@ export class WarmAgySession {
 
     if (parsed.event === "init") {
       this.conversationId = parsed.conversation_id || parsed.init?.conversation_id || this.conversationId;
+      if (this.conversationId) {
+        registerBotAgySession(this.conversationId, {
+          role: this.extraEnv?.AGY_ROLE || "dispatcher",
+          chatJid: this.extraEnv?.AGY_ALLOWED_CHAT_JID || null
+        });
+      }
       if (!this.ready) {
         this.ready = true;
         clearTimeout(bootTimer);
@@ -414,6 +420,7 @@ export class WarmAgySession {
     if (this.closed) return;
     this.closed = true;
     this.ready = false;
+    const convIdToClean = this.conversationId;
     try {
       this.child?.stdin?.end();
     } catch {}
@@ -423,7 +430,10 @@ export class WarmAgySession {
         try {
           this.child?.kill("SIGKILL");
         } catch {}
-      }, 2000);
+        if (convIdToClean && config.cleanupAgyHistory && config.agyHistoryMode === "auto") {
+          deleteAgySessionBrain(convIdToClean);
+        }
+      }, 1500);
       if (killTimer.unref) killTimer.unref();
     } catch {}
   }
@@ -550,6 +560,36 @@ class WarmDispatcherPool {
     }
   }
 
+  disposeIdleSessions() {
+    let disposed = 0;
+    for (const [key, sess] of this.sessions.entries()) {
+      if (!sess.busy) {
+        this.sessions.delete(key);
+        sess.dispose();
+        disposed++;
+      }
+    }
+    if (this.standby && !this.standby.busy) {
+      this.standby.dispose();
+      this.standby = null;
+      disposed++;
+    }
+    return disposed;
+  }
+
+  getActiveSessionIds() {
+    const ids = [];
+    for (const sess of this.sessions.values()) {
+      if (sess.conversationId && !sess.closed) {
+        ids.push(sess.conversationId);
+      }
+    }
+    if (this.standby?.conversationId && !this.standby.closed) {
+      ids.push(this.standby.conversationId);
+    }
+    return ids;
+  }
+
   getStats() {
     let readyCount = 0;
     let busyCount = 0;
@@ -666,6 +706,12 @@ export async function executeAgy({
 
       if (parsed.event === "init") {
         extractedSessionId = parsed.conversation_id || extractedSessionId;
+        if (extractedSessionId) {
+          registerBotAgySession(extractedSessionId, {
+            role: extraEnv?.AGY_ROLE || "worker",
+            chatJid: extraEnv?.AGY_ALLOWED_CHAT_JID || null
+          });
+        }
         return;
       }
 
@@ -1058,61 +1104,186 @@ export function buildWorkerPrompt(msgData, workerTask, taskSandboxDir = null) {
   return lines.join("\n");
 }
 
-/**
- * Safe cleanup of agy-cli brain transcripts and conversation files on the VPS to prevent disk bloat.
- */
-export function pruneAgyBrainHistory({ maxAgeHours = 24, excludeSessionIds = [] } = {}) {
+// -----------------------------------------------------------------------------
+// Bot-Owned Agy Session Registry & Safe History Flush (Never touches personal agy chats)
+// -----------------------------------------------------------------------------
+const SESSION_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+
+function getDefaultAgyDataDir() {
+  const home = process.env.HOME || "/root";
+  return path.join(home, ".gemini", "antigravity-cli");
+}
+
+function readBotSessionsRegistry(registryPath = config.botSessionsRegistryPath) {
   try {
-    const home = process.env.HOME || "/root";
-    const brainDir = path.join(home, ".gemini", "antigravity-cli", "brain");
-    if (!fs.existsSync(brainDir)) return { prunedCount: 0 };
+    if (!fs.existsSync(registryPath)) return {};
+    const raw = fs.readFileSync(registryPath, "utf-8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
-    const now = Date.now();
-    const maxAgeMs = maxAgeHours * 60 * 60 * 1000;
-    const entries = fs.readdirSync(brainDir, { withFileTypes: true });
-    let prunedCount = 0;
-
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      if (excludeSessionIds.includes(entry.name)) continue;
-
-      const entryPath = path.join(brainDir, entry.name);
-      try {
-        const stat = fs.statSync(entryPath);
-        if (now - stat.mtimeMs > maxAgeMs) {
-          fs.rmSync(entryPath, { recursive: true, force: true });
-          prunedCount++;
-          console.log(`[history-cleaner] Pruned expired agy brain directory: ${entry.name}`);
-        }
-      } catch {}
+function writeBotSessionsRegistry(registry, registryPath = config.botSessionsRegistryPath) {
+  try {
+    const dir = path.dirname(registryPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
     }
-
-    return { prunedCount };
+    const tmp = `${registryPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(registry, null, 2), "utf-8");
+    fs.renameSync(tmp, registryPath);
   } catch (err) {
-    console.warn(`[history-cleaner] Warning during brain history pruning: ${err.message}`);
-    return { prunedCount: 0, error: err.message };
+    console.warn(`[history-cleaner] Failed writing bot session registry: ${err.message}`);
   }
 }
 
 /**
- * Deletes a specific purged agy session brain directory.
+ * Records a conversation ID created by AgenticWhatsappBot so flush/cleanup ONLY removes
+ * bot-owned conversations and NEVER touches the owner's personal agy chats.
  */
-export function deleteAgySessionBrain(sessionId) {
-  if (!sessionId || typeof sessionId !== "string") return false;
-  if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) return false;
-
-  try {
-    const home = process.env.HOME || "/root";
-    const targetDir = path.join(home, ".gemini", "antigravity-cli", "brain", sessionId);
-    if (fs.existsSync(targetDir)) {
-      fs.rmSync(targetDir, { recursive: true, force: true });
-      console.log(`[history-cleaner] Deleted purged agy session: ${sessionId}`);
-      return true;
-    }
-  } catch (err) {
-    console.warn(`[history-cleaner] Failed to delete session brain ${sessionId}: ${err.message}`);
+export function registerBotAgySession(sessionId, meta = {}, registryPath = config.botSessionsRegistryPath) {
+  if (!sessionId || typeof sessionId !== "string" || !SESSION_ID_PATTERN.test(sessionId)) {
+    return false;
   }
-  return false;
+  const registry = readBotSessionsRegistry(registryPath);
+  const now = Date.now();
+  const existing = registry[sessionId] || {};
+  registry[sessionId] = {
+    sessionId,
+    role: meta.role || existing.role || "bot",
+    chatJid: meta.chatJid || existing.chatJid || null,
+    createdAt: existing.createdAt || now,
+    lastUsedAt: now
+  };
+  writeBotSessionsRegistry(registry, registryPath);
+  return true;
+}
+
+export function getTrackedBotSessionCount(registryPath = config.botSessionsRegistryPath) {
+  return Object.keys(readBotSessionsRegistry(registryPath)).length;
+}
+
+/**
+ * Deletes a specific bot-owned agy conversation across brain/, conversations/, and annotations/
+ * so it does not clutter the owner's agy chat history.
+ */
+export function deleteAgySessionBrain(
+  sessionId,
+  { agyDataDir = getDefaultAgyDataDir(), registryPath = config.botSessionsRegistryPath } = {}
+) {
+  if (!sessionId || typeof sessionId !== "string" || !SESSION_ID_PATTERN.test(sessionId)) {
+    return { deleted: false, removedPaths: [] };
+  }
+
+  const removedPaths = [];
+  try {
+    // 1. Remove brain/<sessionId> directory
+    const brainTarget = path.join(agyDataDir, "brain", sessionId);
+    if (fs.existsSync(brainTarget)) {
+      fs.rmSync(brainTarget, { recursive: true, force: true });
+      removedPaths.push(brainTarget);
+    }
+
+    // 2. Remove matching conversation/annotation files (<sessionId>, <sessionId>.pb, <sessionId>.pbtxt, etc.)
+    for (const subDir of ["conversations", "annotations"]) {
+      const dirPath = path.join(agyDataDir, subDir);
+      if (!fs.existsSync(dirPath)) continue;
+      try {
+        const entries = fs.readdirSync(dirPath);
+        for (const name of entries) {
+          if (name === sessionId || name.startsWith(`${sessionId}.`)) {
+            const fullPath = path.join(dirPath, name);
+            fs.rmSync(fullPath, { recursive: true, force: true });
+            removedPaths.push(fullPath);
+          }
+        }
+      } catch {}
+    }
+
+    // 3. Remove from bot registry
+    const registry = readBotSessionsRegistry(registryPath);
+    if (Object.prototype.hasOwnProperty.call(registry, sessionId)) {
+      delete registry[sessionId];
+      writeBotSessionsRegistry(registry, registryPath);
+    }
+
+    if (removedPaths.length > 0) {
+      console.log(`[history-cleaner] Cleaned bot agy session ${sessionId} (${removedPaths.length} artifact(s))`);
+    }
+    return { deleted: removedPaths.length > 0, removedPaths };
+  } catch (err) {
+    console.warn(`[history-cleaner] Failed to delete session ${sessionId}: ${err.message}`);
+    return { deleted: false, removedPaths, error: err.message };
+  }
+}
+
+/**
+ * Flushes all tracked bot-owned agy conversations (safe: never touches owner's personal agy chats).
+ */
+export function flushBotAgySessions({
+  excludeSessionIds = [],
+  agyDataDir = getDefaultAgyDataDir(),
+  registryPath = config.botSessionsRegistryPath
+} = {}) {
+  const excludeSet = new Set(excludeSessionIds.filter(Boolean));
+  const registry = readBotSessionsRegistry(registryPath);
+  const allIds = Object.keys(registry);
+
+  let flushedSessions = 0;
+  let removedArtifacts = 0;
+  let skippedActive = 0;
+
+  for (const sessionId of allIds) {
+    if (excludeSet.has(sessionId)) {
+      skippedActive++;
+      continue;
+    }
+    const res = deleteAgySessionBrain(sessionId, { agyDataDir, registryPath });
+    flushedSessions++;
+    removedArtifacts += res.removedPaths.length;
+  }
+
+  const remainingTracked = Object.keys(readBotSessionsRegistry(registryPath)).length;
+  return {
+    flushedSessions,
+    removedArtifacts,
+    skippedActive,
+    remainingTracked
+  };
+}
+
+/**
+ * Safe periodic pruning of EXPIRED bot-owned agy sessions ONLY (never touches personal agy chats).
+ */
+export function pruneAgyBrainHistory({
+  maxAgeHours = 24,
+  excludeSessionIds = [],
+  agyDataDir = getDefaultAgyDataDir(),
+  registryPath = config.botSessionsRegistryPath
+} = {}) {
+  try {
+    const excludeSet = new Set(excludeSessionIds.filter(Boolean));
+    const registry = readBotSessionsRegistry(registryPath);
+    const now = Date.now();
+    const maxAgeMs = maxAgeHours * 60 * 60 * 1000;
+    let prunedCount = 0;
+
+    for (const [sessionId, meta] of Object.entries(registry)) {
+      if (excludeSet.has(sessionId)) continue;
+      const lastTs = Number(meta?.lastUsedAt || meta?.createdAt || 0);
+      if (lastTs > 0 && now - lastTs > maxAgeMs) {
+        deleteAgySessionBrain(sessionId, { agyDataDir, registryPath });
+        prunedCount++;
+      }
+    }
+
+    return { prunedCount };
+  } catch (err) {
+    console.warn(`[history-cleaner] Warning during bot history pruning: ${err.message}`);
+    return { prunedCount: 0, error: err.message };
+  }
 }
 
 /**
@@ -1138,6 +1309,9 @@ export default {
   runWorkerAgy,
   buildDispatcherPrompt,
   buildWorkerPrompt,
+  registerBotAgySession,
+  getTrackedBotSessionCount,
+  flushBotAgySessions,
   pruneAgyBrainHistory,
   deleteAgySessionBrain,
   cleanupTaskRunDir,

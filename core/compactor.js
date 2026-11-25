@@ -10,6 +10,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { execSync, spawnSync } from "node:child_process";
 import config from "./config.js";
+import {
+  parseStreamJsonLine,
+  registerBotAgySession,
+  deleteAgySessionBrain
+} from "./agy-runner.js";
 
 function parseArgs() {
   const args = process.argv.slice(2);
@@ -219,6 +224,8 @@ ${JSON.stringify(sessionSummary, null, 2)}
       "--effort",
       config.supervisorEffort,
       "--dangerously-skip-permissions",
+      "--output-format",
+      "stream-json",
       "-p",
       supervisorPrompt
     ];
@@ -231,8 +238,35 @@ ${JSON.stringify(sessionSummary, null, 2)}
       timeout: 120000
     });
 
-    if (res.status === 0 && res.stdout && res.stdout.trim().length > 50) {
-      finalMarkdown = res.stdout.trim();
+    let compactorSessionId = null;
+    let extractedResponse = "";
+    if (res.stdout) {
+      for (const line of res.stdout.split("\n")) {
+        const parsed = parseStreamJsonLine(line);
+        if (!parsed) continue;
+        if (parsed.event === "init" && parsed.conversation_id) {
+          compactorSessionId = parsed.conversation_id;
+        } else if (parsed.event === "result" && parsed.result) {
+          compactorSessionId = parsed.result.conversation_id || compactorSessionId;
+          if (typeof parsed.result.response === "string") {
+            extractedResponse = parsed.result.response.trim();
+          }
+        }
+      }
+      if (!extractedResponse && !res.stdout.trim().startsWith("{")) {
+        extractedResponse = res.stdout.trim();
+      }
+    }
+
+    if (compactorSessionId) {
+      registerBotAgySession(compactorSessionId, { role: "compactor" });
+      if (config.cleanupAgyHistory && config.agyHistoryMode === "auto") {
+        deleteAgySessionBrain(compactorSessionId);
+      }
+    }
+
+    if (res.status === 0 && extractedResponse.length > 50) {
+      finalMarkdown = extractedResponse;
     } else {
       console.warn("[compactor] agy compactor produced empty or failed output, falling back to deterministic synthesis.");
     }

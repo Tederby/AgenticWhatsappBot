@@ -8,7 +8,8 @@
   },
   "scripts": {
     "start": "node core/orchestrator.js",
-    "check": "node --check core/logger.js && node --check core/config.js && node --check core/wa-mcp-server.js && node --check core/agy-runner.js && node --check core/compactor.js && node --check core/orchestrator.js && node --check whatsapp/jid-resolver.js && node --check whatsapp/media-and-logs.js && node --check whatsapp/index.js"
+    "flush": "node core/flush-agy.js",
+    "check": "node --check core/logger.js && node --check core/config.js && node --check core/wa-mcp-server.js && node --check core/agy-runner.js && node --check core/compactor.js && node --check core/orchestrator.js && node --check core/flush-agy.js && node --check whatsapp/jid-resolver.js && node --check whatsapp/media-and-logs.js && node --check whatsapp/index.js"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "latest",
