@@ -12,21 +12,219 @@ const MEDIA_INDEX = path.join(MEDIA_DIR, "index.jsonl");
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MB safety limit
 
-function getExtension(mimetype, fallback = ".bin") {
+const MIME_BY_EXT = {
+  // Documents & Office
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".doc": "application/msword",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".xls": "application/vnd.ms-excel",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".ppt": "application/vnd.ms-powerpoint",
+  ".pdf": "application/pdf",
+  ".rtf": "application/rtf",
+  ".odt": "application/vnd.oasis.opendocument.text",
+  ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+  ".odp": "application/vnd.oasis.opendocument.presentation",
+  ".epub": "application/epub+zip",
+  // Text, Data & Code
+  ".txt": "text/plain",
+  ".md": "text/markdown",
+  ".csv": "text/csv",
+  ".tsv": "text/tab-separated-values",
+  ".json": "application/json",
+  ".jsonl": "application/x-ndjson",
+  ".xml": "application/xml",
+  ".yaml": "text/yaml",
+  ".yml": "text/yaml",
+  ".html": "text/html",
+  ".htm": "text/html",
+  ".css": "text/css",
+  ".js": "text/javascript",
+  ".mjs": "text/javascript",
+  ".ts": "text/typescript",
+  ".py": "text/x-python",
+  ".sh": "text/x-shellscript",
+  ".sql": "application/sql",
+  ".log": "text/plain",
+  // Archives
+  ".zip": "application/zip",
+  ".tar": "application/x-tar",
+  ".gz": "application/gzip",
+  ".tgz": "application/gzip",
+  ".7z": "application/x-7z-compressed",
+  ".rar": "application/vnd.rar",
+  // Images
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".svg": "image/svg+xml",
+  ".bmp": "image/bmp",
+  ".ico": "image/x-icon",
+  // Video
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".mkv": "video/x-matroska",
+  ".webm": "video/webm",
+  ".avi": "video/x-msvideo",
+  // Audio
+  ".mp3": "audio/mpeg",
+  ".ogg": "audio/ogg; codecs=opus",
+  ".opus": "audio/ogg; codecs=opus",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".wav": "audio/wav",
+  ".flac": "audio/flac"
+};
+
+/**
+ * Resolves an accurate MIME type from an explicit override or file extension.
+ */
+export function resolveMimeType(filePath, explicitMimetype = null) {
+  if (explicitMimetype && typeof explicitMimetype === "string" && explicitMimetype.trim()) {
+    return explicitMimetype.trim();
+  }
+  if (!filePath || typeof filePath !== "string") {
+    return "application/octet-stream";
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  return MIME_BY_EXT[ext] || "application/octet-stream";
+}
+
+/**
+ * Unwraps ephemeral, viewOnce, documentWithCaption, and edited message wrappers.
+ */
+export function unwrapMessageContent(message) {
+  let content = message;
+  let guard = 0;
+  while (
+    content &&
+    guard < 8 &&
+    (content.ephemeralMessage ||
+      content.viewOnceMessage ||
+      content.viewOnceMessageV2 ||
+      content.viewOnceMessageV2Extension ||
+      content.documentWithCaptionMessage ||
+      content.editedMessage)
+  ) {
+    content =
+      content.ephemeralMessage?.message ||
+      content.viewOnceMessage?.message ||
+      content.viewOnceMessageV2?.message ||
+      content.viewOnceMessageV2Extension?.message ||
+      content.documentWithCaptionMessage?.message ||
+      content.editedMessage?.message ||
+      content;
+    guard++;
+  }
+  return content || null;
+}
+
+export function getExtension(mimetype, fallback = ".bin") {
   if (!mimetype || typeof mimetype !== "string") return fallback;
   const m = mimetype.toLowerCase();
+  if (m.includes("wordprocessingml")) return ".docx";
+  if (m.includes("msword")) return ".doc";
+  if (m.includes("spreadsheetml")) return ".xlsx";
+  if (m.includes("ms-excel")) return ".xls";
+  if (m.includes("presentationml")) return ".pptx";
+  if (m.includes("ms-powerpoint")) return ".ppt";
   if (m.includes("jpeg") || m.includes("jpg")) return ".jpg";
   if (m.includes("png")) return ".png";
   if (m.includes("webp")) return ".webp";
-  if (m.includes("mp4")) return ".mp4";
-  if (m.includes("ogg")) return ".ogg";
+  if (m.includes("gif")) return ".gif";
+  if (m.includes("svg")) return ".svg";
+  if (m.includes("video/webm")) return ".webm";
+  if (m.includes("matroska")) return ".mkv";
+  if (m.includes("quicktime")) return ".mov";
+  if (m.includes("video/mp4")) return ".mp4";
   if (m.includes("audio/mp4") || m.includes("m4a")) return ".m4a";
+  if (m.includes("mp4")) return ".mp4";
+  if (m.includes("opus") || m.includes("ogg")) return ".ogg";
+  if (m.includes("wav")) return ".wav";
+  if (m.includes("flac")) return ".flac";
   if (m.includes("mp3") || m.includes("mpeg")) return ".mp3";
   if (m.includes("pdf")) return ".pdf";
+  if (m.includes("csv")) return ".csv";
+  if (m.includes("markdown")) return ".md";
   if (m.includes("json")) return ".json";
   if (m.includes("zip")) return ".zip";
   if (m.includes("plain") || m.includes("text")) return ".txt";
   return fallback;
+}
+
+/**
+ * Extracts text, caption, and media metadata from a quoted message contextInfo.
+ */
+export function extractQuotedDetails(contextInfo) {
+  if (!contextInfo?.stanzaId) {
+    return null;
+  }
+
+  const unwrapped = unwrapMessageContent(contextInfo.quotedMessage);
+  let text = "";
+  let mediaType = null;
+  let mimetype = null;
+  let fileName = null;
+
+  if (unwrapped) {
+    if (unwrapped.conversation) {
+      text = unwrapped.conversation;
+    } else if (unwrapped.extendedTextMessage) {
+      text = unwrapped.extendedTextMessage.text || "";
+    } else if (unwrapped.imageMessage) {
+      text = unwrapped.imageMessage.caption || "";
+      mediaType = "image";
+      mimetype = unwrapped.imageMessage.mimetype || "image/jpeg";
+    } else if (unwrapped.videoMessage) {
+      text = unwrapped.videoMessage.caption || "";
+      mediaType = "video";
+      mimetype = unwrapped.videoMessage.mimetype || "video/mp4";
+    } else if (unwrapped.documentMessage) {
+      text = unwrapped.documentMessage.caption || "";
+      mediaType = "document";
+      mimetype = unwrapped.documentMessage.mimetype || "application/octet-stream";
+      fileName = unwrapped.documentMessage.fileName || null;
+    } else if (unwrapped.audioMessage) {
+      mediaType = "audio";
+      mimetype = unwrapped.audioMessage.mimetype || "audio/ogg";
+    } else if (unwrapped.stickerMessage) {
+      mediaType = "sticker";
+      mimetype = unwrapped.stickerMessage.mimetype || "image/webp";
+    }
+  }
+
+  return {
+    id: contextInfo.stanzaId,
+    senderJid: contextInfo.participant || null,
+    text,
+    mediaType,
+    mimetype,
+    fileName,
+    hasMedia: Boolean(mediaType)
+  };
+}
+
+/**
+ * Downloads media attached to a quoted/replied-to message into temp/media/.
+ */
+export async function saveQuotedMedia(sock, msg, contextInfo, logger) {
+  if (!contextInfo?.stanzaId || !contextInfo?.quotedMessage) {
+    return null;
+  }
+
+  const syntheticMsg = {
+    key: {
+      remoteJid: msg?.key?.remoteJid || "",
+      id: contextInfo.stanzaId,
+      participant: contextInfo.participant || undefined,
+      fromMe: false
+    },
+    message: contextInfo.quotedMessage
+  };
+
+  return saveIncomingMedia(sock, syntheticMsg, logger);
 }
 
 /**
@@ -66,17 +264,8 @@ export async function saveIncomingMedia(sock, msg, logger) {
     return null;
   }
 
-  // Unwrap ephemeral / viewOnce wrappers
-  let messageContent = msg.message;
-  if (messageContent.ephemeralMessage) {
-    messageContent = messageContent.ephemeralMessage.message;
-  }
-  if (messageContent.viewOnceMessage) {
-    messageContent = messageContent.viewOnceMessage.message;
-  }
-  if (messageContent.viewOnceMessageV2) {
-    messageContent = messageContent.viewOnceMessageV2.message;
-  }
+  // Unwrap ephemeral / viewOnce / documentWithCaption wrappers
+  const messageContent = unwrapMessageContent(msg.message);
   if (!messageContent) {
     return null;
   }

@@ -10,7 +10,7 @@
 import "dotenv/config";
 import path from "node:path";
 import fs from "node:fs";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import readline from "node:readline/promises";
 import makeWASocket, {
@@ -25,6 +25,10 @@ import { JidResolver } from "./jid-resolver.js";
 import {
   appendChatLog,
   saveIncomingMedia,
+  saveQuotedMedia,
+  extractQuotedDetails,
+  unwrapMessageContent,
+  resolveMimeType,
   cleanupTempMedia
 } from "./media-and-logs.js";
 
@@ -69,7 +73,7 @@ function recordSentMessageId(id) {
   }
 }
 
-// Bounded in-memory store for recent messages to support quoted replies (max 500)
+// Bounded in-memory store for recent messages to support quoted replies, edits, and revokes (max 500)
 const messageStore = new Map();
 const messageStoreQueue = [];
 function recordMessage(id, msg) {
@@ -82,6 +86,114 @@ function recordMessage(id, msg) {
       if (oldest) messageStore.delete(oldest);
     }
   }
+}
+
+// Per-chat live presence ("composing" / "recording") heartbeat manager with ref-counting
+const PRESENCE_HEARTBEAT_MS = 10000;
+const PRESENCE_DEFAULT_TTL_MS = 60000;
+const activePresences = new Map(); // chatJid -> { presence, refCount, heartbeat, expiryTimer }
+
+function sendPresenceSafe(jid, presence) {
+  if (!sock || !jid) return;
+  sock.sendPresenceUpdate(presence, jid).catch(() => {});
+}
+
+function startPresence(jid, presence = "composing", ttlMs = PRESENCE_DEFAULT_TTL_MS) {
+  if (!jid || !sock) return;
+  const safePresence = presence === "recording" ? "recording" : "composing";
+  const safeTtl = Math.max(5000, Math.min(Number(ttlMs) || PRESENCE_DEFAULT_TTL_MS, 300000));
+
+  let entry = activePresences.get(jid);
+  if (entry) {
+    entry.refCount++;
+    entry.presence = safePresence;
+    if (entry.expiryTimer) clearTimeout(entry.expiryTimer);
+  } else {
+    entry = {
+      presence: safePresence,
+      refCount: 1,
+      heartbeat: null,
+      expiryTimer: null
+    };
+    entry.heartbeat = setInterval(() => {
+      const current = activePresences.get(jid);
+      if (current && sock) {
+        sendPresenceSafe(jid, current.presence);
+      }
+    }, PRESENCE_HEARTBEAT_MS);
+    if (entry.heartbeat.unref) entry.heartbeat.unref();
+    activePresences.set(jid, entry);
+  }
+
+  entry.expiryTimer = setTimeout(() => {
+    stopPresence(jid, true);
+  }, safeTtl);
+  if (entry.expiryTimer.unref) entry.expiryTimer.unref();
+
+  sendPresenceSafe(jid, safePresence);
+}
+
+function stopPresence(jid, force = false) {
+  if (!jid) return;
+  const entry = activePresences.get(jid);
+  if (!entry) {
+    if (force) sendPresenceSafe(jid, "paused");
+    return;
+  }
+
+  entry.refCount = force ? 0 : Math.max(0, entry.refCount - 1);
+  if (entry.refCount === 0) {
+    if (entry.heartbeat) clearInterval(entry.heartbeat);
+    if (entry.expiryTimer) clearTimeout(entry.expiryTimer);
+    activePresences.delete(jid);
+    sendPresenceSafe(jid, "paused");
+  }
+}
+
+function clearAllPresences() {
+  for (const [, entry] of activePresences.entries()) {
+    if (entry.heartbeat) clearInterval(entry.heartbeat);
+    if (entry.expiryTimer) clearTimeout(entry.expiryTimer);
+  }
+  activePresences.clear();
+}
+
+/**
+ * Resolves @phone / @lid mentions from message text and an explicit mentions array.
+ */
+function resolveMentionsList(text = "", mentions = []) {
+  const extractedMentions = [];
+  const tagRegex = /@(\d{7,16})/g;
+  let match;
+  while ((match = tagRegex.exec(text)) !== null) {
+    const idNumber = match[1];
+    if (idNumber.length >= 14) {
+      extractedMentions.push(`${idNumber}@lid`);
+    } else {
+      extractedMentions.push(`${idNumber}@s.whatsapp.net`);
+    }
+  }
+
+  const rawMentions = [...(Array.isArray(mentions) ? mentions : []), ...extractedMentions];
+  const resolvedMentions = [];
+
+  for (const m of rawMentions) {
+    if (!m || typeof m !== "string") continue;
+    let clean = m.trim().replace(/^@/, "");
+    if (!clean.includes("@")) {
+      const digits = clean.replace(/\D/g, "");
+      if (digits.length >= 14) {
+        clean = `${digits}@lid`;
+      } else if (digits.length > 0) {
+        clean = `${digits}@s.whatsapp.net`;
+      }
+    }
+    if (clean.includes("@")) {
+      resolvedMentions.push(clean);
+    }
+  }
+
+  return [...new Set(resolvedMentions)];
 }
 
 // Instantiate JID / LID Resolver
@@ -191,6 +303,7 @@ async function startSocket() {
     }
 
     if (connection === "close") {
+      clearAllPresences();
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
       const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
@@ -306,22 +419,7 @@ async function startSocket() {
         }
 
         // Unwrap ephemeral / viewOnce / edited wrappers
-        let messageContent = msg.message;
-        while (
-          messageContent?.ephemeralMessage ||
-          messageContent?.viewOnceMessage ||
-          messageContent?.viewOnceMessageV2 ||
-          messageContent?.documentWithCaptionMessage ||
-          messageContent?.editedMessage
-        ) {
-          messageContent =
-            messageContent.ephemeralMessage?.message ||
-            messageContent.viewOnceMessage?.message ||
-            messageContent.viewOnceMessageV2?.message ||
-            messageContent.documentWithCaptionMessage?.message ||
-            messageContent.editedMessage?.message ||
-            messageContent;
-        }
+        const messageContent = unwrapMessageContent(msg.message);
 
         // Ignore pure protocol, reaction, and key distribution stanzas
         if (
@@ -351,16 +449,14 @@ async function startSocket() {
         } else if (messageContent.documentMessage) {
           text = messageContent.documentMessage.caption || "";
           contextInfo = messageContent.documentMessage.contextInfo;
+        } else if (messageContent.audioMessage) {
+          contextInfo = messageContent.audioMessage.contextInfo;
+        } else if (messageContent.stickerMessage) {
+          contextInfo = messageContent.stickerMessage.contextInfo;
         }
 
         const mentionedJids = contextInfo?.mentionedJid || [];
-        const quoted = contextInfo?.stanzaId
-          ? {
-              id: contextInfo.stanzaId,
-              senderJid: contextInfo.participant || null,
-              text: contextInfo.quotedMessage?.conversation || ""
-            }
-          : null;
+        const quoted = extractQuotedDetails(contextInfo);
 
         // Save incoming media if present
         let mediaInfo = null;
@@ -439,6 +535,29 @@ async function startSocket() {
 
         // Dispatch incoming message event to parent orchestrator
         if (triggerMatched || (!isOwner && ANALYZE_NON_OWNER)) {
+          // If the user replied to a media message (e.g. "!ai jadikan stiker"), download the quoted media
+          let effectiveMediaInfo = mediaInfo;
+          if (quoted?.hasMedia) {
+            try {
+              const quotedMedia = await saveQuotedMedia(sock, msg, contextInfo);
+              if (quotedMedia) {
+                quoted.mediaInfo = quotedMedia;
+                const mediaNote = `[Quoted ${quotedMedia.mediaType}: ${quotedMedia.filePath}]`;
+                quoted.text = quoted.text ? `${quoted.text} ${mediaNote}` : mediaNote;
+                if (!effectiveMediaInfo) {
+                  effectiveMediaInfo = { ...quotedMedia, isFromQuoted: true };
+                }
+              }
+            } catch (quotedMediaErr) {
+              console.error("[whatsapp/index] Quoted media download failed:", quotedMediaErr.message);
+            }
+          }
+
+          // Immediate "AI is thinking" visual feedback via WhatsApp typing indicator
+          if (triggerMatched) {
+            startPresence(chatResolved.normalized || remoteJid, "composing", PRESENCE_DEFAULT_TTL_MS);
+          }
+
           sendIpc("incoming_message", {
             id: msgId,
             key: msg.key,
@@ -456,7 +575,7 @@ async function startSocket() {
             text,
             promptText: promptText || text,
             quoted,
-            mediaInfo,
+            mediaInfo: effectiveMediaInfo,
             timestamp: Date.now()
           });
         }
@@ -483,39 +602,7 @@ process.on("message", async (msg) => {
         options.quoted = messageStore.get(quoteMessageId);
       }
 
-      // Auto-extract any @tag mentions from text (e.g., @628123456789 or @249847424774241)
-      const extractedMentions = [];
-      const tagRegex = /@(\d{7,16})/g;
-      let match;
-      while ((match = tagRegex.exec(text)) !== null) {
-        const idNumber = match[1];
-        if (idNumber.length >= 14) {
-          extractedMentions.push(`${idNumber}@lid`);
-        } else {
-          extractedMentions.push(`${idNumber}@s.whatsapp.net`);
-        }
-      }
-
-      const rawMentions = [...(Array.isArray(mentions) ? mentions : []), ...extractedMentions];
-      const resolvedMentions = [];
-
-      for (const m of rawMentions) {
-        if (!m || typeof m !== "string") continue;
-        let clean = m.trim().replace(/^@/, "");
-        if (!clean.includes("@")) {
-          const digits = clean.replace(/\D/g, "");
-          if (digits.length >= 14) {
-            clean = `${digits}@lid`;
-          } else if (digits.length > 0) {
-            clean = `${digits}@s.whatsapp.net`;
-          }
-        }
-        if (clean.includes("@")) {
-          resolvedMentions.push(clean);
-        }
-      }
-
-      const uniqueMentions = [...new Set(resolvedMentions)];
+      const uniqueMentions = resolveMentionsList(text, mentions);
       const messageContent = { text };
       if (uniqueMentions.length > 0) {
         messageContent.mentions = uniqueMentions;
@@ -524,7 +611,9 @@ process.on("message", async (msg) => {
       const sent = await sock.sendMessage(to, messageContent, options);
       if (sent?.key?.id) {
         recordSentMessageId(sent.key.id);
+        recordMessage(sent.key.id, sent);
       }
+      stopPresence(to);
       sendIpc("action_result", {
         requestId,
         ok: true,
@@ -541,7 +630,17 @@ process.on("message", async (msg) => {
   }
 
   if (type === "send_media") {
-    const { requestId, to, filePath, caption } = payload || {};
+    const {
+      requestId,
+      to,
+      filePath,
+      caption,
+      mimetype: explicitMimetype,
+      fileName: explicitFileName,
+      asDocument = false,
+      ptt = false,
+      quoteMessageId
+    } = payload || {};
     try {
       if (!sock) {
         throw new Error("Socket not initialized");
@@ -554,36 +653,57 @@ process.on("message", async (msg) => {
         throw new Error(`File not found: ${fullPath}`);
       }
 
+      const options = {};
+      if (quoteMessageId && messageStore.has(quoteMessageId)) {
+        options.quoted = messageStore.get(quoteMessageId);
+      }
+
       const buffer = fs.readFileSync(fullPath);
       const ext = path.extname(fullPath).toLowerCase();
+      const resolvedMime = resolveMimeType(fullPath, explicitMimetype);
+      const fileName = explicitFileName || path.basename(fullPath);
       let mediaPayload = null;
 
-      if (ext === ".webp") {
+      if (asDocument) {
+        mediaPayload = {
+          document: buffer,
+          fileName,
+          caption,
+          mimetype: resolvedMime
+        };
+      } else if (ext === ".webp") {
         // WebP in WhatsApp must be dispatched strictly as sticker
         mediaPayload = { sticker: buffer };
       } else if ([".jpg", ".jpeg", ".png"].includes(ext)) {
-        mediaPayload = { image: buffer, caption };
-      } else if ([".mp4", ".mov"].includes(ext)) {
-        mediaPayload = { video: buffer, caption };
-      } else if ([".mp3", ".ogg", ".m4a"].includes(ext)) {
-        mediaPayload = { audio: buffer, mimetype: ext === ".mp3" ? "audio/mpeg" : "audio/ogg" };
+        mediaPayload = { image: buffer, caption, mimetype: resolvedMime };
+      } else if ([".mp4", ".mov", ".webm", ".mkv"].includes(ext)) {
+        mediaPayload = { video: buffer, caption, mimetype: resolvedMime };
+      } else if ([".mp3", ".ogg", ".opus", ".m4a", ".wav", ".aac", ".flac"].includes(ext)) {
+        mediaPayload = {
+          audio: buffer,
+          mimetype: ptt ? "audio/ogg; codecs=opus" : resolvedMime,
+          ptt: Boolean(ptt)
+        };
       } else {
         mediaPayload = {
           document: buffer,
-          fileName: path.basename(fullPath),
+          fileName,
           caption,
-          mimetype: "application/octet-stream"
+          mimetype: resolvedMime
         };
       }
 
-      const sent = await sock.sendMessage(to, mediaPayload);
+      const sent = await sock.sendMessage(to, mediaPayload, options);
       if (sent?.key?.id) {
         recordSentMessageId(sent.key.id);
+        recordMessage(sent.key.id, sent);
       }
+      stopPresence(to);
       sendIpc("action_result", {
         requestId,
         ok: true,
-        messageId: sent?.key?.id
+        messageId: sent?.key?.id,
+        mimetype: resolvedMime
       });
     } catch (err) {
       console.error("[whatsapp/index] send_media error:", err.message);
@@ -596,7 +716,7 @@ process.on("message", async (msg) => {
   }
 
   if (type === "send_sticker") {
-    const { requestId, to, filePath } = payload || {};
+    const { requestId, to, filePath, quoteMessageId } = payload || {};
     try {
       if (!sock) {
         throw new Error("Socket not initialized");
@@ -609,17 +729,43 @@ process.on("message", async (msg) => {
         throw new Error(`File not found: ${fullPath}`);
       }
 
+      const options = {};
+      if (quoteMessageId && messageStore.has(quoteMessageId)) {
+        options.quoted = messageStore.get(quoteMessageId);
+      }
+
       const ext = path.extname(fullPath).toLowerCase();
       let stickerBuffer = null;
 
       if (ext === ".webp") {
         stickerBuffer = fs.readFileSync(fullPath);
       } else {
-        // Convert image/video to 512x512 WebP sticker using ffmpeg
-        const tmpSticker = path.join(ROOT_DIR, "sandbox", `stk_${Date.now()}.webp`);
+        // Convert image/video to 512x512 WebP sticker using ffmpeg (argument array prevents shell injection)
+        const tmpSticker = path.join(ROOT_DIR, "sandbox", `stk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.webp`);
         try {
-          execSync(
-            `ffmpeg -y -i "${fullPath}" -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=15,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000" -vcodec libwebp -lossless 0 -compression_level 4 -q:v 70 -loop 0 -an -vsync 0 "${tmpSticker}"`,
+          execFileSync(
+            "ffmpeg",
+            [
+              "-y",
+              "-i",
+              fullPath,
+              "-vf",
+              "scale=512:512:force_original_aspect_ratio=decrease,fps=15,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000",
+              "-vcodec",
+              "libwebp",
+              "-lossless",
+              "0",
+              "-compression_level",
+              "4",
+              "-q:v",
+              "70",
+              "-loop",
+              "0",
+              "-an",
+              "-vsync",
+              "0",
+              tmpSticker
+            ],
             { stdio: "ignore", timeout: 20000 }
           );
           if (fs.existsSync(tmpSticker)) {
@@ -637,10 +783,12 @@ process.on("message", async (msg) => {
         }
       }
 
-      const sent = await sock.sendMessage(to, { sticker: stickerBuffer });
+      const sent = await sock.sendMessage(to, { sticker: stickerBuffer }, options);
       if (sent?.key?.id) {
         recordSentMessageId(sent.key.id);
+        recordMessage(sent.key.id, sent);
       }
+      stopPresence(to);
       sendIpc("action_result", {
         requestId,
         ok: true,
@@ -713,6 +861,9 @@ process.on("message", async (msg) => {
           key: targetKey
         }
       });
+      if (["✅", "❌", "🚫", "⏱️"].includes(emoji)) {
+        stopPresence(to || targetKey.remoteJid);
+      }
       sendIpc("action_result", {
         requestId,
         ok: true
@@ -727,9 +878,159 @@ process.on("message", async (msg) => {
     }
   }
 
+  if (type === "edit_message") {
+    const { requestId, to, messageId, text, mentions = [], key } = payload || {};
+    try {
+      if (!sock) {
+        throw new Error("Socket not initialized");
+      }
+      if (!text || typeof text !== "string") {
+        throw new Error("Missing required field: text");
+      }
+      let targetKey = key;
+      if (!targetKey && messageId && messageStore.has(messageId)) {
+        targetKey = messageStore.get(messageId).key;
+      }
+      if (!targetKey && to && messageId) {
+        targetKey = { remoteJid: to, id: messageId, fromMe: true };
+      }
+      if (!targetKey) {
+        throw new Error("Cannot resolve target message key to edit");
+      }
+
+      const uniqueMentions = resolveMentionsList(text, mentions);
+      const editPayload = { text, edit: targetKey };
+      if (uniqueMentions.length > 0) {
+        editPayload.mentions = uniqueMentions;
+      }
+
+      const edited = await sock.sendMessage(to || targetKey.remoteJid, editPayload);
+      if (edited?.key?.id) {
+        recordSentMessageId(edited.key.id);
+      }
+      sendIpc("action_result", {
+        requestId,
+        ok: true,
+        messageId: targetKey.id
+      });
+    } catch (err) {
+      console.error("[whatsapp/index] edit_message error:", err.message);
+      sendIpc("action_result", {
+        requestId,
+        ok: false,
+        error: err.message
+      });
+    }
+  }
+
+  if (type === "delete_message") {
+    const { requestId, to, messageId, key } = payload || {};
+    try {
+      if (!sock) {
+        throw new Error("Socket not initialized");
+      }
+      let targetKey = key;
+      if (!targetKey && messageId && messageStore.has(messageId)) {
+        targetKey = messageStore.get(messageId).key;
+      }
+      if (!targetKey && to && messageId) {
+        targetKey = { remoteJid: to, id: messageId, fromMe: true };
+      }
+      if (!targetKey) {
+        throw new Error("Cannot resolve target message key to delete");
+      }
+
+      await sock.sendMessage(to || targetKey.remoteJid, { delete: targetKey });
+      sendIpc("action_result", {
+        requestId,
+        ok: true,
+        messageId: targetKey.id
+      });
+    } catch (err) {
+      console.error("[whatsapp/index] delete_message error:", err.message);
+      sendIpc("action_result", {
+        requestId,
+        ok: false,
+        error: err.message
+      });
+    }
+  }
+
+  if (type === "send_poll") {
+    const { requestId, to, name, values, selectableCount = 1 } = payload || {};
+    try {
+      if (!sock) {
+        throw new Error("Socket not initialized");
+      }
+      if (!to || !name || !Array.isArray(values) || values.length < 2) {
+        throw new Error("send_poll requires 'to', 'name', and at least 2 'values'");
+      }
+      const cleanValues = values.map((v) => String(v).trim()).filter(Boolean).slice(0, 12);
+      const safeSelectable = Math.max(1, Math.min(Number(selectableCount) || 1, cleanValues.length));
+
+      const sent = await sock.sendMessage(to, {
+        poll: {
+          name: String(name).trim(),
+          values: cleanValues,
+          selectableCount: safeSelectable
+        }
+      });
+      if (sent?.key?.id) {
+        recordSentMessageId(sent.key.id);
+        recordMessage(sent.key.id, sent);
+      }
+      stopPresence(to);
+      sendIpc("action_result", {
+        requestId,
+        ok: true,
+        messageId: sent?.key?.id
+      });
+    } catch (err) {
+      console.error("[whatsapp/index] send_poll error:", err.message);
+      sendIpc("action_result", {
+        requestId,
+        ok: false,
+        error: err.message
+      });
+    }
+  }
+
+  if (type === "set_presence") {
+    const { requestId, to, presence = "composing", ttlMs = PRESENCE_DEFAULT_TTL_MS } = payload || {};
+    try {
+      if (!sock) {
+        throw new Error("Socket not initialized");
+      }
+      if (!to) {
+        throw new Error("Missing required field: to");
+      }
+      if (presence === "paused" || presence === "available" || presence === "unavailable") {
+        stopPresence(to, true);
+        if (presence !== "paused") {
+          sendPresenceSafe(to, presence);
+        }
+      } else {
+        startPresence(to, presence, ttlMs);
+      }
+      sendIpc("action_result", {
+        requestId,
+        ok: true,
+        presence
+      });
+    } catch (err) {
+      console.error("[whatsapp/index] set_presence error:", err.message);
+      sendIpc("action_result", {
+        requestId,
+        ok: false,
+        error: err.message
+      });
+    }
+  }
+
   if (type === "shutdown") {
     console.error("[whatsapp/index] Shutdown instruction received.");
     isShuttingDown = true;
+    clearAllPresences();
     try {
       if (sock) sock.end();
     } catch {
