@@ -29,6 +29,7 @@ export const config = {
   queueTtlMs: Number.parseInt(process.env.QUEUE_TTL_MS, 10) || 120000,
   maxQueueSize: Number.parseInt(process.env.MAX_QUEUE_SIZE, 10) || 10,
   maxConcurrentWorkers: Number.parseInt(process.env.MAX_CONCURRENT_WORKERS, 10) || 3,
+  maxConcurrentFastTurns: Number.parseInt(process.env.MAX_CONCURRENT_FAST_TURNS, 10) || 5,
 
   // Pairing parameters
   pairingPhoneNumber: (process.env.PAIRING_PHONE_NUMBER || "").replace(/\D/g, "") || null,
@@ -36,24 +37,34 @@ export const config = {
   // CLI & Agent execution parameters (uses existing CLI auth directly)
   agyBin: process.env.AGY_BIN || "agy",
 
-  // Multi-tier model configurations
+  // Multi-tier model configurations (Gemini 4 Hydrogen defaults)
   // Tier 1: Fast Interactive Dispatcher (Instant ack & triage)
-  dispatcherModel: process.env.DISPATCHER_MODEL || process.env.AGY_MODEL || "gemini-3.8-flash",
+  dispatcherModel: process.env.DISPATCHER_MODEL || process.env.AGY_MODEL || "gemini-4-hydrogen-low",
   dispatcherEffort: process.env.DISPATCHER_EFFORT || "low",
   dispatcherTimeoutMs: Number.parseInt(process.env.DISPATCHER_TIMEOUT_MS, 10) || 60000,
 
-  // Tier 2: Deep Sandbox Specialist (Code, tools, scraper, media)
-  workerModel: process.env.WORKER_MODEL || process.env.AGY_MODEL || "gemini-3.8-flash",
+  // Tier 2: Deep Sandbox Specialist (Code, tools, .docx, repo clone, media)
+  workerModel: process.env.WORKER_MODEL || process.env.AGY_MODEL || "gemini-4-hydrogen-medium",
   workerEffort: process.env.WORKER_EFFORT || "medium",
   workerTimeoutMs: Number.parseInt(process.env.WORKER_TIMEOUT_MS, 10) || 300000,
+  nonOwnerWorkerTimeoutMs: Number.parseInt(process.env.NON_OWNER_WORKER_TIMEOUT_MS, 10) || 120000,
 
   // Tier 3: Supervisor Compactor & Memory Auditor (Offline, no WA messaging)
-  supervisorModel: process.env.SUPERVISOR_MODEL || process.env.AGY_MODEL || "gemini-3.8-flash",
+  supervisorModel: process.env.SUPERVISOR_MODEL || process.env.AGY_MODEL || "gemini-4-hydrogen-low",
   supervisorEffort: process.env.SUPERVISOR_EFFORT || "low",
 
   // Backward compatibility alias
-  agyModel: process.env.AGY_MODEL || "gemini-3.8-flash",
+  agyModel: process.env.AGY_MODEL || "gemini-4-hydrogen-medium",
   agyEffort: process.env.AGY_EFFORT || "medium",
+
+  // Warm persistent stream-json dispatcher pool (eliminates cold-start latency)
+  useWarmDispatcher: process.env.USE_WARM_DISPATCHER !== "false",
+  maxWarmSessions: Number.parseInt(process.env.MAX_WARM_SESSIONS, 10) || 4,
+  prewarmStandby: process.env.PREWARM_STANDBY !== "false",
+
+  // Live-edited "AI sedang berpikir..." status bubble
+  enableLiveStatusBubble: process.env.ENABLE_LIVE_STATUS_BUBBLE !== "false",
+  statusEditThrottleMs: Number.parseInt(process.env.STATUS_EDIT_THROTTLE_MS, 10) || 2500,
 
   maxSessionTurns: Number.parseInt(process.env.MAX_SESSION_TURNS, 10) || 10,
   idlePurgeMs: Number.parseInt(process.env.IDLE_PURGE_MS, 10) || 600000,
@@ -73,6 +84,7 @@ export const config = {
   authDir: path.join(ROOT_DIR, "auth_info"),
   sandboxDir: path.join(ROOT_DIR, "sandbox"),
   runsDir: path.join(ROOT_DIR, "sandbox", "runs"),
+  projectsDir: path.join(ROOT_DIR, "sandbox", "projects"),
   payloadsDir: path.join(ROOT_DIR, "sandbox", "payloads"),
   tempMediaDir: path.join(ROOT_DIR, "temp", "media"),
   logsDir: path.join(ROOT_DIR, "logs"),
