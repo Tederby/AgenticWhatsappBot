@@ -126,6 +126,7 @@ export function unwrapMessageContent(message) {
       content.viewOnceMessageV2 ||
       content.viewOnceMessageV2Extension ||
       content.documentWithCaptionMessage ||
+      content.deviceSentMessage ||
       content.editedMessage)
   ) {
     content =
@@ -134,6 +135,7 @@ export function unwrapMessageContent(message) {
       content.viewOnceMessageV2?.message ||
       content.viewOnceMessageV2Extension?.message ||
       content.documentWithCaptionMessage?.message ||
+      content.deviceSentMessage?.message ||
       content.editedMessage?.message ||
       content;
     guard++;
@@ -143,6 +145,10 @@ export function unwrapMessageContent(message) {
 
 /**
  * Extracts text, contextInfo, and lightweight media metadata WITHOUT downloading bytes.
+ * IMPORTANT: In WhatsApp Group E2EE (Signal Sender Key), a user's VERY FIRST message in a group
+ * piggybacks `senderKeyDistributionMessage` inside the same protobuf alongside `conversation`,
+ * `extendedTextMessage`, or media. We MUST extract actual content first and only ignore stanzas
+ * that carry no real text/media payload.
  */
 export function inspectMessageContent(rawMessage) {
   const unwrapped = unwrapMessageContent(rawMessage);
@@ -150,23 +156,22 @@ export function inspectMessageContent(rawMessage) {
     return { unwrapped: null, text: "", contextInfo: null, media: null, ignored: true };
   }
 
-  if (
-    unwrapped.protocolMessage ||
-    unwrapped.reactionMessage ||
-    unwrapped.senderKeyDistributionMessage
-  ) {
+  if (unwrapped.reactionMessage) {
     return { unwrapped, text: "", contextInfo: null, media: null, ignored: true };
   }
 
   let text = "";
   let contextInfo = null;
   let media = null;
+  let hasContent = false;
 
-  if (unwrapped.conversation) {
+  if (typeof unwrapped.conversation === "string") {
     text = unwrapped.conversation;
+    hasContent = text.length > 0;
   } else if (unwrapped.extendedTextMessage) {
     text = unwrapped.extendedTextMessage.text || "";
     contextInfo = unwrapped.extendedTextMessage.contextInfo || null;
+    hasContent = text.length > 0;
   } else if (unwrapped.imageMessage) {
     text = unwrapped.imageMessage.caption || "";
     contextInfo = unwrapped.imageMessage.contextInfo || null;
@@ -178,6 +183,7 @@ export function inspectMessageContent(rawMessage) {
       width: unwrapped.imageMessage.width || null,
       height: unwrapped.imageMessage.height || null
     };
+    hasContent = true;
   } else if (unwrapped.videoMessage) {
     text = unwrapped.videoMessage.caption || "";
     contextInfo = unwrapped.videoMessage.contextInfo || null;
@@ -188,6 +194,7 @@ export function inspectMessageContent(rawMessage) {
       sizeBytes: Number(unwrapped.videoMessage.fileLength) || null,
       seconds: unwrapped.videoMessage.seconds || null
     };
+    hasContent = true;
   } else if (unwrapped.documentMessage) {
     text = unwrapped.documentMessage.caption || "";
     contextInfo = unwrapped.documentMessage.contextInfo || null;
@@ -197,6 +204,7 @@ export function inspectMessageContent(rawMessage) {
       fileName: unwrapped.documentMessage.fileName || null,
       sizeBytes: Number(unwrapped.documentMessage.fileLength) || null
     };
+    hasContent = true;
   } else if (unwrapped.audioMessage) {
     contextInfo = unwrapped.audioMessage.contextInfo || null;
     media = {
@@ -207,6 +215,7 @@ export function inspectMessageContent(rawMessage) {
       ptt: Boolean(unwrapped.audioMessage.ptt),
       seconds: unwrapped.audioMessage.seconds || null
     };
+    hasContent = true;
   } else if (unwrapped.stickerMessage) {
     contextInfo = unwrapped.stickerMessage.contextInfo || null;
     media = {
@@ -216,6 +225,11 @@ export function inspectMessageContent(rawMessage) {
       sizeBytes: Number(unwrapped.stickerMessage.fileLength) || null,
       isAnimated: Boolean(unwrapped.stickerMessage.isAnimated)
     };
+    hasContent = true;
+  }
+
+  if (!hasContent) {
+    return { unwrapped, text: "", contextInfo: null, media: null, ignored: true };
   }
 
   return { unwrapped, text, contextInfo, media, ignored: false };

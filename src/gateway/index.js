@@ -218,7 +218,15 @@ async function startSocket() {
     logger: pino({ level: "silent" }),
     printQRInTerminal: false,
     browser: Browsers.ubuntu("Chrome"),
-    markOnlineOnConnect: false
+    markOnlineOnConnect: false,
+    getMessage: async (key) => {
+      const id = key?.id;
+      if (!id) return undefined;
+      const cached = messageStore.get(id);
+      if (cached?.message) return cached.message;
+      const row = db?.getMessageById(id);
+      return row?.rawMsg || undefined;
+    }
   });
 
   resolver.attachSocketEvents(sock);
