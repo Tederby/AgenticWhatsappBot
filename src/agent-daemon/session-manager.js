@@ -286,9 +286,31 @@ export class SessionManager {
     });
 
     this.bridgeServer.setTokenFeedback(runtime.proc.processToken, feedback);
+    this.bridgeServer.setTokenTurnSender(runtime.proc.processToken, {
+      senderJid: msg.senderJid,
+      senderLid: msg.senderLid,
+      senderName: msg.senderName,
+      isOwner: Boolean(msg.isOwner)
+    });
     await feedback.start();
 
     try {
+      // Resolve live (cached 60s) group admin roles for group chats so AI knows who is admin on EVERY turn
+      let groupRoles = null;
+      if (msg.isGroup && runtime.chatJid.endsWith("@g.us")) {
+        try {
+          const roleRes = await this.gatewayCall("group_roles", {
+            groupJid: runtime.chatJid,
+            senderJid: msg.senderJid,
+            senderLid: msg.senderLid
+          });
+          if (roleRes?.ok && roleRes.data) {
+            groupRoles = roleRes.data;
+          }
+        } catch (err) {
+          this.logger.warn?.({ err: err.message, chatJid: runtime.chatJid }, "[session-manager] group_roles lookup warning");
+        }
+      }
       // Lazy media downloads strictly on demand for triggered / active turns
       // Stage into session sandbox/inbox/ so `agy --sandbox` can always inspect them via read_file
       let attachedMedia = null;
@@ -331,6 +353,12 @@ export class SessionManager {
         });
         runtime.sandboxDir = runtime.proc.sandboxDir;
         this.bridgeServer.setTokenFeedback(runtime.proc.processToken, feedback);
+        this.bridgeServer.setTokenTurnSender(runtime.proc.processToken, {
+          senderJid: msg.senderJid,
+          senderLid: msg.senderLid,
+          senderName: msg.senderName,
+          isOwner: Boolean(msg.isOwner)
+        });
       }
 
       let prompt;
@@ -346,6 +374,7 @@ export class SessionManager {
           session: runtime,
           attachedMedia,
           quotedMedia,
+          groupRoles,
           recentOverviews,
           projectsDir: this.config.projectsDir
         });
@@ -354,7 +383,8 @@ export class SessionManager {
           msg,
           promptText,
           attachedMedia,
-          quotedMedia
+          quotedMedia,
+          groupRoles
         });
       }
 
@@ -386,6 +416,7 @@ export class SessionManager {
       });
     } finally {
       this.bridgeServer.setTokenFeedback(runtime.proc.processToken, null);
+      this.bridgeServer.setTokenTurnSender(runtime.proc.processToken, null);
       runtime.activeAbort = null;
       runtime.running = false;
       this._resetTtlTimer(runtime);

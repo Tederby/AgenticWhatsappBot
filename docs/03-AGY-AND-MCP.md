@@ -79,3 +79,11 @@ Every tool forwards `Authorization: Bearer ${AGY_SESSION_TOKEN}` to `http://127.
 | 13 | **`wa_search_messages`** | `POST /search-messages` | `chatJid?`, `query?`, `sender?`, `mediaType?`, `sinceTs?`, `limit?` | Fast SQLite FTS5 search with LIKE fallback across the chat. |
 | 14 | **`wa_get_media`** | `POST /get-media` | `messageId` | Lazy-download and return local path + metadata for media from any message in this chat. |
 | 15 | **`wa_session_history`** | `POST /session-history` | `chatJid?`, `limit?` | Retrieve compact overviews of recent past `!agent` sessions in this chat. |
+| 16 | **`wa_send_event`** | `POST /send-event` | `to`, `name`, `startDate`, `endDate?`, `description?`, `location?`, `call?` | Send native WhatsApp Calendar Event card with RSVP buttons. |
+| 17 | **`wa_send_location`** | `POST /send-location` | `to`, `latitude`, `longitude`, `name?`, `address?`, `quoteMessageId?` | Send native clickable WhatsApp map pin. |
+| 18 | **`wa_send_contact`** | `POST /send-contact` | `to`, `fullName`, `phone`, `organization?`, `quoteMessageId?` | Send native vCard contact card. |
+| 19 | **`wa_get_profile_picture`** | `POST /get-profile-picture` | `target`, `highRes?` | Download HD profile picture into session sandbox `inbox/` for `read_file` or sticker conversion. |
+| 20 | **`wa_forward_message`** | `POST /forward-message` | `to`, `messageId`, `force?` | Forward an existing message/media without re-uploading. |
+| 21 | **`wa_pin_message`** | `POST /pin-message` | `to`, `messageId`, `action?`, `durationSeconds?` | Pin/unpin a message (24h/7d/30d). Enforces Group Admin RBAC in groups. |
+| 22 | **`wa_send_group_status`** | `POST /send-group-status` | `to`, `text?`, `filePath?`, `backgroundColor?`, `font?`, `mentions?` | Post official Group Status Story (`groupStatusMessageV2`). Enforces Group Admin RBAC. |
+| 23 | **`wa_group_admin`** | `POST /group-admin` | `groupJid`, `action`, `participants?`, `subject?`, `description?`, `enabled?`, `messageId?` | Group moderation (`add`, `remove`, `promote`, `demote`, subject/desc, announcement/locked, invite links, delete member message). Strictly enforces `senderIsGroupAdmin && botIsGroupAdmin` per turn (non-admin Bot Owner is DENIED). |

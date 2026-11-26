@@ -304,6 +304,173 @@ server.tool(
   }
 );
 
+// 16. wa_send_event
+server.tool(
+  "wa_send_event",
+  "Send a native WhatsApp Calendar Event card with interactive RSVP buttons",
+  {
+    to: z.string().describe("Target WhatsApp chat JID"),
+    name: z.string().min(1).describe("Event title"),
+    description: z.string().optional().describe("Optional event description"),
+    startDate: z.string().describe("Event start time in ISO-8601 format (e.g. 2026-11-27T20:00:00+07:00)"),
+    endDate: z.string().optional().describe("Optional event end time in ISO-8601 format"),
+    location: z
+      .object({
+        latitude: z.number(),
+        longitude: z.number(),
+        name: z.string().optional(),
+        address: z.string().optional()
+      })
+      .optional()
+      .describe("Optional event map location"),
+    call: z.enum(["audio", "video"]).optional().describe("Optional WhatsApp call link type"),
+    extraGuestsAllowed: z.boolean().optional().describe("Whether RSVPs may include extra guests")
+  },
+  async (params) => {
+    const res = await callBridge("/send-event", "POST", params);
+    return mcpResult(res, "Failed to send WhatsApp event");
+  }
+);
+
+// 17. wa_send_location
+server.tool(
+  "wa_send_location",
+  "Send a native WhatsApp map location pin (clickable to open in Google Maps)",
+  {
+    to: z.string().describe("Target WhatsApp chat JID"),
+    latitude: z.number().describe("Latitude in decimal degrees (e.g. -6.175392)"),
+    longitude: z.number().describe("Longitude in decimal degrees (e.g. 106.827153)"),
+    name: z.string().optional().describe("Optional place name"),
+    address: z.string().optional().describe("Optional street address"),
+    quoteMessageId: z.string().optional().describe("Optional message ID to quote")
+  },
+  async (params) => {
+    const res = await callBridge("/send-location", "POST", params);
+    return mcpResult(res, "Failed to send location");
+  }
+);
+
+// 18. wa_send_contact
+server.tool(
+  "wa_send_contact",
+  "Send a native WhatsApp vCard contact card with Save/Chat buttons",
+  {
+    to: z.string().describe("Target WhatsApp chat JID"),
+    fullName: z.string().min(1).describe("Display name of the contact"),
+    phone: z.string().min(6).describe("Phone number with country code (e.g. 6281234567890)"),
+    organization: z.string().optional().describe("Optional company or organization name"),
+    quoteMessageId: z.string().optional().describe("Optional message ID to quote")
+  },
+  async (params) => {
+    const res = await callBridge("/send-contact", "POST", params);
+    return mcpResult(res, "Failed to send contact card");
+  }
+);
+
+// 19. wa_get_profile_picture
+server.tool(
+  "wa_get_profile_picture",
+  "Download a user's or group's WhatsApp profile picture (HD) into your sandbox inbox/ so you can inspect it with read_file or convert it into a sticker/media",
+  {
+    target: z.string().describe("Target phone number (e.g. 628xxx), JID (@s.whatsapp.net / @lid), or Group JID (@g.us)"),
+    highRes: z.boolean().default(true).describe("Set true for full HD image, false for low-res preview")
+  },
+  async (params) => {
+    const res = await callBridge("/get-profile-picture", "POST", params, 30000);
+    return mcpResult(res, "Failed to fetch profile picture");
+  }
+);
+
+// 20. wa_forward_message
+server.tool(
+  "wa_forward_message",
+  "Forward an existing message, media, or sticker by messageId without re-uploading bytes",
+  {
+    to: z.string().describe("Target WhatsApp chat JID"),
+    messageId: z.string().describe("Message ID of the message to forward"),
+    force: z.boolean().optional().describe("Force forward flag")
+  },
+  async (params) => {
+    const res = await callBridge("/forward-message", "POST", params);
+    return mcpResult(res, "Failed to forward message");
+  }
+);
+
+// 21. wa_pin_message
+server.tool(
+  "wa_pin_message",
+  "Pin or unpin a message in chat (duration: 24h=86400, 7d=604800, 30d=2592000). In groups, strictly requires the sender to be a WhatsApp Group Admin.",
+  {
+    to: z.string().describe("Target WhatsApp chat JID"),
+    messageId: z.string().describe("Message ID to pin or unpin"),
+    action: z.enum(["pin", "unpin"]).default("pin").describe("Pin or unpin"),
+    durationSeconds: z
+      .number()
+      .int()
+      .default(604800)
+      .describe("Pin duration in seconds: 86400 (24h), 604800 (7d), or 2592000 (30d)")
+  },
+  async (params) => {
+    const res = await callBridge("/pin-message", "POST", params);
+    return mcpResult(res, "Failed to pin/unpin message");
+  }
+);
+
+// 22. wa_send_group_status
+server.tool(
+  "wa_send_group_status",
+  "Post an official WhatsApp Group Status Story (text with optional color/font, image, video, or audio). Strictly requires the sender to be a WhatsApp Group Admin.",
+  {
+    to: z.string().describe("Target WhatsApp group JID ending in @g.us"),
+    text: z.string().optional().describe("Story text or media caption"),
+    filePath: z.string().optional().describe("Optional image/video/audio file path inside sandbox or temp/media/"),
+    mimetype: z.string().optional().describe("Optional explicit MIME override"),
+    backgroundColor: z.string().optional().describe("Optional hex background color for text stories (e.g. #1E88E5)"),
+    font: z.number().int().min(0).max(5).optional().describe("Optional WhatsApp story font index (0-5)"),
+    mentions: z.array(z.string()).optional().describe("Optional participant JIDs/LIDs to mention")
+  },
+  async (params) => {
+    const res = await callBridge("/send-group-status", "POST", params, 40000);
+    return mcpResult(res, "Failed to post group status story");
+  }
+);
+
+// 23. wa_group_admin
+server.tool(
+  "wa_group_admin",
+  "Perform WhatsApp group moderation (add, remove/kick, promote, demote, update_subject, update_description, set_announcement, set_locked, get_invite_link, revoke_invite_link, delete_member_message). STRICT RBAC: Allowed ONLY when BOTH the current turn sender AND the bot are WhatsApp Group Admins (Bot Owner who is not a group admin is DENIED).",
+  {
+    groupJid: z.string().describe("Current group JID ending in @g.us"),
+    action: z
+      .enum([
+        "add",
+        "remove",
+        "promote",
+        "demote",
+        "update_subject",
+        "update_description",
+        "set_announcement",
+        "set_locked",
+        "get_invite_link",
+        "revoke_invite_link",
+        "delete_member_message"
+      ])
+      .describe("Group moderation action to perform"),
+    participants: z
+      .array(z.string())
+      .optional()
+      .describe("Target participant phone numbers or JIDs/LIDs (required for add/remove/promote/demote)"),
+    subject: z.string().optional().describe("New group subject (for update_subject)"),
+    description: z.string().optional().describe("New group description (for update_description)"),
+    enabled: z.boolean().optional().describe("Boolean toggle (for set_announcement / set_locked)"),
+    messageId: z.string().optional().describe("Message ID to delete (for delete_member_message)")
+  },
+  async (params) => {
+    const res = await callBridge("/group-admin", "POST", params);
+    return mcpResult(res, "Group admin action failed");
+  }
+);
+
 async function run() {
   const transport = new StdioServerTransport();
   await server.connect(transport);

@@ -47,6 +47,7 @@ export class BridgeServer {
       isElevated: Boolean(meta.isElevated),
       sandboxDir: meta.sandboxDir || null,
       activeFeedback: meta.activeFeedback || null,
+      turnSender: null,
       disabled: Boolean(meta.disabled)
     });
   }
@@ -68,6 +69,15 @@ export class BridgeServer {
   setTokenFeedback(token, feedbackController) {
     const entry = this.tokens.get(token);
     if (entry) entry.activeFeedback = feedbackController;
+  }
+
+  /**
+   * Binds the verified sender identity of the CURRENT turn (critical for collaborative group sessions
+   * so a non-admin replying to an admin's session can NEVER inherit group admin rights!).
+   */
+  setTokenTurnSender(token, senderMeta) {
+    const entry = this.tokens.get(token);
+    if (entry) entry.turnSender = senderMeta || null;
   }
 
   setTokenDisabled(token, disabled) {
@@ -178,7 +188,14 @@ export class BridgeServer {
         "/delete-message",
         "/send-poll",
         "/set-presence",
-        "/send-reaction"
+        "/send-reaction",
+        "/send-event",
+        "/send-location",
+        "/send-contact",
+        "/pin-message",
+        "/forward-message",
+        "/send-group-status",
+        "/group-admin"
       ]);
 
       if (ctx.disabled && outboundWriteRoutes.has(url)) {
@@ -413,6 +430,262 @@ export class BridgeServer {
         const effectiveChat = ctx.isElevated ? requestedChat : ctx.chatJid;
         const overviews = this.db.getRecentOverviews(effectiveChat, body.limit ?? 5);
         return this._json(res, 200, { ok: true, chatJid: effectiveChat, overviews });
+      }
+
+      if (url === "/send-event") {
+        const { to, name, description, startDate, endDate, location, call, extraGuestsAllowed } = body;
+        if (!to || !name || !startDate) {
+          return this._json(res, 400, { error: "Missing required fields: to, name, startDate" });
+        }
+        const deny = this._checkChatScope(ctx, to);
+        if (deny) return this._json(res, 403, { error: deny });
+        const result = await this.gatewayCall("send_event", {
+          to,
+          name,
+          description,
+          startDate,
+          endDate,
+          location,
+          call,
+          extraGuestsAllowed
+        });
+        if (result?.messageId) {
+          if (ctx.activeFeedback) ctx.activeFeedback.recordOutbound(result.messageId, { kind: "event" });
+          else this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
+        }
+        return this._json(res, 200, result);
+      }
+
+      if (url === "/send-location") {
+        const { to, latitude, longitude, name, address, quoteMessageId } = body;
+        if (!to || latitude === undefined || longitude === undefined) {
+          return this._json(res, 400, { error: "Missing required fields: to, latitude, longitude" });
+        }
+        const deny = this._checkChatScope(ctx, to);
+        if (deny) return this._json(res, 403, { error: deny });
+        const result = await this.gatewayCall("send_location", {
+          to,
+          latitude,
+          longitude,
+          name,
+          address,
+          quoteMessageId
+        });
+        if (result?.messageId) {
+          if (ctx.activeFeedback) ctx.activeFeedback.recordOutbound(result.messageId, { kind: "location" });
+          else this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
+        }
+        return this._json(res, 200, result);
+      }
+
+      if (url === "/send-contact") {
+        const { to, fullName, phone, organization, quoteMessageId } = body;
+        if (!to || !fullName || !phone) {
+          return this._json(res, 400, { error: "Missing required fields: to, fullName, phone" });
+        }
+        const deny = this._checkChatScope(ctx, to);
+        if (deny) return this._json(res, 403, { error: deny });
+        const result = await this.gatewayCall("send_contact", {
+          to,
+          fullName,
+          phone,
+          organization,
+          quoteMessageId
+        });
+        if (result?.messageId) {
+          if (ctx.activeFeedback) ctx.activeFeedback.recordOutbound(result.messageId, { kind: "contact" });
+          else this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
+        }
+        return this._json(res, 200, result);
+      }
+
+      if (url === "/get-profile-picture") {
+        const { target, highRes = true } = body;
+        if (!target) return this._json(res, 400, { error: "Missing required field: target" });
+        const result = await this.gatewayCall("get_profile_picture", { target, highRes });
+        if (result?.ok && result.data?.hasProfilePicture && ctx.sandboxDir) {
+          const srcAbs = result.data.absolutePath;
+          if (srcAbs && fs.existsSync(srcAbs)) {
+            try {
+              const inboxDir = path.join(path.resolve(ctx.sandboxDir), "inbox");
+              if (!fs.existsSync(inboxDir)) fs.mkdirSync(inboxDir, { recursive: true });
+              const destAbs = path.join(inboxDir, path.basename(srcAbs));
+              if (!fs.existsSync(destAbs)) fs.copyFileSync(srcAbs, destAbs);
+              result.data = {
+                ...result.data,
+                filePath: destAbs,
+                absolutePath: destAbs,
+                relativeSandboxPath: path.join("inbox", path.basename(srcAbs)).replace(/\\/g, "/")
+              };
+            } catch {}
+          }
+        }
+        return this._json(res, 200, result);
+      }
+
+      if (url === "/forward-message") {
+        const { to, messageId, force = false } = body;
+        if (!to || !messageId) {
+          return this._json(res, 400, { error: "Missing required fields: to, messageId" });
+        }
+        const deny = this._checkChatScope(ctx, to);
+        if (deny) return this._json(res, 403, { error: deny });
+
+        if (!ctx.isElevated) {
+          const msgRow = this.db.getMessageById(messageId);
+          if (msgRow && msgRow.chatJid.toLowerCase() !== String(ctx.chatJid).toLowerCase()) {
+            return this._json(res, 403, {
+              error: "Security Violation: Cannot forward messages from another chat in sandboxed mode."
+            });
+          }
+        }
+
+        const result = await this.gatewayCall("forward_message", { to, messageId, force });
+        if (result?.messageId) {
+          if (ctx.activeFeedback) ctx.activeFeedback.recordOutbound(result.messageId, { kind: "forward" });
+          else this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
+        }
+        return this._json(res, 200, result);
+      }
+
+      if (url === "/pin-message") {
+        const { to, messageId, action = "pin", durationSeconds = 604800 } = body;
+        if (!to || !messageId) {
+          return this._json(res, 400, { error: "Missing required fields: to, messageId" });
+        }
+        const deny = this._checkChatScope(ctx, to);
+        if (deny) return this._json(res, 403, { error: deny });
+
+        // In group chats, enforce live WhatsApp Group Admin RBAC (even Owner must be group admin!)
+        if (String(to).endsWith("@g.us")) {
+          const sender = ctx.turnSender;
+          if (!sender?.senderJid && !sender?.senderLid) {
+            return this._json(res, 403, {
+              error: "Security Violation: Missing verified sender identity for group pin."
+            });
+          }
+          const roleRes = await this.gatewayCall("group_roles", {
+            groupJid: to,
+            senderJid: sender.senderJid,
+            senderLid: sender.senderLid,
+            forceRefresh: true
+          });
+          if (!roleRes?.data?.senderIsGroupAdmin) {
+            return this._json(res, 403, {
+              error: "Security Violation: Hanya Admin Grup WhatsApp yang dapat menyematkan (pin/unpin) pesan di grup."
+            });
+          }
+        }
+
+        const result = await this.gatewayCall("pin_message", { to, messageId, action, durationSeconds });
+        return this._json(res, 200, result);
+      }
+
+      if (url === "/send-group-status") {
+        const { to, text, filePath, mimetype, backgroundColor, font, mentions } = body;
+        if (!to || !String(to).endsWith("@g.us")) {
+          return this._json(res, 400, { error: "Missing or invalid group JID (must end with @g.us)" });
+        }
+        if (!text && !filePath) {
+          return this._json(res, 400, { error: "Missing required fields: text or filePath" });
+        }
+        const deny = this._checkChatScope(ctx, to);
+        if (deny) return this._json(res, 403, { error: deny });
+
+        // Strict Group Admin RBAC for official Group Status Stories
+        const sender = ctx.turnSender;
+        if (!sender?.senderJid && !sender?.senderLid) {
+          return this._json(res, 403, { error: "Security Violation: Missing verified sender identity." });
+        }
+        const roleRes = await this.gatewayCall("group_roles", {
+          groupJid: to,
+          senderJid: sender.senderJid,
+          senderLid: sender.senderLid,
+          forceRefresh: true
+        });
+        if (!roleRes?.data?.senderIsGroupAdmin) {
+          return this._json(res, 403, {
+            error: "Security Violation: Hanya Admin Grup WhatsApp yang berhak memposting Story Grup."
+          });
+        }
+
+        let safePath = null;
+        if (filePath) {
+          safePath = this._resolveAllowedMediaPath(ctx, filePath);
+          if (!safePath) {
+            return this._json(res, 403, {
+              error: "Security Violation: Group status media path is outside allowed sandbox/ or temp/media/ boundary."
+            });
+          }
+        }
+
+        const result = await this.gatewayCall("send_group_status", {
+          to,
+          text,
+          filePath: safePath,
+          mimetype,
+          backgroundColor,
+          font,
+          mentions
+        });
+        if (result?.messageId) {
+          if (ctx.activeFeedback) ctx.activeFeedback.recordOutbound(result.messageId, { kind: "group_status" });
+          else this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
+        }
+        return this._json(res, 200, result);
+      }
+
+      if (url === "/group-admin") {
+        const { groupJid, action, participants, subject, description, enabled, messageId } = body;
+        if (!groupJid || !String(groupJid).endsWith("@g.us")) {
+          return this._json(res, 400, { error: "Missing or invalid groupJid (must end with @g.us)" });
+        }
+        if (!action) return this._json(res, 400, { error: "Missing required field: action" });
+
+        // Strictly lock group moderation to the CURRENT group chat — never cross-group!
+        if (String(groupJid).toLowerCase() !== String(ctx.chatJid || "").toLowerCase()) {
+          return this._json(res, 403, {
+            error: "Security Violation: Moderasi grup hanya boleh dijalankan dari dalam grup yang bersangkutan."
+          });
+        }
+
+        // Strict Separation of Duties:
+        // Verify LIVE against WhatsApp groupMetadata that CURRENT turn sender is a Group Admin
+        // AND the bot itself is a Group Admin. Bot Owner who is NOT a group admin is DENIED!
+        const sender = ctx.turnSender;
+        if (!sender?.senderJid && !sender?.senderLid) {
+          return this._json(res, 403, { error: "Security Violation: Missing verified sender identity." });
+        }
+        const roleRes = await this.gatewayCall("group_roles", {
+          groupJid,
+          senderJid: sender.senderJid,
+          senderLid: sender.senderLid,
+          forceRefresh: true
+        });
+        const roles = roleRes?.data;
+        if (!roles?.senderIsGroupAdmin) {
+          return this._json(res, 403, {
+            error:
+              "Security Violation: Hanya Admin Grup WhatsApp yang berhak melakukan moderasi grup (Owner bot yang bukan admin grup tidak diizinkan)."
+          });
+        }
+        if (!roles?.botIsGroupAdmin) {
+          return this._json(res, 403, {
+            error: "Action Denied: Bot belum menjadi Admin di grup ini sehingga tidak dapat melakukan moderasi."
+          });
+        }
+
+        const result = await this.gatewayCall("group_admin", {
+          groupJid,
+          action,
+          participants,
+          subject,
+          description,
+          enabled,
+          messageId,
+          superadminIds: roles.superadminIds || []
+        });
+        return this._json(res, 200, result);
       }
 
       return this._json(res, 404, { error: `Unknown bridge endpoint: ${url}` });

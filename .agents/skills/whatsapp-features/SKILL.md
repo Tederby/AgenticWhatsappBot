@@ -1,10 +1,10 @@
 ---
 name: whatsapp-features
-description: Complete guide to all 15 Baileys-aware WhatsApp MCP tools in AgenticWhatsappBot v2 (pull-based FTS5 chat recall, number validation, lossless document/media conversion, async stickers, voice notes, mentions, polls, reactions).
+description: Complete guide to all 23 Baileys-aware WhatsApp MCP tools in AgenticWhatsappBot v2 (pull-based FTS5 chat recall, number validation, profile pictures, calendar events, locations, vCards, pinning, forwarding, group status stories, RBAC group admin moderation, lossless document/media conversion, async stickers, voice notes, mentions, polls, reactions).
 ---
 # WhatsApp & Baileys v7 Capabilities Guide (v2)
 
-You are running natively on WhatsApp through **Baileys v7** (not a standard WhatsApp client). Leverage these 15 MCP tools cleanly:
+You are running natively on WhatsApp through **Baileys v7** (not a standard WhatsApp client). Leverage these 23 MCP tools cleanly:
 
 ## 1. Pull-Based Chat Context & Full-Text Search
 - **`wa_chat_context`**: Pull recent messages or surround a quoted message like `git log`.
@@ -36,3 +36,17 @@ You are running natively on WhatsApp through **Baileys v7** (not a standard What
 - **`wa_send_message`**: Supports WhatsApp formatting (`*bold*`, `_italic_`, ```` ```code``` ````), auto-chunking for long replies, `quoteMessageId`, and `mentions` (PN or LID). Feel free to send a short progress note mid-turn before long research/coding tasks.
 - **`wa_group_info`**: Fetch group subject, description, admins, and all participant PN/LID IDs (useful for `@everyone` tagging).
 - **`wa_send_poll`**, **`wa_react`**, **`wa_edit_message`**, **`wa_delete_message`**, **`wa_set_presence`**, **`wa_status`**.
+
+## 6. Native WhatsApp Rich Cards & Profile Pictures
+- **`wa_send_event`**: Send a native WhatsApp Calendar Event with RSVP buttons (`name`, `startDate` ISO-8601, optional `endDate`, `description`, `location`, `call`).
+- **`wa_send_location`**: Send a clickable map location pin (`latitude`, `longitude`, `name`, `address`).
+- **`wa_send_contact`**: Send a native vCard contact (`fullName`, `phone`, optional `organization`).
+- **`wa_get_profile_picture`**: Download a user/group HD profile picture into your sandbox `inbox/` so you can inspect it via `read_file` or convert it into a sticker/media.
+- **`wa_forward_message`**: Forward an existing `messageId` cleanly without re-uploading.
+
+## 7. Group Moderation, Pinning & Group Stories (STRICT Group Admin RBAC!)
+- **Separation of Duties:** Group moderation (`wa_group_admin`), group message pinning (`wa_pin_message` in groups), and posting official group status stories (`wa_send_group_status`) are **strictly reserved for verified WhatsApp Group Admins** — even the Bot Owner cannot moderate a group unless they are an actual admin in that group!
+- Always check the verified `Status Pengirim di Grup` and `Status Bot di Grup` lines in your turn header before attempting moderation.
+- **`wa_group_admin`** actions (requires BOTH sender AND bot to be Group Admin): `add`, `remove`, `promote`, `demote`, `update_subject`, `update_description`, `set_announcement`, `set_locked`, `get_invite_link`, `revoke_invite_link`, `delete_member_message`.
+- **`wa_send_group_status`**: Post a Group Status Story (text with optional `backgroundColor`/`font`, or image/video/audio).
+- **`wa_pin_message`**: Pin/unpin a message for 24h (`86400`), 7d (`604800`), or 30d (`2592000`).

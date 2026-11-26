@@ -1,11 +1,90 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  generateMessageIDV2,
+  generateWAMessageContent,
+  generateWAMessageFromContent
+} from "@whiskeysockets/baileys";
+import { normalizeJid } from "./jid-resolver.js";
+import {
   convertToStickerWebpAsync,
   convertToVoiceNoteOpusAsync,
   downloadMessageMedia,
   resolveMimeType
 } from "./media-store.js";
+
+/**
+ * Pure RBAC evaluator comparing sender & bot identities against WhatsApp groupMetadata.
+ * Strict Separation of Duties:
+ * - Only actual WhatsApp Group Admins (`admin` | `superadmin`) get `senderIsGroupAdmin: true`.
+ * - Bot Owner who is NOT a group admin in a dedicated-number setup receives `senderIsGroupAdmin: false`.
+ */
+export function evaluateGroupRoles(metadata, { senderIds = [], botIds = [] } = {}) {
+  const normSet = (arr) =>
+    new Set((arr || []).map((id) => normalizeJid(id)).filter(Boolean));
+
+  const senderSet = normSet(senderIds);
+  const botSet = normSet(botIds);
+
+  let senderRole = "member";
+  let botRole = "member";
+  const superadminIds = [];
+
+  for (const p of metadata?.participants || []) {
+    const pIds = [p.id, p.phoneNumber, p.lid]
+      .map((id) => normalizeJid(id))
+      .filter(Boolean);
+    const role = p.admin === "superadmin" ? "superadmin" : p.admin === "admin" ? "admin" : "member";
+
+    if (role === "superadmin") {
+      for (const id of pIds) superadminIds.push(id);
+    }
+
+    if (pIds.some((id) => senderSet.has(id))) {
+      senderRole = role;
+    }
+    if (pIds.some((id) => botSet.has(id))) {
+      botRole = role;
+    }
+  }
+
+  return {
+    groupJid: metadata?.id || null,
+    subject: metadata?.subject || null,
+    senderRole,
+    senderIsGroupAdmin: senderRole === "admin" || senderRole === "superadmin",
+    botRole,
+    botIsGroupAdmin: botRole === "admin" || botRole === "superadmin",
+    superadminIds: [...new Set(superadminIds)]
+  };
+}
+
+function normalizeTargetJid(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  let clean = raw.trim().replace(/^@/, "");
+  if (!clean) return null;
+  if (!clean.includes("@")) {
+    const digits = clean.replace(/\D/g, "");
+    if (!digits) return null;
+    clean = digits.length >= 14 ? `${digits}@lid` : `${digits}@s.whatsapp.net`;
+  }
+  return normalizeJid(clean) || clean;
+}
+
+function buildVcard({ fullName, phone, organization = "" }) {
+  const digits = String(phone || "").replace(/\D/g, "");
+  const safeName = String(fullName || digits || "Contact").replace(/[\r\n;]/g, " ").trim();
+  const safeOrg = String(organization || "").replace(/[\r\n;]/g, " ").trim();
+  const lines = [
+    "BEGIN:VCARD",
+    "VERSION:3.0",
+    `FN:${safeName}`,
+    ...(safeOrg ? [`ORG:${safeOrg};`] : []),
+    `TEL;type=CELL;type=VOICE;waid=${digits}:+${digits}`,
+    "END:VCARD"
+  ];
+  return lines.join("\n");
+}
 
 /**
  * Splits long WhatsApp messages cleanly along paragraph or line boundaries
@@ -94,6 +173,36 @@ export function createGatewayActions({
     const sock = getSock();
     if (!sock) throw new Error("WhatsApp socket is not connected");
     return sock;
+  }
+
+  // Lightweight 60s cache for groupMetadata so every group turn can know admin status cheaply
+  const GROUP_META_TTL_MS = 60000;
+  const groupMetadataCache = new Map(); // groupJid -> { metadata, fetchedAt }
+
+  async function getGroupMetadataCached(sock, groupJid, forceRefresh = false) {
+    const cached = groupMetadataCache.get(groupJid);
+    if (!forceRefresh && cached && Date.now() - cached.fetchedAt < GROUP_META_TTL_MS) {
+      return cached.metadata;
+    }
+    const metadata = await sock.groupMetadata(groupJid);
+    groupMetadataCache.set(groupJid, { metadata, fetchedAt: Date.now() });
+    return metadata;
+  }
+
+  async function expandIdentityIds(sock, rawIds = []) {
+    const out = new Set();
+    for (const raw of rawIds) {
+      if (!raw) continue;
+      const norm = normalizeJid(raw);
+      if (norm) out.add(norm);
+      if (resolver) {
+        const r = await resolver.resolve(sock, raw);
+        if (r?.normalized) out.add(r.normalized);
+        if (r?.pn) out.add(r.pn);
+        if (r?.lid) out.add(r.lid);
+      }
+    }
+    return [...out];
   }
 
   function resolveMessageForQuote(quoteMessageId) {
@@ -480,6 +589,384 @@ export function createGatewayActions({
           ok: true,
           data: { ...downloaded, cached: false }
         };
+      }
+
+      case "group_roles": {
+        const sock = requireSock();
+        const { groupJid, senderJid, senderLid, forceRefresh = false } = params;
+        if (!groupJid || !String(groupJid).endsWith("@g.us")) {
+          throw new Error("group_roles requires a valid group JID ending in @g.us");
+        }
+        const metadata = await getGroupMetadataCached(sock, groupJid, Boolean(forceRefresh));
+        const senderIds = await expandIdentityIds(sock, [senderJid, senderLid]);
+        const botIds = await expandIdentityIds(sock, [sock.user?.id, sock.user?.lid]);
+
+        // Also enrich participants with resolved PN/LID so LID-only participant lists still match PN senders
+        const enrichedParticipants = [];
+        for (const p of metadata.participants || []) {
+          const r = resolver ? await resolver.resolve(sock, p.id) : null;
+          enrichedParticipants.push({
+            ...p,
+            phoneNumber: p.phoneNumber || r?.pn || null,
+            lid: p.lid || r?.lid || null
+          });
+        }
+
+        const roles = evaluateGroupRoles(
+          { ...metadata, participants: enrichedParticipants },
+          { senderIds, botIds }
+        );
+        return { ok: true, data: roles };
+      }
+
+      case "send_event": {
+        const sock = requireSock();
+        const {
+          to,
+          name,
+          description,
+          startDate,
+          endDate,
+          location,
+          call,
+          extraGuestsAllowed
+        } = params;
+        if (!to || !name || !startDate) {
+          throw new Error("Missing required fields: to, name, startDate");
+        }
+        const parsedStart = new Date(startDate);
+        if (Number.isNaN(parsedStart.getTime())) {
+          throw new Error(`Invalid startDate: '${startDate}' (use ISO-8601 format, e.g. 2026-11-27T20:00:00+07:00)`);
+        }
+
+        const eventPayload = {
+          name: String(name).trim(),
+          startDate: parsedStart
+        };
+        if (description) eventPayload.description = String(description).trim();
+        if (endDate) {
+          const parsedEnd = new Date(endDate);
+          if (!Number.isNaN(parsedEnd.getTime())) eventPayload.endDate = parsedEnd;
+        }
+        if (location && typeof location === "object") {
+          eventPayload.location = {
+            degreesLatitude: Number(location.latitude ?? location.degreesLatitude ?? 0),
+            degreesLongitude: Number(location.longitude ?? location.degreesLongitude ?? 0),
+            name: location.name || undefined,
+            address: location.address || undefined
+          };
+        }
+        if (call === "audio" || call === "video") eventPayload.call = call;
+        if (typeof extraGuestsAllowed === "boolean") eventPayload.extraGuestsAllowed = extraGuestsAllowed;
+
+        const sent = await sock.sendMessage(to, { event: eventPayload });
+        if (sent?.key?.id) {
+          recordSentMessageId(sent.key.id);
+          recordMessage(sent.key.id, sent);
+        }
+        return { ok: true, messageId: sent?.key?.id || null };
+      }
+
+      case "send_location": {
+        const sock = requireSock();
+        const { to, latitude, longitude, name, address, quoteMessageId } = params;
+        if (!to || latitude === undefined || longitude === undefined) {
+          throw new Error("Missing required fields: to, latitude, longitude");
+        }
+        const options = {};
+        if (quoteMessageId) {
+          const quoted = resolveMessageForQuote(quoteMessageId);
+          if (quoted) options.quoted = quoted;
+        }
+        const sent = await sock.sendMessage(
+          to,
+          {
+            location: {
+              degreesLatitude: Number(latitude),
+              degreesLongitude: Number(longitude),
+              name: name ? String(name) : undefined,
+              address: address ? String(address) : undefined
+            }
+          },
+          options
+        );
+        if (sent?.key?.id) {
+          recordSentMessageId(sent.key.id);
+          recordMessage(sent.key.id, sent);
+        }
+        return { ok: true, messageId: sent?.key?.id || null };
+      }
+
+      case "send_contact": {
+        const sock = requireSock();
+        const { to, fullName, phone, organization, quoteMessageId } = params;
+        if (!to || !fullName || !phone) {
+          throw new Error("Missing required fields: to, fullName, phone");
+        }
+        const options = {};
+        if (quoteMessageId) {
+          const quoted = resolveMessageForQuote(quoteMessageId);
+          if (quoted) options.quoted = quoted;
+        }
+        const vcard = buildVcard({ fullName, phone, organization });
+        const sent = await sock.sendMessage(
+          to,
+          {
+            contacts: {
+              displayName: String(fullName).trim(),
+              contacts: [{ displayName: String(fullName).trim(), vcard }]
+            }
+          },
+          options
+        );
+        if (sent?.key?.id) {
+          recordSentMessageId(sent.key.id);
+          recordMessage(sent.key.id, sent);
+        }
+        return { ok: true, messageId: sent?.key?.id || null };
+      }
+
+      case "get_profile_picture": {
+        const sock = requireSock();
+        const { target, highRes = true } = params;
+        if (!target) throw new Error("Missing required field: target");
+        const jid = normalizeTargetJid(target);
+        if (!jid) throw new Error(`Invalid target JID/phone: '${target}'`);
+
+        let url;
+        try {
+          url = await sock.profilePictureUrl(jid, highRes ? "image" : "preview");
+        } catch (err) {
+          return {
+            ok: true,
+            data: { jid, hasProfilePicture: false, reason: err.message }
+          };
+        }
+
+        if (!url) {
+          return { ok: true, data: { jid, hasProfilePicture: false } };
+        }
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        const res = await fetch(url, { signal: controller.signal });
+        clearTimeout(timer);
+        if (!res.ok) throw new Error(`Failed downloading profile picture (HTTP ${res.status})`);
+
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (!fs.existsSync(config.tempMediaDir)) {
+          fs.mkdirSync(config.tempMediaDir, { recursive: true });
+        }
+        const safeUser = jid.split("@")[0].replace(/[^a-zA-Z0-9_-]/g, "");
+        const fileName = `pp_${safeUser}_${Date.now()}.jpg`;
+        const absPath = path.join(config.tempMediaDir, fileName);
+        fs.writeFileSync(absPath, buf);
+
+        return {
+          ok: true,
+          data: {
+            jid,
+            hasProfilePicture: true,
+            mediaType: "image",
+            mimetype: "image/jpeg",
+            fileName,
+            filePath: path.relative(config.rootDir, absPath).replace(/\\/g, "/"),
+            absolutePath: absPath,
+            sizeBytes: buf.length
+          }
+        };
+      }
+
+      case "pin_message": {
+        const sock = requireSock();
+        const { to, messageId, action = "pin", durationSeconds = 604800 } = params;
+        if (!to || !messageId) throw new Error("Missing required fields: to, messageId");
+
+        const targetKey = resolveTargetKey(to, messageId, null, false);
+        if (!targetKey) throw new Error(`Cannot resolve message key for '${messageId}'`);
+
+        const validTimes = new Set([86400, 604800, 2592000]);
+        const time = validTimes.has(Number(durationSeconds)) ? Number(durationSeconds) : 604800;
+        const type = action === "unpin" ? 2 : 1;
+
+        await sock.sendMessage(to, { pin: targetKey, type, time });
+        return { ok: true, messageId: targetKey.id, action: type === 2 ? "unpin" : "pin", durationSeconds: time };
+      }
+
+      case "forward_message": {
+        const sock = requireSock();
+        const { to, messageId, force = false } = params;
+        if (!to || !messageId) throw new Error("Missing required fields: to, messageId");
+
+        const rawMsg = resolveMessageForQuote(messageId);
+        if (!rawMsg) throw new Error(`Message '${messageId}' not found for forwarding`);
+
+        const sent = await sock.sendMessage(to, { forward: rawMsg, force: Boolean(force) });
+        if (sent?.key?.id) {
+          recordSentMessageId(sent.key.id);
+          recordMessage(sent.key.id, sent);
+        }
+        return { ok: true, messageId: sent?.key?.id || null };
+      }
+
+      case "send_group_status": {
+        const sock = requireSock();
+        const { to, text, filePath, mimetype: explicitMimetype, backgroundColor, font, mentions = [] } = params;
+        if (!to || !String(to).endsWith("@g.us")) {
+          throw new Error("Missing or invalid group JID (must end with @g.us)");
+        }
+        if (!text && !filePath) {
+          throw new Error("Missing required fields: text or filePath");
+        }
+
+        const uniqueMentions = resolveMentionsList(text || "", mentions);
+        let innerContent;
+
+        if (filePath) {
+          const fullPath = path.isAbsolute(filePath)
+            ? filePath
+            : path.resolve(config.rootDir, filePath);
+          if (!fs.existsSync(fullPath)) throw new Error(`File not found: ${fullPath}`);
+          const ext = path.extname(fullPath).toLowerCase();
+          const resolvedMime = resolveMimeType(fullPath, explicitMimetype);
+          const buffer = fs.readFileSync(fullPath);
+
+          if ([".jpg", ".jpeg", ".png", ".webp"].includes(ext) || resolvedMime.startsWith("image/")) {
+            innerContent = { image: buffer, caption: text || undefined, mimetype: resolvedMime };
+          } else if ([".mp4", ".mov", ".webm", ".mkv"].includes(ext) || resolvedMime.startsWith("video/")) {
+            innerContent = { video: buffer, caption: text || undefined, mimetype: resolvedMime };
+          } else if (
+            [".mp3", ".ogg", ".opus", ".m4a", ".wav", ".aac", ".flac"].includes(ext) ||
+            resolvedMime.startsWith("audio/")
+          ) {
+            innerContent = { audio: buffer, mimetype: resolvedMime };
+          } else {
+            throw new Error(`Unsupported media type for group status: ${resolvedMime}`);
+          }
+        } else {
+          innerContent = { text: String(text) };
+        }
+
+        if (uniqueMentions.length > 0) innerContent.mentions = uniqueMentions;
+        innerContent.contextInfo = { isGroupStatus: true };
+
+        const userJid = sock.user?.id;
+        const innerMsg = await generateWAMessageContent(innerContent, {
+          upload: sock.waUploadToServer,
+          userJid,
+          jid: to,
+          backgroundColor,
+          font
+        });
+
+        const messageId = generateMessageIDV2(userJid);
+        const fullMsg = generateWAMessageFromContent(
+          to,
+          { groupStatusMessageV2: { message: innerMsg } },
+          { userJid, messageId }
+        );
+
+        await sock.relayMessage(to, fullMsg.message, { messageId: fullMsg.key.id });
+        if (fullMsg?.key?.id) {
+          recordSentMessageId(fullMsg.key.id);
+          recordMessage(fullMsg.key.id, fullMsg);
+        }
+        return { ok: true, messageId: fullMsg?.key?.id || null };
+      }
+
+      case "group_admin": {
+        const sock = requireSock();
+        const {
+          groupJid,
+          action,
+          participants = [],
+          subject,
+          description,
+          enabled,
+          messageId,
+          superadminIds = []
+        } = params;
+
+        if (!groupJid || !String(groupJid).endsWith("@g.us")) {
+          throw new Error("group_admin requires a valid groupJid ending in @g.us");
+        }
+        if (!action) throw new Error("Missing required field: action");
+
+        const protectedIds = new Set(
+          await expandIdentityIds(sock, [sock.user?.id, sock.user?.lid, ...superadminIds])
+        );
+
+        if (["add", "remove", "promote", "demote"].includes(action)) {
+          const targets = (Array.isArray(participants) ? participants : [participants])
+            .map((p) => normalizeTargetJid(p))
+            .filter(Boolean);
+          if (targets.length === 0) {
+            throw new Error(`Action '${action}' requires at least one participant phone/JID`);
+          }
+
+          // Anti-sabotage guardrail: never remove or demote bot itself or group creator (superadmin)
+          if (action === "remove" || action === "demote") {
+            for (const target of targets) {
+              const expanded = await expandIdentityIds(sock, [target]);
+              if (expanded.some((id) => protectedIds.has(id))) {
+                throw new Error(
+                  `Refused '${action}' on protected participant '${target}' (bot or group creator cannot be removed/demoted).`
+                );
+              }
+            }
+          }
+
+          const res = await sock.groupParticipantsUpdate(groupJid, targets, action);
+          groupMetadataCache.delete(groupJid);
+          return { ok: true, action, groupJid, results: res };
+        }
+
+        if (action === "update_subject") {
+          if (!subject || !String(subject).trim()) throw new Error("Missing required field: subject");
+          await sock.groupUpdateSubject(groupJid, String(subject).trim());
+          groupMetadataCache.delete(groupJid);
+          return { ok: true, action, groupJid, subject: String(subject).trim() };
+        }
+
+        if (action === "update_description") {
+          await sock.groupUpdateDescription(groupJid, description ? String(description) : undefined);
+          groupMetadataCache.delete(groupJid);
+          return { ok: true, action, groupJid };
+        }
+
+        if (action === "set_announcement") {
+          const setting = enabled ? "announcement" : "not_announcement";
+          await sock.groupSettingUpdate(groupJid, setting);
+          groupMetadataCache.delete(groupJid);
+          return { ok: true, action, groupJid, setting };
+        }
+
+        if (action === "set_locked") {
+          const setting = enabled ? "locked" : "unlocked";
+          await sock.groupSettingUpdate(groupJid, setting);
+          groupMetadataCache.delete(groupJid);
+          return { ok: true, action, groupJid, setting };
+        }
+
+        if (action === "get_invite_link") {
+          const code = await sock.groupInviteCode(groupJid);
+          return { ok: true, action, groupJid, code, url: `https://chat.whatsapp.com/${code}` };
+        }
+
+        if (action === "revoke_invite_link") {
+          const code = await sock.groupRevokeInvite(groupJid);
+          return { ok: true, action, groupJid, code, url: `https://chat.whatsapp.com/${code}` };
+        }
+
+        if (action === "delete_member_message") {
+          if (!messageId) throw new Error("Missing required field: messageId");
+          const targetKey = resolveTargetKey(groupJid, messageId, null, false);
+          if (!targetKey) throw new Error(`Cannot resolve message key for '${messageId}'`);
+          await sock.sendMessage(groupJid, { delete: targetKey });
+          return { ok: true, action, groupJid, messageId: targetKey.id };
+        }
+
+        throw new Error(`Unsupported group_admin action: '${action}'`);
       }
 
       default:

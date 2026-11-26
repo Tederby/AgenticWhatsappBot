@@ -9,6 +9,7 @@ export function buildInitialSessionPrompt({
   session,
   attachedMedia = null,
   quotedMedia = null,
+  groupRoles = null,
   recentOverviews = [],
   projectsDir = null
 }) {
@@ -22,10 +23,19 @@ export function buildInitialSessionPrompt({
     `- Chat JID: ${msg.chatJid} (${msg.isGroup ? "Group Chat" : "Direct Message"})`,
     `- Message ID: ${msg.id}`,
     `- Pengirim: ${senderLabel}`,
-    `- Role Pengirim: ${msg.isOwner ? "Owner" : "User"}`,
+    `- Role Bot: ${msg.isOwner ? "Owner Bot" : "User"}`,
     `- Mode Sesi: ${session.isElevated ? "Elevated (Owner-Only Full Privilege)" : "Sandboxed (Isolated)"}`,
     `- Direktori Kerja Sandbox Sesi: ${session.sandboxDir}`
   ];
+
+  if (groupRoles) {
+    lines.push(
+      `- Status Pengirim di Grup: ${groupRoles.senderIsGroupAdmin ? `Admin Grup (${groupRoles.senderRole})` : "Member Biasa (BUKAN Admin Grup)"}`
+    );
+    lines.push(
+      `- Status Bot di Grup: ${groupRoles.botIsGroupAdmin ? `Admin Grup (${groupRoles.botRole})` : "Bukan Admin Grup"}`
+    );
+  }
 
   if (session.isElevated && projectsDir) {
     lines.push(`- Owner Persistent Projects Dir: ${projectsDir}`);
@@ -85,17 +95,22 @@ export function buildInitialSessionPrompt({
     `3. Multi-Pesan & Feedback Natural: Untuk tugas lama (riset web, eksekusi kode, membuat file), kamu boleh mengirim pesan singkat dulu via wa_send_message (misal "Sebentar, aku cek dulu..."), lalu lanjut bekerja dan kirim hasilnya.`
   );
   lines.push(
-    `4. Kemampuan Baileys: Manfaatkan tool wa_send_media (mendukung asDocument: true tanpa kompresi, ptt: true untuk voice note, atau kirim ulang file dokumen sebagai preview media), wa_send_sticker, wa_check_number (cek validitas nomor WA), wa_group_info, wa_get_media, wa_send_poll, wa_react.`
+    `4. Kemampuan Baileys Native: Selain pesan & media (asDocument/ptt/stiker), tersedia wa_send_event (jadwal RSVP), wa_send_location (pin peta), wa_send_contact (vCard), wa_get_profile_picture (unduh foto profil HD), wa_forward_message, wa_pin_message, wa_send_group_status (story grup), wa_group_admin (moderasi grup), wa_check_number, wa_group_info, wa_send_poll, wa_react.`
+  );
+  if (msg.isGroup) {
+    lines.push(
+      `5. Aturan Pemisahan Wewenang Grup (STRICT): Moderasi grup (wa_group_admin, pin pesan grup, story grup) HANYA boleh dijalankan jika "Status Pengirim di Grup" adalah Admin Grup DAN "Status Bot di Grup" adalah Admin Grup. Owner Bot yang bukan Admin Grup TIDAK boleh dimoderasikan oleh bot. Tolak sopan permintaan moderasi dari non-admin.`
+    );
+  }
+  lines.push(
+    `6. Pengiriman Jawaban: Kamu bisa langsung menjawab sebagai respons teks biasa (orchestrator akan mengirimkannya rapi ke chat), atau kirim file/pesan via MCP tools. JANGAN tulis footer "> Balas chat ini..." secara manual karena sistem akan menambahkannya otomatis pada pesan akhir.`
   );
   lines.push(
-    `5. Pengiriman Jawaban: Kamu bisa langsung menjawab sebagai respons teks biasa (orchestrator akan mengirimkannya rapi ke chat), atau kirim file/pesan via MCP tools. JANGAN tulis footer "> Balas chat ini..." secara manual karena sistem akan menambahkannya otomatis pada pesan akhir.`
-  );
-  lines.push(
-    `6. Formatting WhatsApp: Gunakan Bahasa Indonesia yang natural dan sintaks WhatsApp (*bold*, _italic_, \`\`\`code\`\`\`). Hindari heading Markdown ### atau tabel lebar.`
+    `7. Formatting WhatsApp: Gunakan Bahasa Indonesia yang natural dan sintaks WhatsApp (*bold*, _italic_, \`\`\`code\`\`\`). Hindari heading Markdown ### atau tabel lebar.`
   );
   if (!session.isElevated) {
     lines.push(
-      `7. Keamanan Sandbox: Kamu berjalan dalam mode Sandboxed. Semua file/kode wajib berada di dalam ${session.sandboxDir}. Jangan membaca/membocorkan .env, data/, atau menjalankan perintah berbahaya ke sistem host.`
+      `8. Keamanan Sandbox: Kamu berjalan dalam mode Sandboxed. Semua file/kode wajib berada di dalam ${session.sandboxDir}. Jangan membaca/membocorkan .env, data/, atau menjalankan perintah berbahaya ke sistem host.`
     );
   }
 
@@ -106,16 +121,22 @@ export function buildInitialSessionPrompt({
  * Compact follow-up turn prompt for an already-warm active session.
  * Clearly distinguishes who is replying so group multi-user threads stay crystal clear.
  */
-export function buildFollowUpPrompt({ msg, promptText, attachedMedia = null, quotedMedia = null }) {
+export function buildFollowUpPrompt({ msg, promptText, attachedMedia = null, quotedMedia = null, groupRoles = null }) {
   const senderLabel = msg.senderName
     ? `${msg.senderName} (${msg.senderJid})`
     : msg.senderJid;
 
   const lines = [
     `[LANJUTAN SESI]`,
-    `- Pengirim: ${senderLabel} [${msg.isOwner ? "Owner" : "User"}]`,
+    `- Pengirim: ${senderLabel} [${msg.isOwner ? "Owner Bot" : "User"}]`,
     `- Message ID: ${msg.id}`
   ];
+
+  if (groupRoles) {
+    lines.push(
+      `- Status Pengirim di Grup: ${groupRoles.senderIsGroupAdmin ? `Admin Grup (${groupRoles.senderRole})` : "Member Biasa (BUKAN Admin Grup)"} | Bot: ${groupRoles.botIsGroupAdmin ? "Admin Grup" : "Bukan Admin"}`
+    );
+  }
 
   if (attachedMedia) {
     lines.push(
