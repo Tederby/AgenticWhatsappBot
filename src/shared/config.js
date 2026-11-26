@@ -76,6 +76,22 @@ const ConfigSchema = z.object({
   tempMediaTtlHours: z.number().int().min(1),
   tempMediaMaxMb: z.number().int().min(10),
 
+  sandboxRoMode: z.enum(["broad", "curated"]),
+  sandboxReadonlyPaths: z.array(z.string()),
+  sandboxUseOsSandbox: z.boolean(),
+
+  defaultGroupStatusPolicy: z.enum(["members", "admins", "disabled"]),
+  groupStatusUserCooldownMs: z.number().int().min(0),
+  groupStatusChatHourlyLimit: z.number().int().min(1),
+
+  maxMemoriesPerChat: z.number().int().min(5).max(500),
+  maxSchedulesPerUser: z.number().int().min(1).max(50),
+  maxSchedulesPerChat: z.number().int().min(1).max(100),
+
+  enableSmartReadReceipt: z.boolean(),
+  defaultStickerPack: z.string().min(1),
+  defaultStickerAuthor: z.string().min(1),
+
   internalBridgePort: z.number().int().min(1024).max(65535),
   logLevel: z.enum(["fatal", "error", "warn", "info", "debug", "trace"]),
   maxLogBytes: z.number().int().min(1024 * 1024),
@@ -169,6 +185,30 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
 
     tempMediaTtlHours: parseIntSafe(env.TEMP_MEDIA_TTL_HOURS, 24, 1),
     tempMediaMaxMb: parseIntSafe(env.TEMP_MEDIA_MAX_MB, 200, 10),
+
+    sandboxRoMode: ["broad", "curated"].includes((env.SANDBOX_RO_MODE || "broad").trim().toLowerCase())
+      ? (env.SANDBOX_RO_MODE || "broad").trim().toLowerCase()
+      : "broad",
+    sandboxReadonlyPaths: parseList(env.SANDBOX_READONLY_PATHS, []).map((p) =>
+      path.isAbsolute(p) ? p : path.resolve(rootDir, p)
+    ),
+    sandboxUseOsSandbox: parseBool(env.SANDBOX_USE_OS_SANDBOX, true),
+
+    defaultGroupStatusPolicy: ["members", "admins", "disabled"].includes(
+      (env.DEFAULT_GROUP_STATUS_POLICY || "members").trim().toLowerCase()
+    )
+      ? (env.DEFAULT_GROUP_STATUS_POLICY || "members").trim().toLowerCase()
+      : "members",
+    groupStatusUserCooldownMs: parseIntSafe(env.GROUP_STATUS_USER_COOLDOWN_MS, 180000, 0),
+    groupStatusChatHourlyLimit: parseIntSafe(env.GROUP_STATUS_CHAT_HOURLY_LIMIT, 6, 1),
+
+    maxMemoriesPerChat: parseIntSafe(env.MAX_MEMORIES_PER_CHAT, 60, 5),
+    maxSchedulesPerUser: parseIntSafe(env.MAX_SCHEDULES_PER_USER, 5, 1),
+    maxSchedulesPerChat: parseIntSafe(env.MAX_SCHEDULES_PER_CHAT, 15, 1),
+
+    enableSmartReadReceipt: parseBool(env.ENABLE_SMART_READ_RECEIPT, true),
+    defaultStickerPack: (env.DEFAULT_STICKER_PACK || "AgenticBot").trim() || "AgenticBot",
+    defaultStickerAuthor: (env.DEFAULT_STICKER_AUTHOR || "agy").trim() || "agy",
 
     internalBridgePort: parseIntSafe(env.INTERNAL_BRIDGE_PORT, 39173, 1024),
     logLevel,

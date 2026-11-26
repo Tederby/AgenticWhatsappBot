@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { inspectMessageContent } from "../src/gateway/media-store.js";
+import { injectWebpStickerExif, inspectMessageContent } from "../src/gateway/media-store.js";
 
 test("inspectMessageContent preserves first-time group messages piggybacking senderKeyDistributionMessage", () => {
   // 1. Plain conversation + senderKeyDistributionMessage (typical 1st group message from a new user)
@@ -69,4 +69,40 @@ test("inspectMessageContent unwraps deviceSentMessage from linked devices", () =
   });
   assert.equal(res.ignored, false);
   assert.equal(res.text, "!agent dari device lain");
+});
+
+test("injectWebpStickerExif injects VP8X + EXIF packName/author metadata cleanly into WebP", () => {
+  // Construct minimal valid lossless VP8L RIFF/WebP container (512x512)
+  const vp8lPayload = Buffer.alloc(6);
+  vp8lPayload[0] = 0x2f; // VP8L signature
+  const wMinus1 = 511;
+  const hMinus1 = 511;
+  vp8lPayload.writeUInt32LE((wMinus1 & 0x3fff) | ((hMinus1 & 0x3fff) << 14), 1);
+
+  const vp8lHeader = Buffer.alloc(8);
+  vp8lHeader.write("VP8L", 0, 4, "ascii");
+  vp8lHeader.writeUInt32LE(vp8lPayload.length, 4);
+
+  const body = Buffer.concat([Buffer.from("WEBP", "ascii"), vp8lHeader, vp8lPayload]);
+  const riff = Buffer.alloc(8);
+  riff.write("RIFF", 0, 4, "ascii");
+  riff.writeUInt32LE(body.length, 4);
+  const minimalWebp = Buffer.concat([riff, body]);
+
+  const enriched = injectWebpStickerExif(minimalWebp, {
+    packName: "Grup Keren",
+    author: "Andri",
+    emojis: ["🔥"]
+  });
+
+  assert.equal(enriched.toString("ascii", 0, 4), "RIFF");
+  assert.equal(enriched.toString("ascii", 8, 12), "WEBP");
+  assert.equal(enriched.readUInt32LE(4), enriched.length - 8);
+  // First chunk should now be VP8X with EXIF bit (0x08) set
+  assert.equal(enriched.toString("ascii", 12, 16), "VP8X");
+  assert.ok((enriched[20] & 0x08) !== 0);
+  // EXIF JSON metadata should be embedded intact
+  const asUtf8 = enriched.toString("utf-8");
+  assert.ok(asUtf8.includes('"sticker-pack-name":"Grup Keren"'));
+  assert.ok(asUtf8.includes('"sticker-pack-publisher":"Andri"'));
 });

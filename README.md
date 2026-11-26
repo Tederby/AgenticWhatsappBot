@@ -25,12 +25,14 @@ Dirancang untuk dua tujuan utama:
   - Instan: reaksi `⏳` + indikator mengetik (`composing`) berbasis `turnId` yang tidak mati saat bot mengirim multi-pesan.
   - Respon cepat (<3 detik): langsung kirim jawaban tanpa bubble tambahan.
   - Tugas lama: muncul 1 progress bubble yang di-edit live mengikuti `step_update` `agy`. Saat selesai, bubble di-**edit jadi jawaban akhir** (jika output teks murni) atau otomatis di-**delete** (jika output berupa upload file/media atau multi-pesan). Pesan panjang (>3.800 karakter) di-chunk otomatis tanpa merusak blok kode.
-- **23 Native Baileys-Aware MCP Tools & Pemisahan Wewenang Admin Grup:**
-  - Rich native WhatsApp: `wa_send_event` (kalender RSVP), `wa_send_location` (pin peta), `wa_send_contact` (vCard), `wa_get_profile_picture` (foto profil HD ke sandbox), `wa_forward_message`, `wa_pin_message`, `wa_send_group_status` (story grup), serta `wa_group_admin` (`add`/`remove`/`promote`/`demote`/judul/deskripsi/announcement/link invite/hapus pesan member).
-  - Fitur dasar & recall: `wa_check_number`, `wa_send_media` (MIME akurat, `asDocument: true`, `ptt: true`), `wa_send_sticker`, `wa_get_media`, `wa_chat_context`, `wa_search_messages`, `wa_session_history`, `wa_group_info`, `wa_send_poll`, `wa_react`, `wa_edit_message`, `wa_delete_message`, `wa_set_presence`, `wa_send_message`, `wa_status`.
-  - **Strict Separation of Duties (Per-Turn RBAC):** Owner eksklusif untuk urusan bot, sedangkan **moderasi grup, pin grup, dan story grup hanya diizinkan jika pengirim turn saat ini adalah Admin Grup WhatsApp** (dan bot juga admin grup). Di mode `dedicated`, Owner bot yang bukan admin grup tetap ditolak `403` saat meminta moderasi grup.
-- **Keamanan Multi-User & Kontrol Akses Live:**
-  - **Grup:** Default **Sandboxed** (`agy --sandbox`, folder isolasi `sandbox/sessions/<sessionId>`, Bearer token bridge terkunci ke chat tersebut) sehingga aman untuk kolaborasi lintas member lewat reply.
+- **30 Native Baileys-Aware MCP Tools, Active Memory & 24/7 Scheduler:**
+  - **Per-Chat Isolated Active Memory:** `wa_memory_recall`, `wa_memory_list`, `wa_memory_save`, `wa_memory_delete` — memori khusus per chat/grup (karakter anggota, inside joke, preferensi) dengan *Active Trigger* (indeks tipis + deteksi kata kunci otomatis + *intent nudge*) tanpa pernah bocor lintas grup.
+  - **24/7 Scheduled Reminders:** `wa_schedule_message`, `wa_list_schedules`, `wa_cancel_schedule` (`once`/`daily`/`weekly`, aman saat gateway pause).
+  - **Story Grup untuk Semua Member (Solusi Sub-Grup Komunitas):** `wa_send_group_status` terbuka untuk seluruh member grup (default non-caption, cooldown 3 menit/user & 6/jam/grup, dapat diubah live via `!groupstatus`).
+  - **Rich Native WhatsApp & Moderasi:** `wa_send_event`, `wa_send_location`, `wa_send_contact`, `wa_get_profile_picture`, `wa_forward_message`, `wa_pin_message`, `wa_send_sticker` (dengan EXIF `packName` & `author`), serta `wa_group_admin` (termasuk `list_join_requests`/`approve_join_requests`/`reject_join_requests`, ketat Admin Grup saja).
+  - **Recall & Dasar:** `wa_chat_context` & `wa_search_messages` (mencakup pesan user **dan** jawaban bot di FTS5), `wa_check_number`, `wa_send_media`, `wa_get_media`, `wa_session_history`, `wa_group_info`, `wa_send_poll`, `wa_react`, `wa_edit_message`, `wa_delete_message`, `wa_set_presence`, `wa_send_message`, `wa_status`.
+- **Keamanan Multi-User (`PreToolUse` Guard) & Kontrol Akses Live:**
+  - **Grup (Broad Read-Only + Sandbox-Write):** Sesi grup dapat membaca file non-rahasia secara read-only, sementara **seluruh penulisan/edit dibatasi 100% di `sandbox/sessions/<sessionId>`** dan seluruh rahasia (`.env`, `data/`, `.ssh`, `.gemini`, sesi grup lain, `temp/media/`) diblokir deterministik via `.agents/hooks.json` (`PreToolUse` hook).
   - **Elevated Owner-Only:** Otomatis di DM Owner, atau eksplisit di grup via `!admin <prompt>` / `!agent --elevated <prompt>` (terkunci `owner_only` `🔒` agar Non-Owner tidak bisa reply masuk ke sesi elevated).
   - **Kontrol Live dari WhatsApp (Tanpa Restart):** Open-by-default, dapat diblokir/dibuka per chat dengan `!mute` / `!unmute`, per user dengan `!blockuser`, ubah mode ke whitelist (`!access whitelist`), serta ubah model **independen per chat** lewat `!model` / `/model`.
 - **Compact Overview & History `agy` Bersih 24/7:**
@@ -138,7 +140,7 @@ npm test                    # Jalankan automated test suite (node --test)
 | `src/shared/` | Konfigurasi `zod` (`config.js`), Pino logger (`logger.js`), SQLite WAL + FTS5 (`db.js`), dan protokol Unix Socket IPC (`ipc-protocol.js`). |
 | `src/gateway/` | **Process 1 (`wa-gateway`):** Baileys v7 socket, SQLite Auth Store, adaptive `bot_mode` & JID/LID resolver, lazy media + async `ffmpeg`, presence manager, RPC actions, dan logout guard. |
 | `src/agent-daemon/` | **Process 2 (`agent-daemon`):** Multi-prefix router, parallel session manager + sliding TTL, pre-warm `agy` pool, hybrid feedback controller, Bearer-token HTTP bridge, dan 24/7 history cleaner. |
-| `src/mcp/` | Stdio MCP server v2 (`wa-mcp-server.js`) dengan 15 tools Baileys-aware. |
+| `src/mcp/` | Stdio MCP server v2 (`wa-mcp-server.js`) dengan 30 tools Baileys-aware. |
 | `src/cli/` | Utilitas CLI operasional (`relogin.js`, `doctor.js`, `flush.js`). |
 | `data/` | Data runtime terisolasi: `bot.db` (chat FTS5, sesi, setting), `wa-auth.db` (kredensial Baileys), `gateway.sock`, `ipc.secret`, dan `logged-out.json`. |
 | `sandbox/` | Workspace kerja agent: `sandbox/sessions/<sessionId>` (ephemeral per sesi) dan `sandbox/projects/` (persisten Owner). |

@@ -65,6 +65,24 @@ test("BotDatabase FTS5 search & pull-based getChatContext (git-log style)", () =
     ["m1"]
   );
 
+  // Outbound bot message FTS5 indexing + edit & delete sync (R1)
+  db.insertMessage({
+    id: "bot_1",
+    chatJid: chat,
+    senderJid: "bot@s.whatsapp.net",
+    senderName: "Bot",
+    fromMe: true,
+    isGroup: true,
+    text: "Resep nasi goreng spesial pakai kecap manis",
+    timestamp: baseTs + 8000
+  });
+  assert.equal(db.searchMessages({ chatJid: chat, query: "nasi goreng" }).length, 1);
+  assert.equal(db.updateMessageText("bot_1", "Resep mie goreng spesial"), true);
+  assert.equal(db.searchMessages({ chatJid: chat, query: "nasi goreng" }).length, 0);
+  assert.equal(db.searchMessages({ chatJid: chat, query: "mie goreng" }).length, 1);
+  assert.equal(db.deleteMessageById("bot_1"), true);
+  assert.equal(db.searchMessages({ chatJid: chat, query: "mie goreng" }).length, 0);
+
   db.close();
 });
 

@@ -74,12 +74,39 @@ test("Built-in commands (!model, !mute, !unmute) work before AI triggers & insid
   assert.equal(unmuteRoute.action, "command");
   assert.equal(unmuteRoute.command, "unmute");
 
-  // Non-owner cannot run /model
+  // Non-owner cannot run /model or !groupstatus, but CAN inspect !memory and !schedules
   const nonOwnerModel = routeIncomingMessage(
     { id: "m4", chatJid, senderJid: "user@s.whatsapp.net", isGroup: true, isOwner: false, text: "/model low" },
     { config: testConfig, db }
   );
   assert.equal(nonOwnerModel.action, "ignore");
+
+  const nonOwnerGroupStatus = routeIncomingMessage(
+    { id: "m5", chatJid, senderJid: "user@s.whatsapp.net", isGroup: true, isOwner: false, text: "!groupstatus off" },
+    { config: testConfig, db }
+  );
+  assert.equal(nonOwnerGroupStatus.action, "ignore");
+
+  const ownerGroupStatus = routeIncomingMessage(
+    { id: "m6", chatJid, senderJid: "owner@s.whatsapp.net", isGroup: true, isOwner: true, text: "!groupstatus admins" },
+    { config: testConfig, db }
+  );
+  assert.equal(ownerGroupStatus.action, "command");
+  assert.equal(ownerGroupStatus.command, "groupstatus");
+
+  const memberMemory = routeIncomingMessage(
+    { id: "m7", chatJid, senderJid: "user@s.whatsapp.net", isGroup: true, isOwner: false, text: "!memory list" },
+    { config: testConfig, db }
+  );
+  assert.equal(memberMemory.action, "command");
+  assert.equal(memberMemory.command, "memory");
+
+  const memberSchedules = routeIncomingMessage(
+    { id: "m8", chatJid, senderJid: "user@s.whatsapp.net", isGroup: true, isOwner: false, text: "/schedules" },
+    { config: testConfig, db }
+  );
+  assert.equal(memberSchedules.action, "command");
+  assert.equal(memberSchedules.command, "schedules");
 
   db.close();
 });

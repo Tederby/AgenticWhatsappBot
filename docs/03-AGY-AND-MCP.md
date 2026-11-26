@@ -1,4 +1,4 @@
-# Antigravity CLI (`agy`), Warm Pool, Context Recall & 15-Tool MCP Specification
+# Antigravity CLI (`agy`), Warm Pool, Active Memory & 30-Tool MCP Specification
 
 > **Version:** 2.0.0  
 > **Status:** Authoritative Reference  
@@ -85,5 +85,12 @@ Every tool forwards `Authorization: Bearer ${AGY_SESSION_TOKEN}` to `http://127.
 | 19 | **`wa_get_profile_picture`** | `POST /get-profile-picture` | `target`, `highRes?` | Download HD profile picture into session sandbox `inbox/` for `read_file` or sticker conversion. |
 | 20 | **`wa_forward_message`** | `POST /forward-message` | `to`, `messageId`, `force?` | Forward an existing message/media without re-uploading. |
 | 21 | **`wa_pin_message`** | `POST /pin-message` | `to`, `messageId`, `action?`, `durationSeconds?` | Pin/unpin a message (24h/7d/30d). Enforces Group Admin RBAC in groups. |
-| 22 | **`wa_send_group_status`** | `POST /send-group-status` | `to`, `text?`, `filePath?`, `backgroundColor?`, `font?`, `mentions?` | Post official Group Status Story (`groupStatusMessageV2`). Enforces Group Admin RBAC. |
-| 23 | **`wa_group_admin`** | `POST /group-admin` | `groupJid`, `action`, `participants?`, `subject?`, `description?`, `enabled?`, `messageId?` | Group moderation (`add`, `remove`, `promote`, `demote`, subject/desc, announcement/locked, invite links, delete member message). Strictly enforces `senderIsGroupAdmin && botIsGroupAdmin` per turn (non-admin Bot Owner is DENIED). |
+| 22 | **`wa_send_group_status`** | `POST /send-group-status` | `to`, `text?`, `filePath?`, `backgroundColor?`, `font?`, `mentions?` | Post official Group Status Story (`groupStatusMessageV2`) for regular & Community sub-groups. Default open to all members (anti-spam rate-limited; admin-only on announcement groups; toggleable via `!groupstatus`). |
+| 23 | **`wa_group_admin`** | `POST /group-admin` | `groupJid`, `action`, `participants?`, `subject?`, `description?`, `enabled?`, `messageId?` | Group moderation (`add`, `remove`, `promote`, `demote`, subject/desc, announcement/locked, invite links, delete member message, `list_join_requests`, `approve_join_requests`, `reject_join_requests`). Strictly enforces `senderIsGroupAdmin && botIsGroupAdmin` per turn. |
+| 24 | **`wa_memory_recall`** | `POST /memory-recall` | `query?`, `keys?`, `category?`, `limit?` | Search/fetch isolated memories strictly for the current `chat_jid` (FTS5 + access tracking). |
+| 25 | **`wa_memory_list`** | `POST /memory-list` | `limit?` | List saved memory keys, categories, triggers, and previews for the current `chat_jid`. |
+| 26 | **`wa_memory_save`** | `POST /memory-save` | `key`, `category?`, `triggers?`, `content`, `protected?` | Upsert a concise memory (≤350 chars) isolated to current `chat_jid` with anti-poisoning validation. |
+| 27 | **`wa_memory_delete`** | `POST /memory-delete` | `key?`, `id?` | Delete a memory in current `chat_jid` (collaborative for non-protected; Admin/Owner only for protected). |
+| 28 | **`wa_schedule_message`** | `POST /schedule-message` | `to?`, `text`, `runAt?`, `delaySeconds?`, `recurrence?`, `mentions?` | Schedule a 24/7 one-shot, daily, or weekly reminder managed by `agent-daemon`. |
+| 29 | **`wa_list_schedules`** | `POST /list-schedules` | `chatJid?` | List pending scheduled messages/reminders for the current chat. |
+| 30 | **`wa_cancel_schedule`** | `POST /cancel-schedule` | `scheduleId` | Cancel a pending schedule (creator, Group Admin, or Owner). |

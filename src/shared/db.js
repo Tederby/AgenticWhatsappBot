@@ -155,8 +155,87 @@ export class BotDatabase {
         allowed INTEGER NOT NULL DEFAULT 0,
         model TEXT,
         effort TEXT,
+        group_status_policy TEXT,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS group_status_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_jid TEXT NOT NULL,
+        sender_jid TEXT NOT NULL,
+        wa_msg_id TEXT,
+        media_type TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_group_status_audit_chat
+        ON group_status_audit(chat_jid, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_group_status_audit_sender
+        ON group_status_audit(chat_jid, sender_jid, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS chat_memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_jid TEXT NOT NULL,
+        mem_key TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'fact',
+        triggers TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL,
+        created_by_jid TEXT,
+        created_by_name TEXT,
+        protected INTEGER NOT NULL DEFAULT 0,
+        access_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_accessed_at INTEGER,
+        UNIQUE(chat_jid, mem_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_memories_chat
+        ON chat_memories(chat_jid, updated_at DESC);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS chat_memories_fts USING fts5(
+        mem_key,
+        category,
+        triggers,
+        content,
+        content='chat_memories',
+        content_rowid='id',
+        tokenize='unicode61 remove_diacritics 2'
+      );
+
+      CREATE TRIGGER IF NOT EXISTS chat_memories_ai AFTER INSERT ON chat_memories BEGIN
+        INSERT INTO chat_memories_fts(rowid, mem_key, category, triggers, content)
+        VALUES (new.id, COALESCE(new.mem_key, ''), COALESCE(new.category, ''), COALESCE(new.triggers, ''), COALESCE(new.content, ''));
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS chat_memories_ad AFTER DELETE ON chat_memories BEGIN
+        INSERT INTO chat_memories_fts(chat_memories_fts, rowid, mem_key, category, triggers, content)
+        VALUES ('delete', old.id, COALESCE(old.mem_key, ''), COALESCE(old.category, ''), COALESCE(old.triggers, ''), COALESCE(old.content, ''));
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS chat_memories_au AFTER UPDATE ON chat_memories BEGIN
+        INSERT INTO chat_memories_fts(chat_memories_fts, rowid, mem_key, category, triggers, content)
+        VALUES ('delete', old.id, COALESCE(old.mem_key, ''), COALESCE(old.category, ''), COALESCE(old.triggers, ''), COALESCE(old.content, ''));
+        INSERT INTO chat_memories_fts(rowid, mem_key, category, triggers, content)
+        VALUES (new.id, COALESCE(new.mem_key, ''), COALESCE(new.category, ''), COALESCE(new.triggers, ''), COALESCE(new.content, ''));
+      END;
+
+      CREATE TABLE IF NOT EXISTS scheduled_messages (
+        id TEXT PRIMARY KEY,
+        chat_jid TEXT NOT NULL,
+        created_by_jid TEXT NOT NULL,
+        created_by_name TEXT,
+        text TEXT NOT NULL,
+        mentions_json TEXT,
+        run_at INTEGER NOT NULL,
+        recurrence TEXT NOT NULL DEFAULT 'once',
+        status TEXT NOT NULL DEFAULT 'pending',
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        sent_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_scheduled_due
+        ON scheduled_messages(status, run_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_scheduled_chat
+        ON scheduled_messages(chat_jid, status, run_at ASC);
 
       CREATE TABLE IF NOT EXISTS blocked_users (
         user_jid TEXT PRIMARY KEY,
@@ -181,6 +260,12 @@ export class BotDatabase {
       );
       CREATE INDEX IF NOT EXISTS idx_bot_agy_cleaned ON bot_agy_sessions(cleaned_at, last_used_at);
     `);
+
+    // Idempotent non-destructive migration for existing v2.0 databases
+    const chatSettingsCols = this.db.prepare(`PRAGMA table_info(chat_settings)`).all();
+    if (!chatSettingsCols.some((c) => c.name === "group_status_policy")) {
+      this.db.exec(`ALTER TABLE chat_settings ADD COLUMN group_status_policy TEXT`);
+    }
   }
 
   close() {
@@ -237,6 +322,20 @@ export class BotDatabase {
       WHERE id = ?
     `);
     stmt.run(mediaPath, mediaSize, String(messageId));
+  }
+
+  updateMessageText(messageId, text) {
+    if (!messageId) return false;
+    const res = this.db
+      .prepare(`UPDATE messages SET text = ? WHERE id = ?`)
+      .run(String(text || ""), String(messageId));
+    return Number(res.changes || 0) > 0;
+  }
+
+  deleteMessageById(messageId) {
+    if (!messageId) return false;
+    const res = this.db.prepare(`DELETE FROM messages WHERE id = ?`).run(String(messageId));
+    return Number(res.changes || 0) > 0;
   }
 
   getMessageById(messageId) {
@@ -704,7 +803,14 @@ export class BotDatabase {
       .prepare(`SELECT * FROM chat_settings WHERE chat_jid = ? LIMIT 1`)
       .get(String(chatJid));
     if (!row) {
-      return { chatJid: String(chatJid), muted: false, allowed: false, model: null, effort: null };
+      return {
+        chatJid: String(chatJid),
+        muted: false,
+        allowed: false,
+        model: null,
+        effort: null,
+        groupStatusPolicy: null
+      };
     }
     return {
       chatJid: row.chat_jid,
@@ -712,6 +818,7 @@ export class BotDatabase {
       allowed: Boolean(row.allowed),
       model: row.model || null,
       effort: row.effort || null,
+      groupStatusPolicy: row.group_status_policy || null,
       updatedAt: row.updated_at
     };
   }
@@ -722,17 +829,20 @@ export class BotDatabase {
       muted: patch.muted !== undefined ? Boolean(patch.muted) : current.muted,
       allowed: patch.allowed !== undefined ? Boolean(patch.allowed) : current.allowed,
       model: patch.model !== undefined ? patch.model : current.model,
-      effort: patch.effort !== undefined ? patch.effort : current.effort
+      effort: patch.effort !== undefined ? patch.effort : current.effort,
+      groupStatusPolicy:
+        patch.groupStatusPolicy !== undefined ? patch.groupStatusPolicy : current.groupStatusPolicy
     };
     this.db
       .prepare(
-        `INSERT INTO chat_settings(chat_jid, muted, allowed, model, effort, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO chat_settings(chat_jid, muted, allowed, model, effort, group_status_policy, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(chat_jid) DO UPDATE SET
            muted = excluded.muted,
            allowed = excluded.allowed,
            model = excluded.model,
            effort = excluded.effort,
+           group_status_policy = excluded.group_status_policy,
            updated_at = excluded.updated_at`
       )
       .run(
@@ -741,9 +851,454 @@ export class BotDatabase {
         next.allowed ? 1 : 0,
         next.model,
         next.effort,
+        next.groupStatusPolicy,
         Date.now()
       );
     return this.getChatSettings(chatJid);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Group Status Audit & Anti-Spam Rate Limiting
+  // ---------------------------------------------------------------------------
+  recordGroupStatusPost({ chatJid, senderJid, waMsgId = null, mediaType = "text" }) {
+    this.db
+      .prepare(
+        `INSERT INTO group_status_audit(chat_jid, sender_jid, wa_msg_id, media_type, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(String(chatJid), String(senderJid || "unknown").toLowerCase(), waMsgId, mediaType, Date.now());
+  }
+
+  getGroupStatusRateState({
+    chatJid,
+    senderJid,
+    userCooldownMs = 180000,
+    chatWindowMs = 3600000
+  }) {
+    const now = Date.now();
+    const chatCutoff = now - chatWindowMs;
+    const chatRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, MIN(created_at) AS oldestTs
+         FROM group_status_audit
+         WHERE chat_jid = ? AND created_at >= ?`
+      )
+      .get(String(chatJid), chatCutoff);
+
+    let userCooldownRemainingMs = 0;
+    if (senderJid && userCooldownMs > 0) {
+      const userRow = this.db
+        .prepare(
+          `SELECT created_at AS lastTs
+           FROM group_status_audit
+           WHERE chat_jid = ? AND sender_jid = ?
+           ORDER BY created_at DESC
+           LIMIT 1`
+        )
+        .get(String(chatJid), String(senderJid).toLowerCase());
+      if (userRow?.lastTs) {
+        const elapsed = now - Number(userRow.lastTs);
+        if (elapsed < userCooldownMs) {
+          userCooldownRemainingMs = userCooldownMs - elapsed;
+        }
+      }
+    }
+
+    return {
+      userCooldownRemainingMs,
+      chatCountInWindow: Number(chatRow?.cnt || 0),
+      oldestInWindowMs: chatRow?.oldestTs ? Number(chatRow.oldestTs) : null
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-Chat Isolated Active Memories (FTS5)
+  // ---------------------------------------------------------------------------
+  _formatMemoryRow(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      chatJid: row.chat_jid,
+      key: row.mem_key,
+      category: row.category,
+      triggers: row.triggers
+        ? String(row.triggers)
+            .split(",")
+            .map((t) => t.trim())
+            .filter(Boolean)
+        : [],
+      content: row.content,
+      createdByJid: row.created_by_jid,
+      createdByName: row.created_by_name,
+      protected: Boolean(row.protected),
+      accessCount: Number(row.access_count || 0),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      lastAccessedAt: row.last_accessed_at
+    };
+  }
+
+  upsertChatMemory({
+    chatJid,
+    key,
+    category = "fact",
+    triggers = [],
+    content,
+    createdByJid = null,
+    createdByName = null,
+    protectedFlag = false
+  }) {
+    const now = Date.now();
+    const triggersStr = Array.isArray(triggers)
+      ? triggers.map((t) => String(t).trim().toLowerCase()).filter(Boolean).join(",")
+      : String(triggers || "").trim().toLowerCase();
+
+    this.db
+      .prepare(
+        `INSERT INTO chat_memories (
+          chat_jid, mem_key, category, triggers, content,
+          created_by_jid, created_by_name, protected,
+          access_count, created_at, updated_at, last_accessed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL)
+        ON CONFLICT(chat_jid, mem_key) DO UPDATE SET
+          category = excluded.category,
+          triggers = excluded.triggers,
+          content = excluded.content,
+          protected = excluded.protected,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        String(chatJid),
+        String(key),
+        String(category || "fact"),
+        triggersStr,
+        String(content),
+        createdByJid ? String(createdByJid).toLowerCase() : null,
+        createdByName || null,
+        protectedFlag ? 1 : 0,
+        now,
+        now
+      );
+
+    return this.getChatMemoryByKey(chatJid, key);
+  }
+
+  getChatMemoryByKey(chatJid, key) {
+    if (!chatJid || !key) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM chat_memories WHERE chat_jid = ? AND mem_key = ? LIMIT 1`)
+      .get(String(chatJid), String(key));
+    return this._formatMemoryRow(row);
+  }
+
+  getChatMemoryById(chatJid, id) {
+    if (!chatJid || !id) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM chat_memories WHERE chat_jid = ? AND id = ? LIMIT 1`)
+      .get(String(chatJid), Number(id));
+    return this._formatMemoryRow(row);
+  }
+
+  getChatMemoriesByKeys(chatJid, keys = []) {
+    const list = (Array.isArray(keys) ? keys : [keys]).map((k) => String(k || "").trim()).filter(Boolean);
+    if (!chatJid || list.length === 0) return [];
+    const placeholders = list.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM chat_memories
+         WHERE chat_jid = ? AND mem_key IN (${placeholders})
+         ORDER BY updated_at DESC`
+      )
+      .all(String(chatJid), ...list);
+    return rows.map((r) => this._formatMemoryRow(r));
+  }
+
+  listChatMemories(chatJid, { limit = 60 } = {}) {
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 60, 200));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM chat_memories
+         WHERE chat_jid = ?
+         ORDER BY protected DESC, access_count DESC, updated_at DESC
+         LIMIT ?`
+      )
+      .all(String(chatJid), safeLimit);
+    return rows.map((r) => this._formatMemoryRow(r));
+  }
+
+  countChatMemories(chatJid) {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM chat_memories WHERE chat_jid = ?`)
+      .get(String(chatJid));
+    return Number(row?.cnt || 0);
+  }
+
+  searchChatMemories({ chatJid, query = "", category = null, limit = 10 }) {
+    if (!chatJid) return [];
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 10, 50));
+    const ftsQuery = buildSafeFtsQuery(query);
+
+    const conditions = ["cm.chat_jid = ?"];
+    const params = [String(chatJid)];
+
+    if (category) {
+      conditions.push("cm.category = ?");
+      params.push(String(category).toLowerCase());
+    }
+
+    if (ftsQuery) {
+      conditions.push("chat_memories_fts MATCH ?");
+      params.push(ftsQuery);
+      const rows = this.db
+        .prepare(
+          `SELECT cm.*
+           FROM chat_memories_fts
+           JOIN chat_memories cm ON cm.id = chat_memories_fts.rowid
+           WHERE ${conditions.join(" AND ")}
+           ORDER BY cm.access_count DESC, cm.updated_at DESC
+           LIMIT ?`
+        )
+        .all(...params, safeLimit);
+
+      if (rows.length > 0) {
+        return rows.map((r) => this._formatMemoryRow(r));
+      }
+
+      // Fallback LIKE search for partial substrings
+      const fbConds = conditions.slice(0, -1);
+      const fbParams = params.slice(0, -1);
+      fbConds.push(
+        "(LOWER(cm.mem_key) LIKE ? OR LOWER(cm.triggers) LIKE ? OR LOWER(cm.content) LIKE ?)"
+      );
+      const likeQ = `%${String(query).trim().toLowerCase()}%`;
+      fbParams.push(likeQ, likeQ, likeQ);
+
+      const fbRows = this.db
+        .prepare(
+          `SELECT cm.* FROM chat_memories cm
+           WHERE ${fbConds.join(" AND ")}
+           ORDER BY cm.access_count DESC, cm.updated_at DESC
+           LIMIT ?`
+        )
+        .all(...fbParams, safeLimit);
+      return fbRows.map((r) => this._formatMemoryRow(r));
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT cm.* FROM chat_memories cm
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY cm.access_count DESC, cm.updated_at DESC
+         LIMIT ?`
+      )
+      .all(...params, safeLimit);
+    return rows.map((r) => this._formatMemoryRow(r));
+  }
+
+  touchChatMemoriesAccessed(chatJid, ids = []) {
+    const validIds = (Array.isArray(ids) ? ids : [ids]).map(Number).filter(Number.isFinite);
+    if (!chatJid || validIds.length === 0) return;
+    const now = Date.now();
+    const placeholders = validIds.map(() => "?").join(",");
+    this.db
+      .prepare(
+        `UPDATE chat_memories
+         SET access_count = access_count + 1, last_accessed_at = ?
+         WHERE chat_jid = ? AND id IN (${placeholders})`
+      )
+      .run(now, String(chatJid), ...validIds);
+  }
+
+  deleteChatMemory({ chatJid, key = null, id = null }) {
+    if (!chatJid) return false;
+    if (key) {
+      const res = this.db
+        .prepare(`DELETE FROM chat_memories WHERE chat_jid = ? AND mem_key = ?`)
+        .run(String(chatJid), String(key));
+      return Number(res.changes || 0) > 0;
+    }
+    if (id !== null && id !== undefined) {
+      const res = this.db
+        .prepare(`DELETE FROM chat_memories WHERE chat_jid = ? AND id = ?`)
+        .run(String(chatJid), Number(id));
+      return Number(res.changes || 0) > 0;
+    }
+    return false;
+  }
+
+  clearChatMemories(chatJid) {
+    if (!chatJid) return 0;
+    const res = this.db.prepare(`DELETE FROM chat_memories WHERE chat_jid = ?`).run(String(chatJid));
+    return Number(res.changes || 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Scheduled Reminders & Delayed Messages (24/7 Daemon Scheduler)
+  // ---------------------------------------------------------------------------
+  _formatScheduleRow(row) {
+    if (!row) return null;
+    let mentions = [];
+    if (row.mentions_json) {
+      try {
+        const parsed = JSON.parse(row.mentions_json);
+        if (Array.isArray(parsed)) mentions = parsed;
+      } catch {}
+    }
+    return {
+      id: row.id,
+      chatJid: row.chat_jid,
+      createdByJid: row.created_by_jid,
+      createdByName: row.created_by_name,
+      text: row.text,
+      mentions,
+      runAt: row.run_at,
+      recurrence: row.recurrence,
+      status: row.status,
+      lastError: row.last_error,
+      createdAt: row.created_at,
+      sentAt: row.sent_at
+    };
+  }
+
+  createScheduledMessage({
+    id,
+    chatJid,
+    createdByJid,
+    createdByName = null,
+    text,
+    mentions = [],
+    runAt,
+    recurrence = "once"
+  }) {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO scheduled_messages (
+          id, chat_jid, created_by_jid, created_by_name,
+          text, mentions_json, run_at, recurrence, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+      )
+      .run(
+        String(id),
+        String(chatJid),
+        String(createdByJid).toLowerCase(),
+        createdByName || null,
+        String(text),
+        mentions?.length ? JSON.stringify(mentions) : null,
+        Number(runAt),
+        String(recurrence || "once"),
+        now
+      );
+    return this.getScheduledMessage(id);
+  }
+
+  getScheduledMessage(id) {
+    if (!id) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM scheduled_messages WHERE id = ? LIMIT 1`)
+      .get(String(id));
+    return this._formatScheduleRow(row);
+  }
+
+  listScheduledMessages(chatJid = null, { status = "pending", limit = 30 } = {}) {
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
+    const conditions = [];
+    const params = [];
+    if (chatJid) {
+      conditions.push("chat_jid = ?");
+      params.push(String(chatJid));
+    }
+    if (status) {
+      conditions.push("status = ?");
+      params.push(String(status));
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM scheduled_messages
+         ${whereClause}
+         ORDER BY run_at ASC
+         LIMIT ?`
+      )
+      .all(...params, safeLimit);
+    return rows.map((r) => this._formatScheduleRow(r));
+  }
+
+  countPendingSchedules({ chatJid = null, createdByJid = null } = {}) {
+    const conditions = ["status = 'pending'"];
+    const params = [];
+    if (chatJid) {
+      conditions.push("chat_jid = ?");
+      params.push(String(chatJid));
+    }
+    if (createdByJid) {
+      conditions.push("created_by_jid = ?");
+      params.push(String(createdByJid).toLowerCase());
+    }
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM scheduled_messages WHERE ${conditions.join(" AND ")}`)
+      .get(...params);
+    return Number(row?.cnt || 0);
+  }
+
+  cancelScheduledMessage(id, chatJid = null) {
+    if (!id) return false;
+    if (chatJid) {
+      const res = this.db
+        .prepare(
+          `UPDATE scheduled_messages SET status = 'cancelled'
+           WHERE id = ? AND chat_jid = ? AND status = 'pending'`
+        )
+        .run(String(id), String(chatJid));
+      return Number(res.changes || 0) > 0;
+    }
+    const res = this.db
+      .prepare(`UPDATE scheduled_messages SET status = 'cancelled' WHERE id = ? AND status = 'pending'`)
+      .run(String(id));
+    return Number(res.changes || 0) > 0;
+  }
+
+  getDueScheduledMessages(nowMs = Date.now(), limit = 20) {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM scheduled_messages
+         WHERE status = 'pending' AND run_at <= ?
+         ORDER BY run_at ASC
+         LIMIT ?`
+      )
+      .all(Number(nowMs), limit);
+    return rows.map((r) => this._formatScheduleRow(r));
+  }
+
+  markScheduledMessageSent(id, nextRunAt = null) {
+    const now = Date.now();
+    if (nextRunAt) {
+      this.db
+        .prepare(
+          `UPDATE scheduled_messages
+           SET run_at = ?, sent_at = ?, last_error = NULL
+           WHERE id = ?`
+        )
+        .run(Number(nextRunAt), now, String(id));
+    } else {
+      this.db
+        .prepare(
+          `UPDATE scheduled_messages
+           SET status = 'sent', sent_at = ?, last_error = NULL
+           WHERE id = ?`
+        )
+        .run(now, String(id));
+    }
+  }
+
+  markScheduledMessageFailed(id, errorMessage) {
+    this.db
+      .prepare(
+        `UPDATE scheduled_messages
+         SET status = 'failed', last_error = ?
+         WHERE id = ?`
+      )
+      .run(String(errorMessage || "Unknown error").slice(0, 300), String(id));
   }
 
   blockUser(userJid, reason = null) {
@@ -852,13 +1407,18 @@ export class BotDatabase {
     const trackedAgy = this.countUncleanedBotAgySessions();
     const mutedChats =
       this.db.prepare(`SELECT COUNT(*) AS c FROM chat_settings WHERE muted = 1`).get()?.c || 0;
+    const memories = this.db.prepare(`SELECT COUNT(*) AS c FROM chat_memories`).get()?.c || 0;
+    const pendingSchedules =
+      this.db.prepare(`SELECT COUNT(*) AS c FROM scheduled_messages WHERE status = 'pending'`).get()?.c || 0;
     return {
       messages,
       activeSessions,
       expiredWaiting,
       overviews,
       trackedAgy,
-      mutedChats
+      mutedChats,
+      memories,
+      pendingSchedules
     };
   }
 }

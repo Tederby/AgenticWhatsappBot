@@ -48,6 +48,15 @@ export function describeStepProgress(stepUpdate) {
     if (toolName.includes("wa_get_media")) {
       return { phase: "download_media", toolName, label: "📥 *Mengunduh & memeriksa media...*" };
     }
+    if (toolName.includes("wa_memory_")) {
+      return { phase: "memory", toolName, label: "🧠 *Mengakses memori chat...*" };
+    }
+    if (toolName.includes("wa_schedule") || toolName.includes("schedules")) {
+      return { phase: "schedule", toolName, label: "⏰ *Mengelola pengingat terjadwal...*" };
+    }
+    if (toolName.includes("wa_send_group_status")) {
+      return { phase: "group_status", toolName, label: "📢 *Mengunggah story grup...*" };
+    }
     if (toolName.includes("wa_")) {
       return { phase: "whatsapp_tool", toolName, label: "💬 *Berinteraksi dengan WhatsApp...*" };
     }
@@ -91,6 +100,10 @@ export class WarmAgyProcess {
     effort,
     cwd,
     sandbox = true,
+    useOsSandbox = true,
+    botRoot = null,
+    sandboxRoMode = "broad",
+    sandboxReadonlyPaths = [],
     processToken,
     bridgePort,
     onConversationInit = null,
@@ -102,6 +115,10 @@ export class WarmAgyProcess {
     this.effort = effort;
     this.cwd = cwd;
     this.sandbox = sandbox;
+    this.useOsSandbox = useOsSandbox;
+    this.botRoot = botRoot;
+    this.sandboxRoMode = sandboxRoMode;
+    this.sandboxReadonlyPaths = Array.isArray(sandboxReadonlyPaths) ? sandboxReadonlyPaths : [];
     this.processToken = processToken;
     this.bridgePort = bridgePort;
     this.onConversationInit = onConversationInit;
@@ -135,7 +152,18 @@ export class WarmAgyProcess {
     if (this.project) args.push("--project", this.project);
     if (this.model) args.push("--model", this.model);
     if (this.effort) args.push("--effort", this.effort);
-    if (this.sandbox) args.push("--sandbox");
+    if (this.sandbox && this.useOsSandbox) args.push("--sandbox");
+    if (this.sandbox) {
+      // Allow broad read-only file access outside session sandbox while PreToolUse hook enforces Strict Denylist + Sandbox-Only Writes
+      args.push("--settings", JSON.stringify({ allowNonWorkspaceAccess: true }));
+      if (this.sandboxRoMode === "curated") {
+        for (const dir of this.sandboxReadonlyPaths) {
+          if (dir && fs.existsSync(dir)) {
+            args.push("--add-dir", dir);
+          }
+        }
+      }
+    }
     args.push("--dangerously-skip-permissions");
     args.push("--input-format", "stream-json", "--output-format", "stream-json");
 
@@ -143,7 +171,12 @@ export class WarmAgyProcess {
       ...process.env,
       INTERNAL_BRIDGE_PORT: String(this.bridgePort),
       AGY_SESSION_TOKEN: this.processToken,
-      AGY_ROLE: "session"
+      AGY_ROLE: "session",
+      AGY_SESSION_MODE: this.sandbox ? "sandboxed" : "elevated",
+      AGY_SANDBOX_DIR: this.sandbox && this.cwd ? path.resolve(this.cwd) : "",
+      AGY_BOT_ROOT: this.botRoot ? path.resolve(this.botRoot) : "",
+      AGY_RO_MODE: this.sandboxRoMode || "broad",
+      AGY_RO_PATHS: this.sandboxReadonlyPaths.join(",")
     };
 
     this._readyPromise = new Promise((resolve, reject) => {
@@ -449,6 +482,10 @@ export class AgyProcessPool {
       effort,
       cwd,
       sandbox: !isElevated,
+      useOsSandbox: this.config.sandboxUseOsSandbox !== false,
+      botRoot: this.config.rootDir,
+      sandboxRoMode: this.config.sandboxRoMode || "broad",
+      sandboxReadonlyPaths: this.config.sandboxReadonlyPaths || [],
       processToken,
       bridgePort: this.config.internalBridgePort,
       onConversationInit: (convId) => {

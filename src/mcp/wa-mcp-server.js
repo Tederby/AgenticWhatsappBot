@@ -126,11 +126,14 @@ server.tool(
 // 4. wa_send_sticker
 server.tool(
   "wa_send_sticker",
-  "Send a WebP or auto-convert an image/video asynchronously via ffmpeg into a native 512x512 WhatsApp sticker",
+  "Send a WebP or auto-convert an image/video asynchronously via ffmpeg into a native 512x512 WhatsApp sticker with custom EXIF packName and author metadata",
   {
     to: z.string().describe("Target WhatsApp chat JID"),
     filePath: z.string().describe("Path to image/video/webp inside sandbox or temp/media/"),
-    quoteMessageId: z.string().optional().describe("Optional message ID to quote")
+    quoteMessageId: z.string().optional().describe("Optional message ID to quote"),
+    packName: z.string().optional().describe("Optional sticker pack name shown in WhatsApp EXIF (defaults to AgenticBot)"),
+    author: z.string().optional().describe("Optional sticker author/publisher shown in WhatsApp EXIF (defaults to agy)"),
+    emojis: z.array(z.string()).optional().describe("Optional list of 1-5 emoji categories for the sticker")
   },
   async (params) => {
     const res = await callBridge("/send-sticker", "POST", params, 35000);
@@ -419,11 +422,11 @@ server.tool(
 // 22. wa_send_group_status
 server.tool(
   "wa_send_group_status",
-  "Post an official WhatsApp Group Status Story (text with optional color/font, image, video, or audio). Strictly requires the sender to be a WhatsApp Group Admin.",
+  "Post an official WhatsApp Group Status Story (text with optional color/font, image, video, or audio). Works in regular groups AND WhatsApp Community sub-groups (even when the mobile UI hides the button). Open to all members by default (rate-limited; leave 'text' omitted for media unless user specifically asks for a caption).",
   {
     to: z.string().describe("Target WhatsApp group JID ending in @g.us"),
-    text: z.string().optional().describe("Story text or media caption"),
-    filePath: z.string().optional().describe("Optional image/video/audio file path inside sandbox or temp/media/"),
+    text: z.string().optional().describe("Story text or optional media caption (omit for clean non-caption media story unless requested)"),
+    filePath: z.string().optional().describe("Optional image/video/audio file path inside sandbox or temp/media/ (max 16 MB)"),
     mimetype: z.string().optional().describe("Optional explicit MIME override"),
     backgroundColor: z.string().optional().describe("Optional hex background color for text stories (e.g. #1E88E5)"),
     font: z.number().int().min(0).max(5).optional().describe("Optional WhatsApp story font index (0-5)"),
@@ -438,7 +441,7 @@ server.tool(
 // 23. wa_group_admin
 server.tool(
   "wa_group_admin",
-  "Perform WhatsApp group moderation (add, remove/kick, promote, demote, update_subject, update_description, set_announcement, set_locked, get_invite_link, revoke_invite_link, delete_member_message). STRICT RBAC: Allowed ONLY when BOTH the current turn sender AND the bot are WhatsApp Group Admins (Bot Owner who is not a group admin is DENIED).",
+  "Perform WhatsApp group moderation (add, remove/kick, promote, demote, update_subject, update_description, set_announcement, set_locked, get_invite_link, revoke_invite_link, delete_member_message, list_join_requests, approve_join_requests, reject_join_requests). STRICT RBAC: Allowed ONLY when BOTH the current turn sender AND the bot are WhatsApp Group Admins.",
   {
     groupJid: z.string().describe("Current group JID ending in @g.us"),
     action: z
@@ -453,13 +456,16 @@ server.tool(
         "set_locked",
         "get_invite_link",
         "revoke_invite_link",
-        "delete_member_message"
+        "delete_member_message",
+        "list_join_requests",
+        "approve_join_requests",
+        "reject_join_requests"
       ])
       .describe("Group moderation action to perform"),
     participants: z
       .array(z.string())
       .optional()
-      .describe("Target participant phone numbers or JIDs/LIDs (required for add/remove/promote/demote)"),
+      .describe("Target participant phone numbers or JIDs/LIDs (required for add/remove/promote/demote/approve_join_requests/reject_join_requests)"),
     subject: z.string().optional().describe("New group subject (for update_subject)"),
     description: z.string().optional().describe("New group description (for update_description)"),
     enabled: z.boolean().optional().describe("Boolean toggle (for set_announcement / set_locked)"),
@@ -468,6 +474,116 @@ server.tool(
   async (params) => {
     const res = await callBridge("/group-admin", "POST", params);
     return mcpResult(res, "Group admin action failed");
+  }
+);
+
+// 24. wa_memory_recall
+server.tool(
+  "wa_memory_recall",
+  "Recall specific isolated memories for THIS chat only (search via FTS5 query, filter by category, or fetch exact keys). Never leaks across chats.",
+  {
+    query: z.string().optional().describe("Keywords to search across this chat's memories"),
+    keys: z.array(z.string()).optional().describe("Exact memory keys to retrieve (e.g. ['person:andri', 'joke:kopi-susu'])"),
+    category: z.enum(["person", "inside_joke", "preference", "fact", "rule"]).optional().describe("Optional category filter"),
+    limit: z.number().int().min(1).max(30).default(10).describe("Maximum memories to return")
+  },
+  async (params) => {
+    const res = await callBridge("/memory-recall", "POST", params);
+    return mcpResult(res, "Failed to recall chat memories");
+  }
+);
+
+// 25. wa_memory_list
+server.tool(
+  "wa_memory_list",
+  "List all saved memory keys, categories, triggers, and short previews isolated to THIS chat",
+  {
+    limit: z.number().int().min(1).max(100).default(60).describe("Maximum entries to list")
+  },
+  async (params) => {
+    const res = await callBridge("/memory-list", "POST", params);
+    return mcpResult(res, "Failed to list chat memories");
+  }
+);
+
+// 26. wa_memory_save
+server.tool(
+  "wa_memory_save",
+  "Save or update (upsert) a concise memory isolated strictly to THIS chat (e.g. member personality, inside joke, chat preference). Never store secrets or one-off noise.",
+  {
+    key: z.string().min(2).max(64).describe("Unique slug per chat, e.g. 'person:andri', 'joke:kopi-susu', 'pref:bahasa'"),
+    category: z.enum(["person", "inside_joke", "preference", "fact", "rule"]).default("fact").describe("Memory category"),
+    triggers: z
+      .array(z.string())
+      .optional()
+      .describe("1-8 trigger words/aliases that should automatically surface this memory in future messages (e.g. ['andri', 'ndri'])"),
+    content: z.string().min(3).max(350).describe("Concise factual memory text (max 350 chars)"),
+    protected: z
+      .boolean()
+      .optional()
+      .describe("Optional lock flag (Admin Grup / Owner only) preventing regular members from editing/deleting this memory")
+  },
+  async (params) => {
+    const res = await callBridge("/memory-save", "POST", params);
+    return mcpResult(res, "Failed to save chat memory");
+  }
+);
+
+// 27. wa_memory_delete
+server.tool(
+  "wa_memory_delete",
+  "Delete a saved memory from THIS chat by key or numeric id (protected entries require Group Admin or Owner)",
+  {
+    key: z.string().optional().describe("Memory slug key to delete (e.g. 'joke:kopi-susu')"),
+    id: z.number().int().optional().describe("Numeric memory ID to delete")
+  },
+  async (params) => {
+    const res = await callBridge("/memory-delete", "POST", params);
+    return mcpResult(res, "Failed to delete chat memory");
+  }
+);
+
+// 28. wa_schedule_message
+server.tool(
+  "wa_schedule_message",
+  "Schedule a delayed WhatsApp reminder/message (one-shot, daily, or weekly) managed 24/7 by agent-daemon. Survives temporary gateway disconnects.",
+  {
+    to: z.string().optional().describe("Target chat JID (auto-locked to current chat in sandboxed mode)"),
+    text: z.string().min(1).max(2000).describe("Reminder or scheduled message text"),
+    runAt: z.string().optional().describe("Exact trigger time in ISO-8601 format (e.g. '2026-11-27T19:30:00+07:00')"),
+    delaySeconds: z.number().int().min(10).optional().describe("Alternative to runAt: relative delay in seconds (min 10s)"),
+    recurrence: z.enum(["once", "daily", "weekly"]).default("once").describe("Schedule recurrence"),
+    mentions: z.array(z.string()).optional().describe("Optional list of JIDs/phone numbers to @mention when delivered")
+  },
+  async (params) => {
+    const res = await callBridge("/schedule-message", "POST", params);
+    return mcpResult(res, "Failed to schedule message");
+  }
+);
+
+// 29. wa_list_schedules
+server.tool(
+  "wa_list_schedules",
+  "List active pending scheduled reminders/messages for this chat",
+  {
+    chatJid: z.string().optional().describe("Chat JID (auto-locked to current chat in sandboxed mode)")
+  },
+  async (params) => {
+    const res = await callBridge("/list-schedules", "POST", params);
+    return mcpResult(res, "Failed to list schedules");
+  }
+);
+
+// 30. wa_cancel_schedule
+server.tool(
+  "wa_cancel_schedule",
+  "Cancel a pending scheduled reminder/message by scheduleId (allowed for creator, Group Admin, or Owner)",
+  {
+    scheduleId: z.string().describe("Schedule ID (e.g. 'sch_xxxx')")
+  },
+  async (params) => {
+    const res = await callBridge("/cancel-schedule", "POST", params);
+    return mcpResult(res, "Failed to cancel schedule");
   }
 );
 

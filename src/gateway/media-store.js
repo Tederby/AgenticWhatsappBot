@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { downloadMediaMessage, getContentType } from "@whiskeysockets/baileys";
@@ -460,4 +461,129 @@ export function cleanupTempMedia({ tempMediaDir, ttlHours = 24, maxMb = 200 }) {
   }
 
   return { deletedCount: toDelete.size, freedBytes };
+}
+
+/**
+ * Builds a WhatsApp-compliant TIFF Little-Endian EXIF buffer carrying sticker pack metadata.
+ */
+export function buildWhatsAppStickerExif({
+  packName = "AgenticBot",
+  author = "agy",
+  emojis = [],
+  packId = null
+} = {}) {
+  const metadata = {
+    "sticker-pack-id": packId || `com.agenticbot.${crypto.randomBytes(6).toString("hex")}`,
+    "sticker-pack-name": String(packName || "AgenticBot").slice(0, 64),
+    "sticker-pack-publisher": String(author || "agy").slice(0, 64),
+    emojis: Array.isArray(emojis) && emojis.length > 0 ? emojis.slice(0, 5).map(String) : ["🤖"]
+  };
+  const jsonBuf = Buffer.from(JSON.stringify(metadata), "utf-8");
+  const exifHeader = Buffer.from([
+    0x49, 0x49, 0x2a, 0x00, // Little-endian TIFF magic ("II*\0")
+    0x08, 0x00, 0x00, 0x00, // Offset to first IFD (8)
+    0x01, 0x00,             // Number of directory entries (1)
+    0x41, 0x57,             // WhatsApp EXIF tag 0x5741
+    0x07, 0x00,             // Type: UNDEFINED (7)
+    0x00, 0x00, 0x00, 0x00, // Count (JSON byte length, filled below)
+    0x16, 0x00, 0x00, 0x00  // Offset to payload (22)
+  ]);
+  exifHeader.writeUInt32LE(jsonBuf.length, 14);
+  return Buffer.concat([exifHeader, jsonBuf]);
+}
+
+function parseWebpCanvasInfo(chunks) {
+  for (const ch of chunks) {
+    if (ch.type === "VP8 " && ch.data.length >= 10) {
+      // Lossy VP8 keyframe starts with 3-byte frame tag + 0x9d 0x01 0x2a signature
+      if (ch.data[3] === 0x9d && ch.data[4] === 0x01 && ch.data[5] === 0x2a) {
+        const width = ch.data.readUInt16LE(6) & 0x3fff;
+        const height = ch.data.readUInt16LE(8) & 0x3fff;
+        return { width: width || 512, height: height || 512, hasAlpha: false };
+      }
+    }
+    if (ch.type === "VP8L" && ch.data.length >= 5 && ch.data[0] === 0x2f) {
+      const bits = ch.data.readUInt32LE(1);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >>> 14) & 0x3fff) + 1;
+      const hasAlpha = Boolean((bits >>> 28) & 1);
+      return { width: width || 512, height: height || 512, hasAlpha };
+    }
+  }
+  return { width: 512, height: 512, hasAlpha: true };
+}
+
+function writeUInt24LE(buf, value, offset) {
+  const v = Math.max(0, Math.min(0xffffff, value));
+  buf[offset] = v & 0xff;
+  buf[offset + 1] = (v >>> 8) & 0xff;
+  buf[offset + 2] = (v >>> 16) & 0xff;
+}
+
+/**
+ * Pure-JS RIFF/WebP EXIF chunk injector (zero external dependencies like webpmux).
+ * Supports VP8, VP8L, and extended VP8X (including animated stickers).
+ * Safely returns the original buffer if the input is not a valid WebP RIFF container.
+ */
+export function injectWebpStickerExif(webpBuffer, options = {}) {
+  if (!Buffer.isBuffer(webpBuffer) || webpBuffer.length < 16) return webpBuffer;
+  if (webpBuffer.toString("ascii", 0, 4) !== "RIFF" || webpBuffer.toString("ascii", 8, 12) !== "WEBP") {
+    return webpBuffer;
+  }
+
+  const chunks = [];
+  let offset = 12;
+  while (offset + 8 <= webpBuffer.length) {
+    const type = webpBuffer.toString("ascii", offset, offset + 4);
+    const size = webpBuffer.readUInt32LE(offset + 4);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + size;
+    if (dataEnd > webpBuffer.length) return webpBuffer; // Malformed chunk -> safe fallback
+    if (type !== "EXIF") {
+      chunks.push({ type, data: webpBuffer.subarray(dataStart, dataEnd) });
+    }
+    offset = dataEnd + (size % 2); // RIFF chunks are padded to even boundaries
+  }
+
+  if (chunks.length === 0) return webpBuffer;
+
+  const vp8xIdx = chunks.findIndex((c) => c.type === "VP8X");
+  if (vp8xIdx >= 0 && chunks[vp8xIdx].data.length >= 10) {
+    const vp8xCopy = Buffer.from(chunks[vp8xIdx].data);
+    vp8xCopy[0] |= 0x08; // Set EXIF metadata flag bit
+    chunks[vp8xIdx] = { type: "VP8X", data: vp8xCopy };
+  } else {
+    const { width, height, hasAlpha } = parseWebpCanvasInfo(chunks);
+    const hasAlphChunk = chunks.some((c) => c.type === "ALPH");
+    const hasAnimChunk = chunks.some((c) => c.type === "ANIM");
+    const vp8x = Buffer.alloc(10);
+    let flags = 0x08; // EXIF
+    if (hasAlpha || hasAlphChunk) flags |= 0x10;
+    if (hasAnimChunk) flags |= 0x02;
+    vp8x[0] = flags;
+    writeUInt24LE(vp8x, width - 1, 4);
+    writeUInt24LE(vp8x, height - 1, 7);
+    chunks.unshift({ type: "VP8X", data: vp8x });
+  }
+
+  const exifData = buildWhatsAppStickerExif(options);
+  chunks.push({ type: "EXIF", data: exifData });
+
+  const parts = [Buffer.from("RIFF\x00\x00\x00\x00WEBP", "binary")];
+  let bodySize = 4; // "WEBP"
+  for (const ch of chunks) {
+    const header = Buffer.alloc(8);
+    header.write(ch.type, 0, 4, "ascii");
+    header.writeUInt32LE(ch.data.length, 4);
+    parts.push(header, ch.data);
+    bodySize += 8 + ch.data.length;
+    if (ch.data.length % 2 === 1) {
+      parts.push(Buffer.from([0x00]));
+      bodySize += 1;
+    }
+  }
+
+  const output = Buffer.concat(parts);
+  output.writeUInt32LE(bodySize, 4);
+  return output;
 }

@@ -41,7 +41,10 @@ const BUILTIN_COMMANDS = new Set([
   "blockuser",
   "unblockuser",
   "access",
-  "flush"
+  "flush",
+  "memory",
+  "groupstatus",
+  "schedules"
 ]);
 
 /**
@@ -71,7 +74,8 @@ export function routeIncomingMessage(msg, { config, db }) {
       "blockuser",
       "unblockuser",
       "access",
-      "flush"
+      "flush",
+      "groupstatus"
     ]);
     if (ownerOnlyCommands.has(parsed.command) && !isOwner) {
       return { action: "ignore", reason: "owner_only_command" };

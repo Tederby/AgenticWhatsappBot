@@ -49,7 +49,7 @@
                                              | HTTP + Authorization: Bearer <AGY_SESSION_TOKEN>
                                              v
 +---------------------------------------------------------------------------------------------------+
-| src/mcp/wa-mcp-server.js (stdio MCP Server v2.0.0, 15 Baileys-Aware Tools)                        |
+| src/mcp/wa-mcp-server.js (stdio MCP Server v2.1.0, 30 Baileys-Aware Tools)                        |
 |  - Spawned per agy process over stdio JSON-RPC                                                    |
 +---------------------------------------------------------------------------------------------------+
 ```

@@ -22,6 +22,7 @@ import { AgyHistoryCleaner } from "./history-cleaner.js";
 import { BridgeServer } from "./bridge-server.js";
 import { AgyProcessPool } from "./agy-pool.js";
 import { SessionManager } from "./session-manager.js";
+import { MessageScheduler } from "./scheduler.js";
 import { routeIncomingMessage } from "./router.js";
 
 ensureDirectories(config);
@@ -75,11 +76,22 @@ function getDaemonStatus() {
   };
 }
 
+let sessionManager = null;
+
+const scheduler = new MessageScheduler({
+  db,
+  config,
+  gatewayCall,
+  isPausedFn: () => (sessionManager ? sessionManager.isPaused() : true),
+  logger
+});
+
 const bridgeServer = new BridgeServer({
   config,
   db,
   gatewayCall,
   getDaemonStatus,
+  scheduler,
   logger
 });
 
@@ -90,7 +102,7 @@ const agyPool = new AgyProcessPool({
   logger
 });
 
-const sessionManager = new SessionManager({
+sessionManager = new SessionManager({
   config,
   db,
   agyPool,
@@ -114,6 +126,8 @@ async function handleBuiltinCommand(msg, route) {
       `*🤖 AgenticWhatsappBot v2 — Panduan Singkat*`,
       `• \`${p}agent <prompt>\` atau \`${p}ai <prompt>\` _(bisa pakai prefix !, ., /)_ — Mulai sesi chat AI baru secara paralel.`,
       `• *Balas (Reply) pesan AI* — Melanjutkan sesi yang sama selama belum kedaluwarsa (${Math.round(config.sessionTtlMs / 60000)} menit).`,
+      `• \`${p}memory\` — Lihat daftar memori aktif khusus chat ini.`,
+      `• \`${p}schedules\` — Lihat daftar pengingat terjadwal aktif di chat ini.`,
       `• \`${p}end\` / \`${p}cancel\` — Menghentikan/menutup sesi aktif milikmu.`
     ];
     if (msg.isOwner) {
@@ -121,6 +135,8 @@ async function handleBuiltinCommand(msg, route) {
       lines.push(`*🔧 Perintah Khusus Owner:*`);
       lines.push(`• \`${p}admin <prompt>\` atau \`${p}agent --elevated <prompt>\` — Sesi elevated di grup (Owner-only 🔒).`);
       lines.push(`• \`${p}model [nama|low|medium|high|reset|list]\` — Atur model khusus untuk chat ini.`);
+      lines.push(`• \`${p}groupstatus [members|admins|off]\` — Atur siapa yang boleh up Story Grup di chat ini.`);
+      lines.push(`• \`${p}memory del <key|id>\` / \`${p}memory clear\` — Hapus/bersihkan memori chat ini.`);
       lines.push(`• \`${p}mute\` / \`${p}unmute\` — Nonaktifkan/aktifkan respons bot di chat ini.`);
       lines.push(`• \`${p}blockuser <nomor/@tag>\` / \`${p}unblockuser\` — Blokir/buka user tertentu.`);
       lines.push(`• \`${p}access [open|whitelist|allow|disallow]\` — Atur mode akses global.`);
@@ -164,10 +180,11 @@ async function handleBuiltinCommand(msg, route) {
       `• *Daemon:* ${st.daemon.status} (uptime ${Math.floor(st.daemon.uptimeSeconds / 60)}m)`,
       `• *Gateway:* ${st.gateway.state} | Mode: *${st.gateway.effectiveBotMode}* (config: ${st.gateway.configuredBotMode})`,
       `• *Model Chat Ini:* \`${activeModel}\` (${activeEffort})${chatCfg.model ? " _(override)_" : " _(default)_"}`,
-      `• *Akses Global:* ${accessMode} | Chat Muted: ${chatCfg.muted ? "Ya" : "Tidak"}`,
+      `• *Akses Global:* ${accessMode} | Chat Muted: ${chatCfg.muted ? "Ya" : "Tidak"} | Story Grup: ${chatCfg.groupStatusPolicy || config.defaultGroupStatusPolicy}`,
       `• *Standby Pool:* Sandboxed=${st.daemon.pool.sandboxedStandbyReady ? "🔥 Ready" : "idle"} | Elevated=${st.daemon.pool.elevatedStandbyReady ? "🔥 Ready" : "idle"}`,
       `• *Sesi Paralel:* ${sessions.length}/${config.maxActiveSessions} aktif | TTL: ${Math.round(config.sessionTtlMs / 60000)}m`,
-      `• *Agy History:* mode=${config.agyHistoryMode} | tracked=${st.daemon.trackedAgySessions} | msg indexed=${st.database.messages}`
+      `• *Agy History:* mode=${config.agyHistoryMode} | tracked=${st.daemon.trackedAgySessions} | msg indexed=${st.database.messages}`,
+      `• *Memory & Jadwal:* ${st.database.memories} memori tersimpan | ${st.database.pendingSchedules} pengingat aktif`
     ];
 
     if (sessions.length > 0) {
@@ -306,6 +323,131 @@ async function handleBuiltinCommand(msg, route) {
     return;
   }
 
+  if (command === "groupstatus") {
+    const sub = args.trim().toLowerCase();
+    if (!sub) {
+      const chatCfg = db.getChatSettings(msg.chatJid);
+      const effective = chatCfg.groupStatusPolicy || config.defaultGroupStatusPolicy;
+      await reply(
+        `📢 *Kebijakan Story Grup Chat Ini:* \`${effective}\` ${chatCfg.groupStatusPolicy ? "_(khusus grup ini)_" : "_(default global)_"}\nGunakan: \`${prefix}groupstatus members\`, \`${prefix}groupstatus admins\`, \`${prefix}groupstatus off\`, atau \`${prefix}groupstatus reset\`.`
+      );
+      return;
+    }
+    if (sub === "reset" || sub === "default") {
+      db.upsertChatSettings(msg.chatJid, { groupStatusPolicy: null });
+      await reply(
+        `🔄 Kebijakan Story Grup dikembalikan ke default global: \`${config.defaultGroupStatusPolicy}\`.`
+      );
+      return;
+    }
+    const mapped = sub === "off" ? "disabled" : sub;
+    if (!["members", "admins", "disabled"].includes(mapped)) {
+      await reply(`ℹ️ Pilihan tidak valid. Gunakan: \`members\`, \`admins\`, \`off\`, atau \`reset\`.`);
+      return;
+    }
+    db.upsertChatSettings(msg.chatJid, { groupStatusPolicy: mapped });
+    await reply(`✅ Kebijakan Story Grup untuk chat ini diubah ke *${mapped}*.`);
+    return;
+  }
+
+  if (command === "memory") {
+    const parts = args.trim().split(/\s+/).filter(Boolean);
+    const sub = (parts[0] || "list").toLowerCase();
+
+    if (sub === "list") {
+      const items = db.listChatMemories(msg.chatJid, { limit: 40 });
+      if (items.length === 0) {
+        await reply(`🧠 Belum ada memori tersimpan untuk chat ini.`);
+        return;
+      }
+      const lines = [`*🧠 Memori Tersimpan di Chat Ini (${items.length}/${config.maxMemoriesPerChat}):*`];
+      for (const m of items) {
+        const lock = m.protected ? "🔒 " : "";
+        const trigs = m.triggers.length > 0 ? ` _(${m.triggers.slice(0, 3).join(", ")})_` : "";
+        lines.push(`• ${lock}\`${m.key}\` [${m.category}]${trigs}\n  ${m.content}`);
+      }
+      await reply(lines.join("\n"));
+      return;
+    }
+
+    if (sub === "clear") {
+      if (!msg.isOwner) {
+        await reply(`🔒 Hanya Owner Bot yang dapat menjalankan \`${prefix}memory clear\`.`);
+        return;
+      }
+      const removed = db.clearChatMemories(msg.chatJid);
+      await reply(`🧹 *${removed} memori di chat ini telah dihapus bersih.*`);
+      return;
+    }
+
+    if (sub === "del" || sub === "delete" || sub === "rm") {
+      if (!msg.isOwner) {
+        await reply(`🔒 Untuk menghapus memori tertentu, kamu bisa langsung minta AI (mis. \`!agent lupakan ...\`) atau minta Owner.`);
+        return;
+      }
+      const target = parts.slice(1).join(" ").trim();
+      if (!target) {
+        await reply(`ℹ️ Sertakan key atau ID memori, contoh: \`${prefix}memory del person:andri\`.`);
+        return;
+      }
+      const isNum = /^\d+$/.test(target);
+      const deleted = db.deleteChatMemory({
+        chatJid: msg.chatJid,
+        key: isNum ? null : target.toLowerCase(),
+        id: isNum ? Number(target) : null
+      });
+      await reply(deleted ? `✅ Memori \`${target}\` berhasil dihapus.` : `ℹ️ Memori \`${target}\` tidak ditemukan di chat ini.`);
+      return;
+    }
+
+    await reply(
+      `ℹ️ Penggunaan: \`${prefix}memory list\`${msg.isOwner ? `, \`${prefix}memory del <key|id>\`, atau \`${prefix}memory clear\`` : ""}.`
+    );
+    return;
+  }
+
+  if (command === "schedules") {
+    const parts = args.trim().split(/\s+/).filter(Boolean);
+    const sub = (parts[0] || "list").toLowerCase();
+
+    if (sub === "cancel" || sub === "del") {
+      const targetId = parts[1];
+      if (!targetId) {
+        await reply(`ℹ️ Sertakan ID jadwal, contoh: \`${prefix}schedules cancel sch_xxxx\`.`);
+        return;
+      }
+      const existing = db.getScheduledMessage(targetId);
+      if (!existing || existing.chatJid !== msg.chatJid || existing.status !== "pending") {
+        await reply(`ℹ️ Jadwal \`${targetId}\` tidak ditemukan atau sudah tidak aktif di chat ini.`);
+        return;
+      }
+      const isCreator =
+        existing.createdByJid === String(msg.senderJid || "").toLowerCase() ||
+        existing.createdByJid === String(msg.senderLid || "").toLowerCase();
+      if (!msg.isOwner && !isCreator) {
+        await reply(`🔒 Hanya pembuat jadwal atau Owner yang bisa membatalkan jadwal \`${targetId}\`.`);
+        return;
+      }
+      db.cancelScheduledMessage(targetId, msg.chatJid);
+      await reply(`🛑 Pengingat \`${targetId}\` telah dibatalkan.`);
+      return;
+    }
+
+    const items = db.listScheduledMessages(msg.chatJid, { status: "pending", limit: 20 });
+    if (items.length === 0) {
+      await reply(`⏰ Belum ada pengingat terjadwal aktif di chat ini.`);
+      return;
+    }
+    const lines = [`*⏰ Pengingat Terjadwal Aktif (${items.length}):*`];
+    for (const s of items) {
+      const when = new Date(s.runAt).toLocaleString("id-ID", { timeZone: "Asia/Jakarta" });
+      const rec = s.recurrence !== "once" ? ` _(${s.recurrence})_` : "";
+      lines.push(`• \`${s.id}\` — *${when} WIB*${rec}\n  "${s.text.slice(0, 100)}"`);
+    }
+    await reply(lines.join("\n"));
+    return;
+  }
+
   if (command === "flush") {
     const disposedStandby = agyPool.disposeStandby();
     await new Promise((r) => setTimeout(r, 400));
@@ -336,6 +478,7 @@ ipcClient.on("event", async (eventName, payload) => {
     gatewaySnapshot = { ...gatewaySnapshot, ...(payload || {}) };
     if (gatewaySnapshot.state === "connected") {
       sessionManager.setPaused(false, "gateway_connected");
+      scheduler.tick().catch(() => {});
     } else if (gatewaySnapshot.state === "logged_out") {
       logger.warn(
         { reason: payload?.reason, statusCode: payload?.statusCode },
@@ -446,6 +589,7 @@ if (maintenanceInterval.unref) maintenanceInterval.unref();
 async function shutdown(signal) {
   logger.info({ signal }, "[agent-daemon] Shutting down cleanly...");
   clearInterval(maintenanceInterval);
+  scheduler.stop();
   ipcClient.close();
   await sessionManager.shutdownAll();
   await bridgeServer.close();
@@ -460,6 +604,7 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
   // Startup cleanup of stale sandbox/sessions dirs left over from previous crash
   historyCleaner.cleanupStaleSessionDirs([]);
   await bridgeServer.start();
+  scheduler.start();
   ipcClient.start();
   logger.info(
     {

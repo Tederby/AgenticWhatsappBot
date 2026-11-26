@@ -64,30 +64,55 @@ test("BridgeServer enforces per-turn Group Admin RBAC (blocks non-admin Owner, b
   const mockRolesBySender = {
     "owner_not_admin@s.whatsapp.net": {
       senderRole: "member",
+      senderIsMember: true,
       senderIsGroupAdmin: false,
       botRole: "admin",
       botIsGroupAdmin: true,
+      isAnnouncementOnly: false,
+      isCommunityAnnounce: false,
+      linkedParent: "community_parent@g.us",
       superadminIds: ["creator@s.whatsapp.net"]
     },
     "real_admin@s.whatsapp.net": {
       senderRole: "admin",
+      senderIsMember: true,
       senderIsGroupAdmin: true,
       botRole: "admin",
       botIsGroupAdmin: true,
+      isAnnouncementOnly: false,
+      isCommunityAnnounce: false,
+      linkedParent: "community_parent@g.us",
       superadminIds: ["creator@s.whatsapp.net"]
     },
     "admin_bot_not_admin@s.whatsapp.net": {
       senderRole: "admin",
+      senderIsMember: true,
       senderIsGroupAdmin: true,
       botRole: "member",
       botIsGroupAdmin: false,
+      isAnnouncementOnly: false,
+      isCommunityAnnounce: false,
       superadminIds: ["creator@s.whatsapp.net"]
     },
     "regular_member@s.whatsapp.net": {
       senderRole: "member",
+      senderIsMember: true,
       senderIsGroupAdmin: false,
       botRole: "admin",
       botIsGroupAdmin: true,
+      isAnnouncementOnly: false,
+      isCommunityAnnounce: false,
+      linkedParent: "community_parent@g.us",
+      superadminIds: ["creator@s.whatsapp.net"]
+    },
+    "member_in_announce@s.whatsapp.net": {
+      senderRole: "member",
+      senderIsMember: true,
+      senderIsGroupAdmin: false,
+      botRole: "admin",
+      botIsGroupAdmin: true,
+      isAnnouncementOnly: true,
+      isCommunityAnnounce: false,
       superadminIds: ["creator@s.whatsapp.net"]
     }
   };
@@ -134,25 +159,68 @@ test("BridgeServer enforces per-turn Group Admin RBAC (blocks non-admin Owner, b
     });
 
   try {
-    // 1. Bot Owner who is NOT a group admin -> DENIED 403 on wa_group_admin, pin, and group status!
-    bridge.setTokenTurnSender(token, { senderJid: "owner_not_admin@s.whatsapp.net", isOwner: true });
+    // 1. Bot Owner who is NOT a group admin -> DENIED 403 on wa_group_admin & pin!
+    //    (Group Status is open to all members by default, including Community sub-groups!)
+    bridge.setTokenTurnSender("tok_group_rbac", { senderJid: "owner_not_admin@s.whatsapp.net", isOwner: true });
     assert.equal(
       (await post("/group-admin", { groupJid: "group1@g.us", action: "remove", participants: ["628999"] })).status,
       403
     );
     assert.equal(
-      (await post("/send-group-status", { to: "group1@g.us", text: "Story owner non-admin" })).status,
+      (await post("/group-admin", { groupJid: "group1@g.us", action: "list_join_requests" })).status,
       403
     );
     assert.equal(
       (await post("/pin-message", { to: "group1@g.us", messageId: "m1" })).status,
       403
     );
+    assert.equal(
+      (await post("/send-group-status", { to: "group1@g.us", text: "Story dari member/owner di sub-grup komunitas" })).status,
+      200
+    );
 
-    // 2. Real Group Admin (Turn 1) -> ALLOWED 200 on wa_group_admin, group status, and pin!
+    // 2. Regular member in Community sub-group -> ALLOWED 200 on /send-group-status, then cooldown 429 on immediate spam!
+    bridge.setTokenTurnSender(token, { senderJid: "regular_member@s.whatsapp.net", isOwner: false });
+    assert.equal(
+      (await post("/send-group-status", { to: "group1@g.us", text: "Story member biasa" })).status,
+      200
+    );
+    assert.equal(
+      (await post("/send-group-status", { to: "group1@g.us", text: "Spam story langsung" })).status,
+      429
+    );
+
+    // 2b. Announcement-only group blocks regular member from posting story -> 403
+    bridge.setTokenTurnSender(token, { senderJid: "member_in_announce@s.whatsapp.net", isOwner: false });
+    assert.equal(
+      (await post("/send-group-status", { to: "group1@g.us", text: "Story di grup announcement" })).status,
+      403
+    );
+
+    // 2c. When chat policy is switched to 'admins' or 'disabled', non-admin is blocked -> 403
+    db.upsertChatSettings("group1@g.us", { groupStatusPolicy: "admins" });
+    bridge.setTokenTurnSender(token, { senderJid: "owner_not_admin@s.whatsapp.net", isOwner: true });
+    assert.equal(
+      (await post("/send-group-status", { to: "group1@g.us", text: "Blocked by admins policy" })).status,
+      403
+    );
+    db.upsertChatSettings("group1@g.us", { groupStatusPolicy: "members" });
+
+    // 2d. Cross-group status attempt -> DENIED 403 even on elevated token!
+    bridge.setTokenTurnSender(token, { senderJid: "real_admin@s.whatsapp.net", isOwner: true });
+    assert.equal(
+      (await post("/send-group-status", { to: "group2@g.us", text: "Cross group story" })).status,
+      403
+    );
+
+    // 3. Real Group Admin (Turn 1) -> ALLOWED 200 on wa_group_admin (incl. join requests), group status, and pin!
     bridge.setTokenTurnSender(token, { senderJid: "real_admin@s.whatsapp.net", isOwner: false });
     assert.equal(
       (await post("/group-admin", { groupJid: "group1@g.us", action: "update_subject", subject: "Judul Baru" })).status,
+      200
+    );
+    assert.equal(
+      (await post("/group-admin", { groupJid: "group1@g.us", action: "list_join_requests" })).status,
       200
     );
     assert.equal(

@@ -62,6 +62,15 @@ export class TurnFeedbackController {
   }
 
   async start() {
+    // Smart Read Receipt: mark ONLY the triggering message as read (skip own echoes in self mode)
+    if (this.config.enableSmartReadReceipt !== false && !this.triggerKey?.fromMe) {
+      this._safeCall("mark_read", {
+        to: this.chatJid,
+        messageId: this.triggerMsgId,
+        key: this.triggerKey
+      });
+    }
+
     this._safeCall("send_reaction", {
       to: this.chatJid,
       messageId: this.triggerMsgId,
@@ -134,7 +143,8 @@ export class TurnFeedbackController {
         this._bubbleCreating = this.gatewayCall("send_message", {
           to: this.chatJid,
           text: newText,
-          quoteMessageId: this.triggerMsgId
+          quoteMessageId: this.triggerMsgId,
+          ephemeral: true
         })
           .then((res) => {
             if (res?.messageId) {
@@ -247,7 +257,8 @@ export class TurnFeedbackController {
           const edited = await this.gatewayCall("edit_message", {
             to: this.chatJid,
             messageId: this.statusMsgId,
-            text: finalText
+            text: finalText,
+            promoteToIndexed: true
           }).catch(() => null);
 
           if (edited?.ok) {

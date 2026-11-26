@@ -10,8 +10,11 @@ import {
   convertToStickerWebpAsync,
   convertToVoiceNoteOpusAsync,
   downloadMessageMedia,
+  injectWebpStickerExif,
   resolveMimeType
 } from "./media-store.js";
+
+const MAX_GROUP_STATUS_MEDIA_BYTES = 16 * 1024 * 1024; // 16 MB practical WhatsApp status media cap
 
 /**
  * Pure RBAC evaluator comparing sender & bot identities against WhatsApp groupMetadata.
@@ -27,6 +30,7 @@ export function evaluateGroupRoles(metadata, { senderIds = [], botIds = [] } = {
   const botSet = normSet(botIds);
 
   let senderRole = "member";
+  let senderIsMember = false;
   let botRole = "member";
   const superadminIds = [];
 
@@ -42,6 +46,7 @@ export function evaluateGroupRoles(metadata, { senderIds = [], botIds = [] } = {
 
     if (pIds.some((id) => senderSet.has(id))) {
       senderRole = role;
+      senderIsMember = true;
     }
     if (pIds.some((id) => botSet.has(id))) {
       botRole = role;
@@ -52,9 +57,14 @@ export function evaluateGroupRoles(metadata, { senderIds = [], botIds = [] } = {
     groupJid: metadata?.id || null,
     subject: metadata?.subject || null,
     senderRole,
+    senderIsMember,
     senderIsGroupAdmin: senderRole === "admin" || senderRole === "superadmin",
     botRole,
     botIsGroupAdmin: botRole === "admin" || botRole === "superadmin",
+    isAnnouncementOnly: Boolean(metadata?.announce),
+    isCommunity: Boolean(metadata?.isCommunity),
+    isCommunityAnnounce: Boolean(metadata?.isCommunityAnnounce),
+    linkedParent: metadata?.linkedParent || null,
     superadminIds: [...new Set(superadminIds)]
   };
 }
@@ -230,6 +240,43 @@ export function createGatewayActions({
     return null;
   }
 
+  function indexOutboundMessage(sock, {
+    sent,
+    to,
+    text = "",
+    mediaType = null,
+    mediaMimetype = null,
+    mediaFilename = null,
+    mediaPath = null,
+    mediaSize = null
+  }) {
+    const id = sent?.key?.id;
+    if (!db || !id || !to) return;
+    try {
+      const normChat = normalizeJid(to) || to;
+      const botSender = normalizeJid(sock?.user?.id) || sock?.user?.id || null;
+      const botLid = normalizeJid(sock?.user?.lid) || null;
+      db.insertMessage({
+        id,
+        chatJid: normChat,
+        senderJid: botSender,
+        senderLid: botLid,
+        senderName: "Bot",
+        fromMe: true,
+        isGroup: normChat.endsWith("@g.us"),
+        text: String(text || ""),
+        mediaType,
+        mediaMimetype,
+        mediaPath,
+        mediaFilename,
+        mediaSize,
+        rawKey: sent.key || null,
+        rawMsg: sent.message || null,
+        timestamp: Date.now()
+      });
+    } catch {}
+  }
+
   return async function handleRpc(method, params = {}) {
     switch (method) {
       case "status": {
@@ -238,7 +285,7 @@ export function createGatewayActions({
 
       case "send_message": {
         const sock = requireSock();
-        const { to, text, quoteMessageId, mentions = [] } = params;
+        const { to, text, quoteMessageId, mentions = [], ephemeral = false } = params;
         if (!to || !text) throw new Error("Missing required fields: to, text");
 
         const chunks = splitLongMessage(text, 3800);
@@ -260,6 +307,9 @@ export function createGatewayActions({
             recordSentMessageId(sent.key.id);
             recordMessage(sent.key.id, sent);
             sentIds.push(sent.key.id);
+            if (!ephemeral) {
+              indexOutboundMessage(sock, { sent, to, text: chunkText });
+            }
           }
         }
 
@@ -337,6 +387,24 @@ export function createGatewayActions({
         if (sent?.key?.id) {
           recordSentMessageId(sent.key.id);
           recordMessage(sent.key.id, sent);
+          const sentType = mediaPayload.document
+            ? "document"
+            : mediaPayload.sticker
+            ? "sticker"
+            : mediaPayload.image
+            ? "image"
+            : mediaPayload.video
+            ? "video"
+            : "audio";
+          indexOutboundMessage(sock, {
+            sent,
+            to,
+            text: caption || "",
+            mediaType: sentType,
+            mediaMimetype: resolvedMime,
+            mediaFilename: fileName,
+            mediaSize: buffer?.length ?? null
+          });
         }
 
         return {
@@ -348,7 +416,7 @@ export function createGatewayActions({
 
       case "send_sticker": {
         const sock = requireSock();
-        const { to, filePath, quoteMessageId } = params;
+        const { to, filePath, quoteMessageId, packName, author, emojis } = params;
         if (!to || !filePath) throw new Error("Missing required fields: to, filePath");
 
         const fullPath = path.isAbsolute(filePath)
@@ -363,22 +431,43 @@ export function createGatewayActions({
         }
 
         const ext = path.extname(fullPath).toLowerCase();
-        const stickerBuffer =
+        const rawStickerBuffer =
           ext === ".webp"
             ? fs.readFileSync(fullPath)
             : await convertToStickerWebpAsync(fullPath, config.tempMediaDir);
+
+        const resolvedPack = packName || config.defaultStickerPack || "AgenticBot";
+        const resolvedAuthor = author || config.defaultStickerAuthor || "agy";
+        const stickerBuffer = injectWebpStickerExif(rawStickerBuffer, {
+          packName: resolvedPack,
+          author: resolvedAuthor,
+          emojis
+        });
 
         const sent = await sock.sendMessage(to, { sticker: stickerBuffer }, options);
         if (sent?.key?.id) {
           recordSentMessageId(sent.key.id);
           recordMessage(sent.key.id, sent);
+          indexOutboundMessage(sock, {
+            sent,
+            to,
+            text: `[Sticker: ${resolvedPack} / ${resolvedAuthor}]`,
+            mediaType: "sticker",
+            mediaMimetype: "image/webp",
+            mediaSize: stickerBuffer?.length ?? null
+          });
         }
-        return { ok: true, messageId: sent?.key?.id || null };
+        return {
+          ok: true,
+          messageId: sent?.key?.id || null,
+          packName: resolvedPack,
+          author: resolvedAuthor
+        };
       }
 
       case "edit_message": {
         const sock = requireSock();
-        const { to, messageId, text, mentions = [], key } = params;
+        const { to, messageId, text, mentions = [], key, promoteToIndexed = false } = params;
         if (!to || !messageId || !text) throw new Error("Missing required fields: to, messageId, text");
 
         const targetKey = resolveTargetKey(to, messageId, key, true);
@@ -390,6 +479,18 @@ export function createGatewayActions({
 
         const edited = await sock.sendMessage(to || targetKey.remoteJid, editPayload);
         if (edited?.key?.id) recordSentMessageId(edited.key.id);
+
+        if (db && targetKey.id) {
+          const updated = db.updateMessageText(targetKey.id, text);
+          if (!updated && promoteToIndexed) {
+            const cached = messageStore.get(targetKey.id);
+            indexOutboundMessage(sock, {
+              sent: cached || { key: targetKey, message: { conversation: text } },
+              to: to || targetKey.remoteJid,
+              text
+            });
+          }
+        }
         return { ok: true, messageId: targetKey.id };
       }
 
@@ -402,6 +503,19 @@ export function createGatewayActions({
         if (!targetKey) throw new Error("Cannot resolve message key to delete");
 
         await sock.sendMessage(to || targetKey.remoteJid, { delete: targetKey });
+        db?.deleteMessageById(targetKey.id);
+        return { ok: true, messageId: targetKey.id };
+      }
+
+      case "mark_read": {
+        const sock = requireSock();
+        const { to, messageId, key } = params;
+        const targetKey = resolveTargetKey(to, messageId, key, false);
+        if (!targetKey) return { ok: false, reason: "missing_key" };
+        if (targetKey.fromMe) return { ok: true, skipped: true };
+        if (typeof sock.readMessages === "function") {
+          await sock.readMessages([targetKey]);
+        }
         return { ok: true, messageId: targetKey.id };
       }
 
@@ -420,6 +534,11 @@ export function createGatewayActions({
         if (sent?.key?.id) {
           recordSentMessageId(sent.key.id);
           recordMessage(sent.key.id, sent);
+          indexOutboundMessage(sock, {
+            sent,
+            to,
+            text: `[Poll] ${String(name).trim()} (${cleanValues.join(" | ")})`
+          });
         }
         return { ok: true, messageId: sent?.key?.id || null };
       }
@@ -663,6 +782,11 @@ export function createGatewayActions({
         if (sent?.key?.id) {
           recordSentMessageId(sent.key.id);
           recordMessage(sent.key.id, sent);
+          indexOutboundMessage(sock, {
+            sent,
+            to,
+            text: `[Event] ${eventPayload.name} (${parsedStart.toISOString()})`
+          });
         }
         return { ok: true, messageId: sent?.key?.id || null };
       }
@@ -693,6 +817,11 @@ export function createGatewayActions({
         if (sent?.key?.id) {
           recordSentMessageId(sent.key.id);
           recordMessage(sent.key.id, sent);
+          indexOutboundMessage(sock, {
+            sent,
+            to,
+            text: `[Location] ${name || `${latitude}, ${longitude}`}${address ? ` (${address})` : ""}`
+          });
         }
         return { ok: true, messageId: sent?.key?.id || null };
       }
@@ -722,6 +851,11 @@ export function createGatewayActions({
         if (sent?.key?.id) {
           recordSentMessageId(sent.key.id);
           recordMessage(sent.key.id, sent);
+          indexOutboundMessage(sock, {
+            sent,
+            to,
+            text: `[Contact] ${String(fullName).trim()} (${phone})`
+          });
         }
         return { ok: true, messageId: sent?.key?.id || null };
       }
@@ -821,24 +955,35 @@ export function createGatewayActions({
 
         const uniqueMentions = resolveMentionsList(text || "", mentions);
         let innerContent;
+        let mediaKind = "text";
 
         if (filePath) {
           const fullPath = path.isAbsolute(filePath)
             ? filePath
             : path.resolve(config.rootDir, filePath);
           if (!fs.existsSync(fullPath)) throw new Error(`File not found: ${fullPath}`);
+          const stat = fs.statSync(fullPath);
+          if (stat.size > MAX_GROUP_STATUS_MEDIA_BYTES) {
+            throw new Error(
+              `File media terlalu besar untuk Story Grup (${(stat.size / (1024 * 1024)).toFixed(1)} MB; batas maksimal 16 MB).`
+            );
+          }
           const ext = path.extname(fullPath).toLowerCase();
           const resolvedMime = resolveMimeType(fullPath, explicitMimetype);
           const buffer = fs.readFileSync(fullPath);
+          const cleanCaption = typeof text === "string" && text.trim().length > 0 ? text.trim() : undefined;
 
           if ([".jpg", ".jpeg", ".png", ".webp"].includes(ext) || resolvedMime.startsWith("image/")) {
-            innerContent = { image: buffer, caption: text || undefined, mimetype: resolvedMime };
+            mediaKind = "image";
+            innerContent = { image: buffer, caption: cleanCaption, mimetype: resolvedMime };
           } else if ([".mp4", ".mov", ".webm", ".mkv"].includes(ext) || resolvedMime.startsWith("video/")) {
-            innerContent = { video: buffer, caption: text || undefined, mimetype: resolvedMime };
+            mediaKind = "video";
+            innerContent = { video: buffer, caption: cleanCaption, mimetype: resolvedMime };
           } else if (
             [".mp3", ".ogg", ".opus", ".m4a", ".wav", ".aac", ".flac"].includes(ext) ||
             resolvedMime.startsWith("audio/")
           ) {
+            mediaKind = "audio";
             innerContent = { audio: buffer, mimetype: resolvedMime };
           } else {
             throw new Error(`Unsupported media type for group status: ${resolvedMime}`);
@@ -871,7 +1016,7 @@ export function createGatewayActions({
           recordSentMessageId(fullMsg.key.id);
           recordMessage(fullMsg.key.id, fullMsg);
         }
-        return { ok: true, messageId: fullMsg?.key?.id || null };
+        return { ok: true, messageId: fullMsg?.key?.id || null, mediaType: mediaKind };
       }
 
       case "group_admin": {
@@ -963,7 +1108,38 @@ export function createGatewayActions({
           const targetKey = resolveTargetKey(groupJid, messageId, null, false);
           if (!targetKey) throw new Error(`Cannot resolve message key for '${messageId}'`);
           await sock.sendMessage(groupJid, { delete: targetKey });
+          db?.deleteMessageById(targetKey.id);
           return { ok: true, action, groupJid, messageId: targetKey.id };
+        }
+
+        if (action === "list_join_requests") {
+          const rawRequests = (await sock.groupRequestParticipantsList(groupJid)) || [];
+          const requests = [];
+          for (const req of rawRequests) {
+            const jid = req?.jid || req?.id;
+            const resolved = jid && resolver ? await resolver.resolve(sock, jid) : null;
+            requests.push({
+              jid,
+              pn: resolved?.pn || null,
+              lid: resolved?.lid || null,
+              requestMethod: req?.request_method || null,
+              requestTime: req?.request_time ? Number(req.request_time) : null
+            });
+          }
+          return { ok: true, action, groupJid, count: requests.length, requests };
+        }
+
+        if (action === "approve_join_requests" || action === "reject_join_requests") {
+          const targets = (Array.isArray(participants) ? participants : [participants])
+            .map((p) => normalizeTargetJid(p))
+            .filter(Boolean);
+          if (targets.length === 0) {
+            throw new Error(`Action '${action}' requires at least one participant phone/JID`);
+          }
+          const mode = action === "approve_join_requests" ? "approve" : "reject";
+          const res = await sock.groupRequestParticipantsUpdate(groupJid, targets, mode);
+          groupMetadataCache.delete(groupJid);
+          return { ok: true, action, groupJid, results: res };
         }
 
         throw new Error(`Unsupported group_admin action: '${action}'`);

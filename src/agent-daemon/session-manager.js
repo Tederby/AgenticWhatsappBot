@@ -6,6 +6,7 @@ import {
   buildFollowUpPrompt,
   buildInitialSessionPrompt
 } from "./prompt-builder.js";
+import { buildTurnMemoryContext } from "./memory-engine.js";
 import { TurnFeedbackController } from "./feedback-controller.js";
 
 /**
@@ -361,6 +362,13 @@ export class SessionManager {
         });
       }
 
+      // Build isolated per-chat Active Memory context (thin index on Turn 1 + real-time triggered entries + intent cues)
+      const memoryContext = buildTurnMemoryContext(this.db, runtime.chatJid, {
+        promptText,
+        quotedText: msg.quoted?.text || "",
+        isFirstTurn
+      });
+
       let prompt;
       if (isFirstTurn) {
         const recentOverviews = this.db.getRecentOverviews(
@@ -376,6 +384,7 @@ export class SessionManager {
           quotedMedia,
           groupRoles,
           recentOverviews,
+          memoryContext,
           projectsDir: this.config.projectsDir
         });
       } else {
@@ -384,7 +393,8 @@ export class SessionManager {
           promptText,
           attachedMedia,
           quotedMedia,
-          groupRoles
+          groupRoles,
+          memoryContext
         });
       }
 

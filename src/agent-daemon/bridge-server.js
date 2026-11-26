@@ -1,6 +1,14 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import {
+  canModifyMemory,
+  normalizeCategory,
+  normalizeMemoryKey,
+  normalizeTriggers,
+  validateMemoryContent
+} from "./memory-engine.js";
+import { MessageScheduler } from "./scheduler.js";
 
 /**
  * Checks that `targetPath` strictly resides inside one of the allowed base directories
@@ -27,11 +35,13 @@ export function isPathInsideAny(targetPath, allowedBases, rootDir) {
  * (sessionId, chatJid, isElevated, sandboxDir) is enforced strictly server-side.
  */
 export class BridgeServer {
-  constructor({ config, db, gatewayCall, getDaemonStatus, logger = console }) {
+  constructor({ config, db, gatewayCall, getDaemonStatus, scheduler = null, logger = console }) {
     this.config = config;
     this.db = db;
     this.gatewayCall = gatewayCall;
     this.getDaemonStatus = getDaemonStatus;
+    this.scheduler =
+      scheduler || (db ? new MessageScheduler({ db, config, gatewayCall, logger }) : null);
     this.logger = logger;
 
     this.tokens = new Map(); // token -> { bound, sessionId, chatJid, isOwner, isElevated, sandboxDir, activeFeedback, disabled }
@@ -195,7 +205,11 @@ export class BridgeServer {
         "/pin-message",
         "/forward-message",
         "/send-group-status",
-        "/group-admin"
+        "/group-admin",
+        "/memory-save",
+        "/memory-delete",
+        "/schedule-message",
+        "/cancel-schedule"
       ]);
 
       if (ctx.disabled && outboundWriteRoutes.has(url)) {
@@ -254,7 +268,7 @@ export class BridgeServer {
       }
 
       if (url === "/send-sticker") {
-        const { to, filePath, quoteMessageId } = body;
+        const { to, filePath, quoteMessageId, packName, author, emojis } = body;
         if (!to || !filePath) return this._json(res, 400, { error: "Missing required fields: to, filePath" });
         const deny = this._checkChatScope(ctx, to);
         if (deny) return this._json(res, 403, { error: deny });
@@ -266,7 +280,14 @@ export class BridgeServer {
           });
         }
 
-        const result = await this.gatewayCall("send_sticker", { to, filePath: safePath, quoteMessageId });
+        const result = await this.gatewayCall("send_sticker", {
+          to,
+          filePath: safePath,
+          quoteMessageId,
+          packName,
+          author,
+          emojis
+        });
         if (result?.messageId) {
           if (ctx.activeFeedback) {
             ctx.activeFeedback.recordOutbound(result.messageId, { kind: "sticker" });
@@ -589,24 +610,80 @@ export class BridgeServer {
         if (!text && !filePath) {
           return this._json(res, 400, { error: "Missing required fields: text or filePath" });
         }
-        const deny = this._checkChatScope(ctx, to);
-        if (deny) return this._json(res, 403, { error: deny });
+        // Strictly lock group status to current group chat (never cross-group, even if elevated!)
+        if (String(to).toLowerCase() !== String(ctx.chatJid || "").toLowerCase()) {
+          return this._json(res, 403, {
+            error: "Security Violation: Story Grup hanya dapat diunggah dari dalam grup yang bersangkutan."
+          });
+        }
 
-        // Strict Group Admin RBAC for official Group Status Stories
         const sender = ctx.turnSender;
         if (!sender?.senderJid && !sender?.senderLid) {
           return this._json(res, 403, { error: "Security Violation: Missing verified sender identity." });
         }
+
+        const chatSettings = this.db?.getChatSettings(to);
+        const policy =
+          chatSettings?.groupStatusPolicy || this.config.defaultGroupStatusPolicy || "members";
+
+        if (policy === "disabled") {
+          return this._json(res, 403, {
+            error: "Fitur Story Grup saat ini dinonaktifkan di grup ini."
+          });
+        }
+
         const roleRes = await this.gatewayCall("group_roles", {
           groupJid: to,
           senderJid: sender.senderJid,
           senderLid: sender.senderLid,
           forceRefresh: true
         });
-        if (!roleRes?.data?.senderIsGroupAdmin) {
+        const roles = roleRes?.data || {};
+        const isGroupAdmin = Boolean(roles.senderIsGroupAdmin);
+        const isPrivileged = Boolean(isGroupAdmin || sender.isOwner);
+
+        if (policy === "admins" && !isGroupAdmin) {
           return this._json(res, 403, {
-            error: "Security Violation: Hanya Admin Grup WhatsApp yang berhak memposting Story Grup."
+            error: "Kebijakan grup ini membatasi Story Grup hanya untuk Admin Grup WhatsApp."
           });
+        }
+
+        if (policy === "members") {
+          if ((roles.isAnnouncementOnly || roles.isCommunityAnnounce) && !isGroupAdmin) {
+            return this._json(res, 403, {
+              error: "Grup ini dalam mode Pengumuman (hanya Admin) sehingga Story Grup dibatasi untuk Admin Grup."
+            });
+          }
+          // Backwards-compatible membership check (allows if member or admin or mock didn't set senderIsMember=false)
+          if (roles.senderIsMember === false && !isGroupAdmin && !sender.isOwner) {
+            return this._json(res, 403, {
+              error: "Security Violation: Hanya anggota aktif grup ini yang dapat memposting Story Grup."
+            });
+          }
+        }
+
+        // Anti-spam rate limiting for non-admin/non-owner members
+        const senderKey = sender.senderJid || sender.senderLid;
+        if (this.db && !isPrivileged) {
+          const userCooldownMs = this.config.groupStatusUserCooldownMs ?? 180000;
+          const chatHourlyLimit = this.config.groupStatusChatHourlyLimit ?? 6;
+          const rate = this.db.getGroupStatusRateState({
+            chatJid: to,
+            senderJid: senderKey,
+            userCooldownMs,
+            chatWindowMs: 3600000
+          });
+          if (rate.userCooldownRemainingMs > 0) {
+            const waitSec = Math.ceil(rate.userCooldownRemainingMs / 1000);
+            return this._json(res, 429, {
+              error: `Cooldown Story Grup: tunggu ${waitSec} detik lagi sebelum mengunggah story berikutnya.`
+            });
+          }
+          if (rate.chatCountInWindow >= chatHourlyLimit) {
+            return this._json(res, 429, {
+              error: `Batas kuota Story Grup tercapai (${rate.chatCountInWindow}/${chatHourlyLimit} per jam). Coba lagi nanti.`
+            });
+          }
         }
 
         let safePath = null;
@@ -628,6 +705,14 @@ export class BridgeServer {
           font,
           mentions
         });
+        if (result?.ok) {
+          this.db?.recordGroupStatusPost({
+            chatJid: to,
+            senderJid: senderKey,
+            waMsgId: result.messageId || null,
+            mediaType: result.mediaType || (safePath ? "media" : "text")
+          });
+        }
         if (result?.messageId) {
           if (ctx.activeFeedback) ctx.activeFeedback.recordOutbound(result.messageId, { kind: "group_status" });
           else this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
@@ -686,6 +771,263 @@ export class BridgeServer {
           superadminIds: roles.superadminIds || []
         });
         return this._json(res, 200, result);
+      }
+
+      // -----------------------------------------------------------------------
+      // Per-Chat Isolated Active Memory Routes (100% locked to ctx.chatJid!)
+      // -----------------------------------------------------------------------
+      if (url === "/memory-recall") {
+        const chatJid = ctx.chatJid;
+        if (!chatJid) return this._json(res, 400, { error: "Session missing chatJid scope" });
+
+        const { query = "", keys = null, category = null, limit = 10 } = body;
+        let memories = [];
+        if (Array.isArray(keys) && keys.length > 0) {
+          memories = this.db.getChatMemoriesByKeys(
+            chatJid,
+            keys.map((k) => normalizeMemoryKey(k)).filter(Boolean)
+          );
+        } else {
+          memories = this.db.searchChatMemories({
+            chatJid,
+            query,
+            category: category ? normalizeCategory(category) : null,
+            limit
+          });
+        }
+
+        if (memories.length > 0) {
+          this.db.touchChatMemoriesAccessed(
+            chatJid,
+            memories.map((m) => m.id)
+          );
+        }
+
+        return this._json(res, 200, {
+          ok: true,
+          chatJid,
+          count: memories.length,
+          memories
+        });
+      }
+
+      if (url === "/memory-list") {
+        const chatJid = ctx.chatJid;
+        if (!chatJid) return this._json(res, 400, { error: "Session missing chatJid scope" });
+
+        const rows = this.db.listChatMemories(chatJid, { limit: body.limit ?? 60 });
+        return this._json(res, 200, {
+          ok: true,
+          chatJid,
+          count: rows.length,
+          maxAllowed: this.config.maxMemoriesPerChat ?? 60,
+          memories: rows.map((m) => ({
+            id: m.id,
+            key: m.key,
+            category: m.category,
+            triggers: m.triggers,
+            protected: m.protected,
+            preview: m.content.slice(0, 120),
+            createdByName: m.createdByName,
+            accessCount: m.accessCount,
+            updatedAt: m.updatedAt
+          }))
+        });
+      }
+
+      if (url === "/memory-save") {
+        const chatJid = ctx.chatJid;
+        if (!chatJid) return this._json(res, 400, { error: "Session missing chatJid scope" });
+
+        const key = normalizeMemoryKey(body.key);
+        if (!key) {
+          return this._json(res, 400, {
+            error: "Missing or invalid 'key' (gunakan slug seperti 'person:andri' atau 'joke:kopi-susu')."
+          });
+        }
+
+        const validation = validateMemoryContent(body.content);
+        if (!validation.ok) {
+          return this._json(res, 400, { error: validation.error });
+        }
+
+        const category = normalizeCategory(body.category);
+        const triggers = normalizeTriggers(body.triggers, key);
+        const existing = this.db.getChatMemoryByKey(chatJid, key);
+        const wantsProtected = body.protected === true;
+
+        if (!existing) {
+          const maxMem = this.config.maxMemoriesPerChat ?? 60;
+          const curCount = this.db.countChatMemories(chatJid);
+          if (curCount >= maxMem) {
+            return this._json(res, 429, {
+              error: `Kuota memory chat ini penuh (${curCount}/${maxMem}). Hapus atau gabungkan memory lama terlebih dahulu.`
+            });
+          }
+        }
+
+        // Check protected permission only when modifying a protected entry or requesting protected: true
+        const sender = ctx.turnSender || {};
+        let isGroupAdmin = false;
+        if ((existing?.protected || wantsProtected) && String(chatJid).endsWith("@g.us") && !sender.isOwner) {
+          try {
+            const roleRes = await this.gatewayCall("group_roles", {
+              groupJid: chatJid,
+              senderJid: sender.senderJid,
+              senderLid: sender.senderLid,
+              forceRefresh: true
+            });
+            isGroupAdmin = Boolean(roleRes?.data?.senderIsGroupAdmin);
+          } catch {}
+        }
+
+        const perm = canModifyMemory(existing, {
+          isOwner: Boolean(sender.isOwner),
+          isGroupAdmin,
+          wantsProtected
+        });
+        if (!perm.ok) {
+          return this._json(res, 403, { error: perm.error });
+        }
+
+        const saved = this.db.upsertChatMemory({
+          chatJid,
+          key,
+          category,
+          triggers,
+          content: validation.content,
+          createdByJid: sender.senderJid || sender.senderLid || null,
+          createdByName: sender.senderName || null,
+          protectedFlag: wantsProtected || Boolean(existing?.protected && (sender.isOwner || isGroupAdmin))
+        });
+
+        return this._json(res, 200, {
+          ok: true,
+          action: existing ? "updated" : "created",
+          memory: saved
+        });
+      }
+
+      if (url === "/memory-delete") {
+        const chatJid = ctx.chatJid;
+        if (!chatJid) return this._json(res, 400, { error: "Session missing chatJid scope" });
+
+        const key = body.key ? normalizeMemoryKey(body.key) : null;
+        const id = body.id !== undefined && body.id !== null ? Number(body.id) : null;
+        if (!key && !Number.isFinite(id)) {
+          return this._json(res, 400, { error: "Provide 'key' or 'id' of the memory to delete." });
+        }
+
+        const existing = key
+          ? this.db.getChatMemoryByKey(chatJid, key)
+          : this.db.getChatMemoryById(chatJid, id);
+        if (!existing) {
+          return this._json(res, 404, { error: "Memory tidak ditemukan di chat ini." });
+        }
+
+        const sender = ctx.turnSender || {};
+        let isGroupAdmin = false;
+        if (existing.protected && String(chatJid).endsWith("@g.us") && !sender.isOwner) {
+          try {
+            const roleRes = await this.gatewayCall("group_roles", {
+              groupJid: chatJid,
+              senderJid: sender.senderJid,
+              senderLid: sender.senderLid,
+              forceRefresh: true
+            });
+            isGroupAdmin = Boolean(roleRes?.data?.senderIsGroupAdmin);
+          } catch {}
+        }
+
+        const perm = canModifyMemory(existing, {
+          isOwner: Boolean(sender.isOwner),
+          isGroupAdmin
+        });
+        if (!perm.ok) {
+          return this._json(res, 403, { error: perm.error });
+        }
+
+        const deleted = this.db.deleteChatMemory({ chatJid, key: existing.key });
+        return this._json(res, 200, { ok: deleted, deletedKey: existing.key, deletedId: existing.id });
+      }
+
+      // -----------------------------------------------------------------------
+      // Scheduled Reminders & Delayed Messages (24/7 Daemon Scheduler)
+      // -----------------------------------------------------------------------
+      if (url === "/schedule-message") {
+        if (!this.scheduler) return this._json(res, 503, { error: "Scheduler not available" });
+        const to = body.to || ctx.chatJid;
+        if (!to) return this._json(res, 400, { error: "Missing target chat JID 'to'" });
+        const deny = this._checkChatScope(ctx, to);
+        if (deny) return this._json(res, 403, { error: deny });
+
+        const sender = ctx.turnSender || {};
+        const result = this.scheduler.schedule({
+          chatJid: to,
+          createdByJid: sender.senderJid || sender.senderLid || "unknown",
+          createdByName: sender.senderName || null,
+          text: body.text,
+          mentions: body.mentions || [],
+          runAt: body.runAt ?? null,
+          delaySeconds: body.delaySeconds ?? null,
+          recurrence: body.recurrence || "once",
+          isOwner: Boolean(sender.isOwner)
+        });
+        if (!result.ok) {
+          return this._json(res, result.status || 400, { error: result.error });
+        }
+        return this._json(res, 200, { ok: true, schedule: result.schedule });
+      }
+
+      if (url === "/list-schedules") {
+        const requestedChat = body.chatJid || ctx.chatJid;
+        const effectiveChat = ctx.isElevated ? requestedChat : ctx.chatJid;
+        const items = this.db.listScheduledMessages(effectiveChat, { status: "pending", limit: 30 });
+        return this._json(res, 200, {
+          ok: true,
+          chatJid: effectiveChat,
+          count: items.length,
+          schedules: items
+        });
+      }
+
+      if (url === "/cancel-schedule") {
+        const { scheduleId } = body;
+        if (!scheduleId) return this._json(res, 400, { error: "Missing required field: scheduleId" });
+        const existing = this.db.getScheduledMessage(scheduleId);
+        if (!existing || existing.status !== "pending") {
+          return this._json(res, 404, { error: `Jadwal '${scheduleId}' tidak ditemukan atau sudah tidak aktif.` });
+        }
+        const deny = this._checkChatScope(ctx, existing.chatJid);
+        if (deny) return this._json(res, 403, { error: deny });
+
+        const sender = ctx.turnSender || {};
+        const senderCandidates = [sender.senderJid, sender.senderLid]
+          .filter(Boolean)
+          .map((s) => String(s).toLowerCase());
+        const isCreator = senderCandidates.includes(String(existing.createdByJid || "").toLowerCase());
+        let allowed = Boolean(sender.isOwner || isCreator);
+
+        if (!allowed && String(existing.chatJid).endsWith("@g.us")) {
+          try {
+            const roleRes = await this.gatewayCall("group_roles", {
+              groupJid: existing.chatJid,
+              senderJid: sender.senderJid,
+              senderLid: sender.senderLid,
+              forceRefresh: true
+            });
+            allowed = Boolean(roleRes?.data?.senderIsGroupAdmin);
+          } catch {}
+        }
+
+        if (!allowed) {
+          return this._json(res, 403, {
+            error: "Hanya pembuat pengingat, Admin Grup, atau Owner Bot yang dapat membatalkan jadwal ini."
+          });
+        }
+
+        const cancelled = this.db.cancelScheduledMessage(scheduleId, existing.chatJid);
+        return this._json(res, 200, { ok: cancelled, scheduleId });
       }
 
       return this._json(res, 404, { error: `Unknown bridge endpoint: ${url}` });
