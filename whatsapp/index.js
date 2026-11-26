@@ -31,6 +31,17 @@ import {
   resolveMimeType,
   cleanupTempMedia
 } from "./media-and-logs.js";
+import {
+  classifyDisconnect,
+  writeLogoutSentinel,
+  readLogoutSentinel,
+  clearLogoutSentinel,
+  sendOutOfBandAlert
+} from "./logout-guard.js";
+
+const CLI_ARGS = new Set(process.argv.slice(2));
+const PAIR_ONLY = CLI_ARGS.has("--pair-only");
+const IGNORE_SENTINEL = CLI_ARGS.has("--ignore-sentinel");
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const AUTH_DIR = path.resolve(ROOT_DIR, "auth_info");
@@ -201,6 +212,7 @@ const resolver = new JidResolver();
 
 let sock = null;
 let reconnectAttempts = 0;
+let badSessionStreak = 0;
 let isShuttingDown = false;
 let pairingCodeRequested = false;
 
@@ -226,6 +238,26 @@ async function getPairingPhoneNumber() {
 async function startSocket() {
   if (isShuttingDown) return;
   pairingCodeRequested = false;
+
+  // Startup Logout Sentinel Guard: refuse to reconnect if a previous fatal logout/conflict lock exists
+  if (!PAIR_ONLY && !IGNORE_SENTINEL) {
+    const sentinel = readLogoutSentinel();
+    if (sentinel) {
+      console.error("\n=======================================================");
+      console.error(`[whatsapp/index] STARTUP BLOCKED BY LOGOUT SENTINEL (${sentinel.reason})`);
+      console.error(`Recorded At : ${sentinel.loggedOutAt}`);
+      console.error(`Summary     : ${sentinel.summary}`);
+      console.error(`Recovery Cmd: ${sentinel.recoveryCommand || "node whatsapp/repair.js"}`);
+      console.error("=======================================================\n");
+      sendIpc("status", {
+        status: "logged_out",
+        reason: sentinel.reason || "logged_out",
+        statusCode: sentinel.statusCode || 401
+      });
+      setTimeout(() => process.exit(42), 150);
+      return;
+    }
+  }
 
   sendIpc("status", { status: "connecting", botMode: BOT_MODE });
 
@@ -286,6 +318,8 @@ async function startSocket() {
 
     if (connection === "open") {
       reconnectAttempts = 0;
+      badSessionStreak = 0;
+      clearLogoutSentinel();
       if (sock?.user) {
         resolver.registerBotUser(sock.user);
       }
@@ -300,33 +334,80 @@ async function startSocket() {
         botJid: sock?.user?.id || null,
         botLid: sock?.user?.lid || null
       });
+
+      if (PAIR_ONLY) {
+        console.log("\n[whatsapp/index] Pairing successful! Flushing credentials to auth_info/...");
+        isShuttingDown = true;
+        setTimeout(() => {
+          try {
+            sock?.end();
+          } catch {}
+          process.exit(0);
+        }, 2500);
+        return;
+      }
     }
 
     if (connection === "close") {
       clearAllPresences();
+      if (isShuttingDown) return;
+
       const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
-      const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+      let classification = classifyDisconnect(statusCode);
+
+      if (classification.badSession) {
+        badSessionStreak++;
+        if (badSessionStreak >= 3) {
+          classification = {
+            fatal: true,
+            needsRepair: true,
+            restartRequired: false,
+            badSession: true,
+            reason: "bad_session_repeated",
+            exitCode: 42,
+            summary: "Repeated badSession (500) errors (3 consecutive). Session appears corrupted; manual re-pairing required."
+          };
+        }
+      } else {
+        badSessionStreak = 0;
+      }
 
       console.error(
-        `[whatsapp/index] Socket closed. Status code: ${statusCode || "unknown"}, Logged out: ${isLoggedOut}, Restart required: ${isRestartRequired}`
+        `[whatsapp/index] Socket closed. Status code: ${statusCode || "unknown"}, Reason: ${classification.reason}, Fatal: ${classification.fatal}`
       );
 
-      if (isLoggedOut) {
-        // Exit Code 42 Protocol: Hard stop, no auto-reconnect
+      if (classification.fatal) {
+        // Exit Code 42 Protocol: Write persistent sentinel, send out-of-band alert, and hard stop
+        const sentinelData = writeLogoutSentinel({
+          statusCode: statusCode || 401,
+          reason: classification.reason,
+          needsRepair: classification.needsRepair,
+          botMode: BOT_MODE,
+          botJid: sock?.user?.id || null,
+          summary: classification.summary
+        });
+
         sendIpc("status", {
           status: "logged_out",
-          reason: "logged_out",
-          statusCode: 401
+          reason: classification.reason,
+          statusCode: statusCode || 401,
+          needsRepair: classification.needsRepair
         });
-        console.error(
-          "[whatsapp/index] FATAL: WhatsApp session logged out (Exit Code 42). Manual re-pairing required."
-        );
+
+        console.error("\n=======================================================");
+        console.error(`[whatsapp/index] FATAL: ${classification.summary}`);
+        console.error(`Recovery command: ${sentinelData?.recoveryCommand || "node whatsapp/repair.js"}`);
+        console.error("=======================================================\n");
+
+        try {
+          await sendOutOfBandAlert(sentinelData || { statusCode, ...classification });
+        } catch {}
+
         setTimeout(() => process.exit(42), 150);
         return;
       }
 
-      if (isRestartRequired) {
+      if (classification.restartRequired) {
         // Standard Baileys restart required (status 515, normal right after pairing code link)
         console.error("[whatsapp/index] DisconnectReason.restartRequired (515) - Reconnecting immediately...");
         sendIpc("status", { status: "connecting", reason: "restart_required" });
@@ -339,7 +420,7 @@ async function startSocket() {
       // Transient disconnection: schedule reconnect with exponential backoff
       sendIpc("status", {
         status: "disconnected",
-        reason: String(statusCode || "unknown"),
+        reason: classification.reason,
         statusCode
       });
 
