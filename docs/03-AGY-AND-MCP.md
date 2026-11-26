@@ -1,154 +1,103 @@
-# Antigravity CLI (`agy`), MCP Integration & Tool Specification
+# Antigravity CLI (`agy`), Warm Stream Pool & WhatsApp MCP Specification
 
-> **Status:** Stage 3 Specification Reference  
-> **Applicability:** `core/wa-mcp-server.js`, `.agents/`, `core/agy-runner.js`, `core/compactor.js`
-
----
-
-## 1. `agy-cli` Headless Execution Model
-
-`AgenticWhatsappBot` utilizes Google Antigravity CLI (`agy`) as its agent runtime. The system distinguishes two execution profiles:
-
-### 1.1 Worker `agy` (Interactive Session)
-- **Invocation Command:**
-  ```bash
-  agy -p "<prompt_payload>" -r <session_id>
-  ```
-- **Lifecycle:**
-  - Carries conversational context across multiple turns for an active conversation thread using `-r <session_id>`.
-  - Has access to the local WhatsApp MCP server (`whatsapp/*`), sandbox filesystem manipulation, and controlled meta-coding in `whatsapp/`.
-  - Terminated and purged after reaching `MAX_SESSION_TURNS` (default: 10 turns) or when idle for `IDLE_PURGE_MS` (default: 10 minutes) to eliminate context rot and injection artifacts.
-
-### 1.2 Supervisor `agy` (Maintenance & Compaction)
-- **Invocation Command:**
-  ```bash
-  agy -p "<compaction_prompt>"
-  ```
-- **Lifecycle:**
-  - Fresh, ephemeral, 1-shot process (never reuses a session ID).
-  - Spawned strictly when Worker state is `IDLE` (under the orchestrator's anti-race lock).
-  - Summarizes recent conversation history, updates `overview.md` strictly within `OVERVIEW_MAX_CHARS` (2,000 chars), and audits `whatsapp/` syntax.
-
-### 1.3 Authentication & Headless Environment
-- **Direct CLI Authentication:** In production Linux container deployments, `agy` runs natively using existing CLI credentials or environment tokens configured on the host/container without requiring a hardcoded consumer login.
-- **Direct CLI Authentication:** The system relies directly on existing `agy-cli` authenticated profiles without requiring `GEMINI_API_KEY`.
-- **Local Development Note (Windows):** If `agy` is not installed on the local Windows workstation, core files and the MCP server (`core/wa-mcp-server.js`) can still be verified with `npm run check`. Full agent execution is tested in the target Linux container.
+> **Status:** Authoritative Reference  
+> **Applicability:** `core/agy-runner.js`, `core/wa-mcp-server.js`, `core/compactor.js`, `core/flush-agy.js`, `.agents/`
 
 ---
 
-## 2. Antigravity Customization Conventions
+## 1. `agy` Execution Profiles & Model Defaults
 
-Antigravity uses structured filesystem discovery to load instructions, guardrails, and tools:
+`AgenticWhatsappBot` uses Google Antigravity CLI (`agy`) authenticated directly on the host/container (no hardcoded API keys required). Default models use the **Gemini 4 Hydrogen** family (configurable via `.env`):
 
-### 2.1 Rules (`.agents/rules/*.md`)
-- **Structure:** Flat directory inside `.agents/rules/` (**no subdirectories**).
-- **Frontmatter:** Strict YAML frontmatter with snake_case keys:
-  - `trigger: always_on` — Injected into every prompt turn.
-  - `trigger: glob` with `globs: "<pattern>"` — Injected when files matching the pattern are accessed or edited (patterns starting with `*` must be enclosed in quotes).
-  - `trigger: model_decision` — Evaluated and loaded dynamically by the model when relevant.
-
-### 2.2 Skills (`.agents/skills/<skill-name>/SKILL.md`)
-- **Structure:** Each skill resides in its own subfolder containing a `SKILL.md`.
-- **Frontmatter:** Strict YAML frontmatter with `name` (lowercase hyphenated) and `description` (third-person phrase detailing exact activation criteria).
+| Tier / Role | Default Model | Default Effort | Execution Mode |
+| :--- | :--- | :--- | :--- |
+| **Tier 1: Fast Dispatcher** | `gemini-4-hydrogen-low` | `low` | Persistent warm `stream-json` pool (`WarmDispatcherPool`), 1-shot fallback |
+| **Tier 2: Heavy Worker** | `gemini-4-hydrogen-medium` | `medium` | Ephemeral 1-shot `--output-format stream-json` inside `sandbox/runs/<taskId>` |
+| **Tier 3: Supervisor Compactor** | `gemini-4-hydrogen-low` | `low` | Ephemeral 1-shot `--output-format stream-json`, WhatsApp messaging disabled |
 
 ---
 
-## 3. Headless Permissions & The MCP Soft-Deny Gotcha
+## 2. Warm Persistent `stream-json` Protocol (`core/agy-runner.js`)
 
-### 3.1 The Headless Soft-Deny Problem
-When `agy` runs in headless non-interactive mode (`-p`), it cannot present interactive terminal confirmation prompts to a human operator. In Antigravity's permission model:
-- Any tool, shell command, or MCP action categorized under `Ask` mode will **automatically fail with a soft-deny**.
-- By default, third-party and local MCP tools start in `Ask` mode unless explicitly whitelisted.
+Spawning a cold `agy -p` process per WhatsApp message incurs 10-18 seconds of CLI, language server, and MCP startup overhead. To eliminate cold-start latency, `WarmAgySession` keeps persistent processes alive using:
 
-### 3.2 Mitigation via Permissions Configuration
-To ensure unattended 24/7 reliability, all authorized capabilities must be explicitly whitelisted in `permissions.allow`, while safety invariants are enforced via `permissions.deny`:
-
-```
-+-------------------------------------------------------------------------+
-| permissions.allow (Explicit Whitelist)                                  |
-|  - mcp(whatsapp/wa_status)                                              |
-|  - mcp(whatsapp/wa_send_message)                                        |
-|  - mcp(whatsapp/wa_send_media)                                          |
-|  - mcp(whatsapp/wa_read_logs)                                           |
-|  - mcp(whatsapp/wa_get_media)                                           |
-|  - file reads: workspace-wide                                           |
-|  - file writes: whatsapp/**, sandbox/**                                 |
-|  - safe shell: node --check *, git status, git diff, git log, git add   |
-+-------------------------------------------------------------------------+
-                                    |
-                                    v
-+-------------------------------------------------------------------------+
-| permissions.deny (Strict Blacklist)                                     |
-|  - file writes: core/**, auth_info/**, .env*, docs/**, AGENTS.md        |
-|  - file reads: .env*, auth_info/**                                      |
-|  - destructive shell: rm -rf *, git push --force, git clean -fdx       |
-+-------------------------------------------------------------------------+
+```bash
+agy --project whatsapp-bot \
+    --model gemini-4-hydrogen-low \
+    --effort low \
+    --dangerously-skip-permissions \
+    --input-format stream-json \
+    --output-format stream-json
 ```
 
-### 3.3 Linux Container MCP Configuration Note
-`agy` discovers MCP servers through `.agents/mcp_config.json`. Depending on the Antigravity CLI version installed in the Linux container, global configurations may also be resolved from `~/.gemini/config/mcp_config.json`. The container provisioning routine should symlink or copy `.agents/mcp_config.json` to `~/.gemini/config/mcp_config.json` if required.
-
----
-
-## 4. WhatsApp MCP Server Tool Specifications (`core/wa-mcp-server.js`)
-
-The WhatsApp MCP server runs over stdio and translates agent tool invocations into HTTP requests sent to the orchestrator's localhost bridge (`http://127.0.0.1:${INTERNAL_BRIDGE_PORT}`).
-
-### 4.1 `wa_status`
-- **Description:** Checks socket connectivity, bot status, and connection mode.
-- **Parameters:** None.
-- **Bridge Endpoint:** `GET /status`
-- **Response Format:**
+### 2.1 Wire Contract (NDJSON)
+- **Stdin (Host -> `agy`):** One JSON object per line to trigger a turn:
   ```json
-  {
-    "status": "connected",
-    "botMode": "self",
-    "ownerJid": "628xxxxxxxxxx@s.whatsapp.net",
-    "botJid": "628xxxxxxxxxx@s.whatsapp.net",
-    "uptimeSeconds": 1420
-  }
+  {"event":"user","message":{"role":"user","content":"<prompt>"}}
   ```
+- **Stdout (`agy` -> Host):** Real-time NDJSON events:
+  - `init`: Signals process readiness and returns `conversation_id`.
+  - `step_update`: Emits real-time `step_type`, tool names, and `text_delta` chunks, mapped by `describeStepProgress()` into live status updates for WhatsApp.
+  - `result`: Terminal event for the turn carrying `status` (`SUCCESS` / `ERROR`), `response`, `duration_seconds`, and `usage` metrics.
 
-### 4.2 `wa_send_message`
-- **Description:** Sends a text message or reply quote to a WhatsApp recipient.
-- **Parameters (`zod` schema):**
-  - `to`: `z.string()` (Recipient JID)
-  - `text`: `z.string().min(1)` (Text body)
-  - `quoteMessageId`: `z.string().optional()` (Message ID to quote in reply)
-- **Bridge Endpoint:** `POST /send-message`
-
-### 4.3 `wa_send_media`
-- **Description:** Sends an image, document, video, or audio file from allowed paths.
-- **Parameters (`zod` schema):**
-  - `to`: `z.string()` (Recipient JID)
-  - `filePath`: `z.string()` (Local filesystem path)
-  - `caption`: `z.string().optional()` (Text caption)
-- **Path Boundary Validation:**  
-  `filePath` MUST resolve strictly inside `sandbox/` OR `temp/media/`. Any attempt to send files from `auth_info/`, `.env`, `core/`, or root directory is rejected with an authorization error.
-- **Bridge Endpoint:** `POST /send-media`
-
-### 4.4 `wa_read_logs`
-- **Description:** Safely reads historical chat logs from disk.
-- **Parameters (`zod` schema):**
-  - `chatJid`: `z.string().optional()` (Target conversation JID filter)
-  - `limit`: `z.number().int().min(1).max(50).default(20)` (Number of messages to retrieve)
-- **Execution Mechanism:** Safely reads JSONL entries from `logs/`, parsing records in reverse chronological order up to the specified `limit`.
-
-### 4.5 `wa_get_media`
-- **Description:** Lists or queries metadata for downloaded incoming media in `temp/media/`.
-- **Parameters (`zod` schema):**
-  - `mediaId`: `z.string().optional()` (Specific media UUID)
-  - `limit`: `z.number().int().min(1).max(20).default(10)`
-- **Execution Mechanism:** Reads `temp/media/index.jsonl` (or scans `temp/media/` folder), returning verified local file paths, file sizes, and MIME types.
+### 2.2 Warm Pool & Standby Lifecycle (`WarmDispatcherPool`)
+- Maintains per-chat warm sessions up to `MAX_WARM_SESSIONS` (default: 4) with LRU eviction.
+- Pre-warms 1 Owner standby session on socket connect (`PREWARM_STANDBY=true`) so even the first message of a new Owner chat avoids cold start.
+- **Non-Owner Isolation:** Non-owner sessions never claim the Owner standby, always launch with `--sandbox`, run inside `sandbox/` or `sandbox/runs/<taskId>`, and receive `AGY_IS_OWNER=false` plus `AGY_ALLOWED_CHAT_JID`.
+- **Automatic Fallback:** If a warm session errors or disconnects mid-turn, it is disposed and the runner transparently falls back to 1-shot `executeAgy()`.
 
 ---
 
-## 5. Git & Remote Push Policy
+## 3. Bot-Owned `agy` History Tracking & Safe Flush
 
-When Worker `agy` performs controlled meta-coding on `whatsapp/`:
-1. **Branch Isolation:** Changes must never be committed directly to `main` or `master`. The agent must branch from current HEAD into `agent/<topic>` (e.g., `agent/fix-baileys-retry`).
-2. **Selective Staging:** Blind `git add -A` or `git add .` is strictly forbidden. The agent must stage only specific modified files in `whatsapp/`.
-3. **Conventional Commits:** Commit messages must follow conventional commit formatting (e.g., `fix(whatsapp): update socket reconnection backoff`).
-4. **Push Policy:**
-   - Worker `agy` is permitted to push `agent/*` branches to the remote repository.
-   - Pushing to `main` or `master` is **STRICTLY FORBIDDEN** unless the authenticated owner explicitly issues an instruction via WhatsApp to push or merge to `main`.
+To prevent WhatsApp bot traffic from cluttering the Owner's personal `agy` conversations:
+
+1. **Registry (`logs/bot-agy-sessions.json`):** Every `conversation_id` created by `WarmAgySession`, `executeAgy`, or `core/compactor.js` is registered via `registerBotAgySession()`.
+2. **Scoped Deletion (`deleteAgySessionBrain` / `flushBotAgySessions`):** Removes matching artifacts strictly for bot-registered IDs across:
+   - `~/.gemini/antigravity-cli/brain/<sessionId>`
+   - `~/.gemini/antigravity-cli/conversations/<sessionId>*`
+   - `~/.gemini/antigravity-cli/annotations/<sessionId>*`
+   Personal `agy` sessions not present in `logs/bot-agy-sessions.json` are never touched.
+3. **Retention Modes (`AGY_HISTORY_MODE`):**
+   - `auto` (default): Automatically removes Worker and Compactor sessions on exit, and removes Dispatcher sessions on idle/purge/dispose.
+   - `manual`: Retains bot sessions for debugging/inspection until explicitly cleared via `!flush` (WhatsApp) or `npm run flush` (`core/flush-agy.js`).
+
+---
+
+## 4. Antigravity Customizations & Permissions
+
+- **Rules (`.agents/rules/*.md`):** Flat directory with YAML frontmatter (`trigger: always_on`, `trigger: glob`, or `trigger: model_decision`).
+- **Skills (`.agents/skills/<name>/SKILL.md`):** On-demand procedures (`patch-baileys`, `whatsapp-features`, `analyze-whatsapp-payload`, `compact-overview`, `git-sync-and-push`).
+- **MCP Configuration (`.agents/mcp_config.json`):** Registers `core/wa-mcp-server.js` over stdio. On Linux containers that read global MCP config, mirror it to `~/.gemini/config/mcp_config.json`.
+- **Headless Permissions:** Headless `agy` runs use `--dangerously-skip-permissions` (plus `--sandbox` for Non-Owner) so local WhatsApp MCP tools are not soft-denied without a TTY.
+
+---
+
+## 5. WhatsApp MCP Server Tool Specifications (`core/wa-mcp-server.js`)
+
+The stdio MCP server (`v0.2.0`) translates tool calls to the orchestrator bridge (`http://127.0.0.1:${INTERNAL_BRIDGE_PORT}`), attaching `X-Turn-Id` (`AGY_TURN_ID`) and `X-Agy-Role` (`AGY_ROLE`) headers. When `DISABLE_WA_MESSAGING=true` or `AGY_ROLE=compactor`, all outbound messaging tools are omitted. When `AGY_IS_OWNER=false` and `AGY_ALLOWED_CHAT_JID` is set, cross-chat sends and log/media queries are blocked.
+
+| Tool | Bridge Endpoint | Parameters (`zod` schema) | Description |
+| :--- | :--- | :--- | :--- |
+| **`wa_status`** | `GET /status` | None | Socket connectivity, active models, warm pool health, fast/heavy slot counts, and uptime. |
+| **`wa_send_message`** | `POST /send-message` | `to`, `text`, `quoteMessageId?`, `mentions?` | Send text/reply with optional `@phone`/`@lid` mentions. |
+| **`wa_send_media`** | `POST /send-media` | `to`, `filePath`, `caption?`, `mimetype?`, `fileName?`, `asDocument?`, `ptt?`, `quoteMessageId?` | Send document (`.docx`, `.pdf`, `.xlsx`, `.zip`, etc.), image, video, or audio/voice note strictly from `sandbox/` or `temp/media/` with resolved MIME type. |
+| **`wa_send_sticker`** | `POST /send-sticker` | `to`, `filePath`, `quoteMessageId?` | Send WebP or auto-convert image/video via `ffmpeg` to native 512x512 WhatsApp sticker. |
+| **`wa_edit_message`** | `POST /edit-message` | `to`, `messageId`, `text`, `mentions?` | Edit a previously sent bot message in place. |
+| **`wa_delete_message`** | `POST /delete-message` | `to`, `messageId` | Revoke/delete a previously sent bot message. |
+| **`wa_send_poll`** | `POST /send-poll` | `to`, `name`, `values` (2-12), `selectableCount?` | Send a native WhatsApp poll. |
+| **`wa_set_presence`** | `POST /set-presence` | `to`, `presence` (`composing`\|`recording`\|`paused`), `ttlMs?` | Update chat typing/recording indicator. |
+| **`wa_group_info`** | `POST /group-info` | `groupJid` | Fetch group subject, owner, description, member count, and participant admin roles. |
+| **`wa_react`** | `POST /send-reaction` | `to`, `messageId`, `emoji` | React to a message with an emoji (or `""` to clear). |
+| **`wa_read_logs`** | Local disk (`logs/*.jsonl`) | `chatJid?`, `limit?` (1-50, default 20) | Read recent chat history in chronological order (locked to `AGY_ALLOWED_CHAT_JID` for non-owners). |
+| **`wa_get_media`** | Local disk (`temp/media/`) | `mediaId?`, `limit?` (1-20, default 10) | Inspect metadata and local paths for downloaded inbound/quoted media (chat-scoped for non-owners). |
+
+---
+
+## 6. Git & Meta-Coding Policy
+
+When Worker `agy` patches `whatsapp/`:
+1. Work on an isolated `agent/<topic>` branch (never commit directly to `main`/`master`).
+2. Stage only explicitly modified files (never `git add -A` or `git add .`).
+3. Verify syntax with `npm run check` (`node --check`).
+4. Never push directly to `main` or restart live services without explicit Owner approval.

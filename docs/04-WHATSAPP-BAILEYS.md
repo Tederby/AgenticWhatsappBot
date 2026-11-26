@@ -1,128 +1,90 @@
-# Baileys v7 Child Process, JID/LID Resolver & Meta-Coding Guide
+# Baileys v7 Child Process, Media/MIME, Presence & Meta-Coding Guide
 
-> **Status:** Stage 4 Specification Reference  
-> **Target Module:** `whatsapp/` (Mutable by Worker `agy` under strict supervision)
+> **Status:** Authoritative Reference  
+> **Target Module:** `whatsapp/` (`index.js`, `jid-resolver.js`, `media-and-logs.js`)
 
 ---
 
 ## 1. Baileys v7 Runtime & Handshake Lifecycle
 
-`whatsapp/index.js` encapsulates the WhatsApp Web Multi-Device protocol using `@whiskeysockets/baileys` (v7).
+`whatsapp/index.js` runs as a forked child process encapsulating `@whiskeysockets/baileys` (v7).
 
 ### 1.1 Authentication & Session State
-- Session credentials, keys, and signal ratchets are persisted in `auth_info/` via `useMultiFileAuthState(path.resolve("auth_info"))`.
-- **Untouchable Storage:** AI agents (Worker and Supervisor) must **NEVER** inspect, read, or alter files in `auth_info/`.
-- Initial authentication is performed using WhatsApp Pairing Codes via `sock.requestPairingCode(cleanPhoneNumber)` (no QR scanning required).
+- Multi-device keys are stored in `auth_info/` via `useMultiFileAuthState`.
+- Initial authentication uses Pairing Codes (`sock.requestPairingCode(phoneNumber)`) configured via `PAIRING_PHONE_NUMBER` or interactive TTY prompt.
+- AI agents must never read or modify `auth_info/`.
 
-### 1.2 Socket Connection & Error Handling
-```
-[ Socket Lifecycle ]
-           |
-           +---> !creds.registered --------> Request Pairing Code & display in console
-           |
-           +---> connection === "open" ----> Status: "connected", learn bot identity
-           |
-           +---> disconnect (515) ---------> DisconnectReason.restartRequired -> Auto-reconnect immediately
-           |
-           +---> connection === "close" ---> Inspect statusCode (lastDisconnect)
-                                                 |
-                                                 +-- DisconnectReason.loggedOut (401)
-                                                 |   --> Emit { type: "status", status: "logged_out" }
-                                                 |   --> process.exit(42) [HARD STOP]
-                                                 |
-                                                 +-- Other Transient Errors (515, 503, 408)
-                                                     --> Emit { type: "status", status: "disconnected" }
-                                                     --> Exponential backoff (2s, 5s, 10s, max 30s)
-```
-
-- **Exit Code 42 Protocol:** When the remote WhatsApp server invalidates session keys (`DisconnectReason.loggedOut` / 401), the socket child emits an IPC logout status and halts with `process.exit(42)`. Automated reconnect loops on 401 are strictly prohibited.
+### 1.2 Socket Connection & Disconnect Policy
+- `connection === "open"`: Registers bot identity in `JidResolver`, resets reconnect backoff, and emits `status: "connected"`.
+- `DisconnectReason.restartRequired` (`515`): Immediately reconnects (standard after initial pairing).
+- `DisconnectReason.loggedOut` (`401`): Clears presence timers, emits `status: "logged_out"`, and exits with **Exit Code `42`** (Hard Stop — no auto-reconnect).
+- Other transient disconnects: Clears presence timers and retries with exponential backoff (starting at 2s, multiplier 1.5x, capped at 30s).
 
 ---
 
-## 2. JID / LID Synchronization Strategy (`whatsapp/jid-resolver.js`)
+## 2. JID / LID Synchronization (`whatsapp/jid-resolver.js`)
 
-### 2.1 The Multi-Identifier Challenge in Baileys v7
-WhatsApp accounts possess two address formats:
-- **Phone Number JID (`PN JID`):** e.g., `6281234567890@s.whatsapp.net`
-- **Linked Device ID (`LID`):** e.g., `273849102834@lid`
-
-In group stanzas, reactions, and device-routed direct messages, Baileys v7 frequently emits the sender's LID instead of their Phone Number JID. Naive string matching against static `.env` `OWNER_JIDS` will fail when an owner sends a message identified by their LID.
-
-### 2.2 The 4-Source Bidirectional Resolver
-`whatsapp/jid-resolver.js` integrates four complementary sources to establish and persist bidirectional PN <-> LID mappings:
-1. **Live Message Metadata:** Inspects incoming `key.remoteJidAlt`, `key.participantAlt`, `key.senderPn`, and `key.participantPn` fields present in v7 stanzas.
-2. **Socket Signal Repository:** Asynchronously queries `sock.signalRepository.lidMapping.getPNForLID(lid)` or `getLIDForPN(pn)` as a fallback lookup.
-3. **Live Sync Events:** Intercepts `lid-mapping.update`, `contacts.upsert`, and `contacts.update` socket events.
-4. **Persistent On-Disk Cache (`logs/lid-cache.json`):** Automatically reloaded on startup and updated via debounced writes, ensuring learned pairs survive service restarts.
+Resolves and persists bidirectional Phone Number JID (`@s.whatsapp.net`) <-> Linked Device ID (`@lid`) pairs from four sources:
+1. Live message stanza keys (`remoteJidAlt`, `participantAlt`, `senderPn`, `participantPn`).
+2. Socket signal repository (`getPNForLID`, `getLIDForPN`).
+3. Socket sync events (`lid-mapping.update`, `contacts.upsert`, `contacts.update`).
+4. Persistent disk cache (`logs/lid-cache.json`) saved via debounced writes.
 
 ---
 
-## 3. Dual Bot Modes (`BOT_MODE`) & Anti-Self-Loop Guardrails
+## 3. Dual Bot Modes, Anti-Loop & Trigger Matrix
 
-### 3.1 Self Mode (`BOT_MODE=self`)
-- The bot runs on the owner's personal WhatsApp account.
-- **The Loop Problem:** Any message sent by the bot is received back by the socket event loop as an inbound message with `fromMe: true`. If not guarded, the bot will process its own output as an instruction and reply to itself indefinitely.
-- **Ring Buffer Protection (`sentMessageIds`):** Whenever `whatsapp/index.js` dispatches a message (`send_message` or `send_media`), the resulting message ID (`wamid`) is added to a bounded Set (`sentMessageIds`, max 1,000 entries). When processing `messages.upsert`, any message with an ID present in `sentMessageIds` is immediately dropped.
-
-### 3.2 Dedicated Mode (`BOT_MODE=dedicated`)
-- The bot operates on a dedicated SIM / phone number.
-- Inbound messages from the owner arrive with `fromMe: false`.
-- Any inbound message with `fromMe: true` is treated as a bot echo and discarded.
+- **`BOT_MODE=self`**: Bot shares the Owner's account. Bot-sent message IDs are tracked in `sentMessageIds` (bounded to 1,000 IDs) and dropped on echo. Direct DM auto-trigger is disabled so explicit prefix or `@mention` is always required.
+- **`BOT_MODE=dedicated`**: Bot uses a dedicated number; all `fromMe: true` echoes are dropped; Owner DMs auto-trigger when `ALLOW_OWNER_DM_DIRECT=true`.
+- **Supported Triggers:**
+  - Prefix match against `TRIGGER_PREFIX` and `TRIGGER_PREFIXES` (defaults include `!agent` and `!ai`).
+  - Direct `@mention` (`ALLOW_MENTION_TRIGGER=true` and `resolver.isBotDirectlyMentioned()`).
+  - Owner DM direct (`ALLOW_OWNER_DM_DIRECT=true` and `BOT_MODE=dedicated`).
+- Messages older than 2 minutes (`messageTimestamp`) and `status@broadcast` are dropped to avoid history replay on reconnect.
 
 ---
 
-## 4. Inbound Trigger Evaluation Matrix
+## 4. Accurate MIME Types, Quoted Media & Outbound Meta Actions
 
-To prevent unauthorized or unintended activations, incoming messages are evaluated against three explicit trigger paths:
+### 4.1 Accurate MIME Resolution (`whatsapp/media-and-logs.js`)
+- `resolveMimeType(filePath, explicitMimetype)` maps common document, code, archive, image, video, and audio extensions (including `.docx`, `.doc`, `.xlsx`, `.pptx`, `.pdf`, `.csv`, `.md`, `.json`, `.zip`, `.opus`, `.svg`, etc.) to proper RFC MIME types instead of falling back to `application/octet-stream`.
+- `send_media` supports:
+  - Automatic payload routing (`sticker`, `image`, `video`, `audio`, `document`).
+  - `asDocument: true` to dispatch images/videos uncompressed as documents.
+  - `ptt: true` to send audio as a native WhatsApp voice note (`audio/ogg; codecs=opus`).
+  - Explicit `mimetype`, custom `fileName`, and `quoteMessageId`.
+- `send_sticker` uses `execFileSync("ffmpeg", [...])` (argument array without shell interpolation) to convert images/videos into 512x512 WebP stickers safely.
 
-| Trigger Mechanism | Conditions Evaluated | Payload Parsing |
-| :--- | :--- | :--- |
-| **Command Prefix** | `text.toLowerCase().startsWith(TRIGGER_PREFIX.toLowerCase())` | Strips prefix into `promptText`. Allowed for owners and non-owners (if `ANALYZE_NON_OWNER=true`). |
-| **Direct `@mention`** | `ALLOW_MENTION_TRIGGER=true` AND `isBotDirectlyMentioned(sock, mentionedJids)` | Extracts mention tags from `contextInfo.mentionedJid`. **Strictly requires direct tag**; passive quotes are ignored. |
-| **Owner Direct DM** | `ALLOW_OWNER_DM_DIRECT=true` AND `!isGroup` AND `isOwner` | **Self Mode Safeguard:** In `self` mode, `remoteJid` MUST be the owner's own self-chat ("Message Yourself"). Regular chats with friends in 1-on-1 DMs will NOT trigger the bot without a prefix or mention. |
+### 4.2 Rich Quoted Context & Quoted Media Download
+- `unwrapMessageContent()` unwraps nested `ephemeralMessage`, `viewOnceMessage`, `viewOnceMessageV2`, `viewOnceMessageV2Extension`, `documentWithCaptionMessage`, and `editedMessage` wrappers.
+- `extractQuotedDetails(contextInfo)` extracts quoted text/captions and media metadata (`mediaType`, `mimetype`, `fileName`) across text, image, video, document, audio, and sticker replies.
+- When a triggered message replies to an older media message, `saveQuotedMedia()` downloads the quoted media into `temp/media/` (25 MB cap) and attaches it so workflows like replying to a photo with `!ai jadikan stiker` or replying to a PDF with `!ai rangkum` work automatically.
+
+### 4.3 Live Presence Heartbeat (`composing` / `recording`)
+- `whatsapp/index.js` manages a per-chat ref-counted presence table (`activePresences`) with a 10-second heartbeat interval and automatic expiry TTL (default 60s, max 300s).
+- Automatically starts `composing` when forwarding a triggered message, and decrements/sends `paused` when outbound messages, media, stickers, polls, or terminal reactions are sent.
+- Also controllable explicitly via IPC `set_presence` (`composing` | `recording` | `paused`).
+
+### 4.4 Outbound Message Store & Baileys Meta Actions
+- Both inbound and bot-sent messages are cached in `messageStore` (bounded to 500 entries) so the bot can quote, edit, or delete messages by `messageId`:
+  - `edit_message`: Edits a previously sent bot message in place (`{ text, edit: targetKey }`).
+  - `delete_message`: Revokes a previously sent bot message (`{ delete: targetKey }`).
+  - `send_poll`: Sends a native WhatsApp poll (2-12 options).
+  - `group_info`: Returns group metadata and participant admin roles.
 
 ---
 
-## 5. Chat Logging & Temporary Media Storage
+## 5. Chat Logging & Temporary Media Lifecycle
 
-### 5.1 Append-Only Chat Log (`logs/messages.jsonl`)
-Every incoming message processed by `whatsapp/index.js` is appended as a JSON line:
-```json
-{
-  "timestamp": 1732448400000,
-  "id": "3EB0ABC123456789",
-  "chatJid": "6281234567890@s.whatsapp.net",
-  "chatAlt": "12345678@lid",
-  "senderJid": "6281234567890@s.whatsapp.net",
-  "senderLid": "12345678@lid",
-  "senderName": "Owner",
-  "fromMe": false,
-  "isGroup": false,
-  "text": "!agent status report",
-  "quoted": { "id": "3EB0PREV", "senderJid": "...", "text": "..." },
-  "mediaId": "med_1732448400000_abc",
-  "mediaType": "image"
-}
-```
-
-### 5.2 Inbound Media Handling & Cleanup (`temp/media/`)
-- Inbound media (images, videos, audio notes, documents, stickers) is downloaded and saved to `temp/media/<mediaId>.<ext>`.
-- Individual downloads are capped at 25 MB; larger payloads are skipped with a warning log.
-- Metadata is appended to `temp/media/index.jsonl`.
-- **Scheduled Cleanup (`cleanupTempMedia`):**
-  - Runs on startup and every 60 minutes (`.unref()` timer).
-  - Deletes media files exceeding `TEMP_MEDIA_TTL_HOURS` (default: 24h).
-  - Enforces `TEMP_MEDIA_MAX_MB` (default: 200MB) quota by pruning oldest files.
-  - Never deletes `.gitkeep` or `index.jsonl`.
+- **Chat Logs (`logs/messages.jsonl`):** Append-only JSONL written by `appendChatLog()`.
+- **Media Storage (`temp/media/`):** Indexed in `temp/media/index.jsonl`, 25 MB per-file download cap. `cleanupTempMedia()` runs on startup and every 60 minutes, pruning files older than `TEMP_MEDIA_TTL_HOURS` (24h) and enforcing `TEMP_MEDIA_MAX_MB` (200 MB) FIFO.
 
 ---
 
 ## 6. Meta-Coding Invariants for Worker `agy`
 
-When Worker `agy` is instructed to modify files in `whatsapp/`:
-1. **Branch Hygiene:** Switch to an `agent/<feature>` branch before modifying any code.
-2. **ESM Compliance:** Use native ECMAScript Modules (`import`/`export`), strict Node.js `>=20.0.0` syntax.
-3. **IPC Schema Integrity:** Never alter the structure of `incoming_message`, `status`, or `action_result` without updating `core/orchestrator.js`.
-4. **Hard Stop Invariant:** Never remove or bypass `process.exit(42)` on `DisconnectReason.loggedOut`.
-5. **Pre-Commit Verification:** Run `node --check whatsapp/<modified-file>.js`. Commit only if check passes cleanly.
-6. **Owner Approval:** Notify the owner via `wa_send_message` with the git diff and await explicit confirmation before any restart request.
+1. Always work on an `agent/<topic>` branch.
+2. Maintain Node.js `>=20.0.0` ESM syntax and verify with `npm run check`.
+3. Preserve IPC contract compatibility with `core/orchestrator.js`.
+4. Never remove or weaken Exit Code `42` handling on `DisconnectReason.loggedOut`.
+5. Request explicit Owner confirmation before live deployment or socket restart.

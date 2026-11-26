@@ -1,156 +1,108 @@
-# Master Orchestrator, Supervisor Compactor & Linux Deployment Runbook
+# Master Orchestrator, Heavy Worker Pool, Supervisor & Deployment Runbook
 
-> **Status:** Stage 5 Specification Reference  
+> **Status:** Authoritative Reference  
 > **Target Module:** `core/` (Untouchable by Worker `agy`)
 
 ---
 
-## 1. Core Module Architecture
+## 1. Core Module Responsibilities
 
-The `core/` directory contains the supervisory and infrastructure layer that coordinates the agentic WhatsApp bot:
-
-```
-+-------------------------------------------------------------------------------+
-| core/orchestrator.js (Master Process)                                         |
-|  - Manages State Machine (IDLE, BUSY, COMPACTING, STOPPED_LOGGED_OUT)         |
-|  - Enforces Two-Way Anti-Race Locking                                         |
-|  - Binds Loopback-Only HTTP Bridge (127.0.0.1:39173)                          |
-|  - Watches Baileys Child Process (exit code 42 protocol & crash backoff)      |
-|  - Coordinates Worker agy and Supervisor agy Compactor                        |
-+-------------------------------------------------------------------------------+
-        |                                       |
-        v child_process.fork()                  v child_process.spawn()
-+-------------------------------+       +-------------------------------+
-| whatsapp/index.js             |       | core/agy-runner.js            |
-| - Baileys v7 socket           |       | - Abortable Worker agy runner |
-| - auth_info/ state            |       | - Handles session continuation|
-| - JID/LID resolver            |       | - Injects security banners    |
-| - Inbound media / chat logs   |       +-------------------------------+
-+-------------------------------+                       |
-        ^                                               v child_process.fork()
-        |                                       +-------------------------------+
-        +-- (IPC commands: send_message/media)  | core/compactor.js             |
-                                                | - Supervisor compaction       |
-                                                | - Enforces <2000 chars cap    |
-                                                | - Emergency rollback on crash |
-                                                +-------------------------------+
-```
-
-### Component Roles
-- **`core/config.js`**: Centralized, validated environment configuration with normalized JID arrays, timing thresholds, and absolute path constants.
-- **`core/wa-mcp-server.js`**: Stdio Model Context Protocol server exposing `wa_status`, `wa_send_message`, `wa_send_media`, `wa_read_logs`, and `wa_get_media` to `agy-cli`.
-- **`core/agy-runner.js`**: Wrapper around `child_process.spawn` for Worker `agy` invocations, supporting `AbortSignal`, execution timeouts, and prompt construction.
-- **`core/compactor.js`**: Dedicated Supervisor process that summarizes conversation history, updates `overview.md`, and handles crash rollbacks.
-- **`core/orchestrator.js`**: Master supervisor managing state machines, process lifecycles, and internal IPC bridges.
+| File | Responsibility |
+| :--- | :--- |
+| **`core/config.js`** | Centralized environment configuration: bot mode, JID/LID seeds, Gemini 4 Hydrogen defaults, Warm Pool flags, concurrency limits, `AGY_HISTORY_MODE`, and resolved workspace paths (`sandbox/runs/`, `sandbox/projects/`, `logs/bot-agy-sessions.json`). |
+| **`core/agy-runner.js`** | `WarmAgySession` + `WarmDispatcherPool` (persistent `stream-json` + pre-warmed Owner standby), 1-shot `stream-json` worker runner with `onProgress` callbacks, `--sandbox` isolation for non-owners, and bot-only `agy` session registry & flush helpers. |
+| **`core/wa-mcp-server.js`** | Stdio MCP server exposing 12 WhatsApp tools, forwarding `X-Turn-Id` / `X-Agy-Role` headers and enforcing `AGY_ALLOWED_CHAT_JID` chat boundaries for non-owners. |
+| **`core/orchestrator.js`** | Master process coordinating the Baileys child, Dual-Lane Concurrency (Fast Lane + 3-slot Heavy Worker Pool), Fast-Path heavy routing, Owner priority queue, live-edited status bubbles, built-in commands, localhost HTTP bridge, and compaction locks. |
+| **`core/compactor.js`** | Isolated offline Supervisor child process (`DISABLE_WA_MESSAGING=true`) updating `overview.md` within `OVERVIEW_MAX_CHARS` (2,000 chars) and performing optional crash rollback (`AUTO_ROLLBACK_ON_CRASH=true`). |
+| **`core/flush-agy.js`** | Standalone CLI utility (`npm run flush`) to flush all bot-owned `agy` sessions from `~/.gemini/antigravity-cli/{brain,conversations,annotations}` without touching personal `agy` chats. |
 
 ---
 
-## 2. Built-In Owner Control Commands
+## 2. Dual-Lane Concurrency & Live Thinking Feedback
 
-To provide instant operational management without invoking LLM reasoning, the orchestrator intercepts four built-in commands when sent by an authenticated owner (`isOwner: true`):
+1. **Fast Lane (Light Tasks & Triage):**
+   - Serialized per `chatJid`, parallel across distinct chats up to `MAX_CONCURRENT_FAST_TURNS` (default: 5).
+   - Uses `WarmDispatcherPool` for ~2s warm turn latency and logs per-turn telemetry (`warm`, `total`, `model`).
+   - Group anti-spam throttling applies per-user cooldown (`USER_COOLDOWN_MS`), queue capacity caps (`MAX_QUEUE_SIZE`), and stale TTL (`QUEUE_TTL_MS`) for non-owners.
+2. **Fast-Path Heavy Routing:**
+   - Prompts containing clear heavy indicators (`git clone`, GitHub/GitLab/YouTube/TikTok/Instagram/AniList URLs, creating `.docx`/`.pdf`/`.xlsx`/`.pptx`/makalah/laporan/scripts, repository/document audits, or downloads) route directly to the Heavy Worker Pool without a Tier 1 triage hop.
+3. **Heavy Worker Pool (`MAX_CONCURRENT_WORKERS = 3`):**
+   - Runs up to 3 isolated heavy workers concurrently in ephemeral `sandbox/runs/<taskId>` directories.
+   - Overflow tasks enter `heavyTaskQueue` with **Owner Priority** (Owner tasks insert ahead of Non-Owner tasks, FIFO within priority) and notify the user of their exact queue position (`#N`) plus how to cancel (`!cancel`).
+4. **Live-Edited Status Bubble (`ENABLE_LIVE_STATUS_BUBBLE=true`):**
+   - Heavy tasks send one status bubble and edit it in place (throttled by `STATUS_EDIT_THROTTLE_MS`, default 2,500ms) as `agy` emits `step_update` tool events, then replace it with the final summary or completion notice on exit.
 
-| Command | Action Performed | Response Received |
+---
+
+## 3. Built-In WhatsApp Commands
+
+Intercepted directly by `core/orchestrator.js` with zero LLM token usage:
+
+| Command | Access | Action |
 | :--- | :--- | :--- |
-| **`!status`** | Returns live telemetry: socket state, bot mode, orchestrator state, session turn count, queue length, and uptime. | Immediate text message sent directly via WhatsApp. |
-| **`!restart-wa`** | Sends a clean `shutdown` command to `whatsapp/index.js` and immediately re-forks a fresh Baileys process. | System notification confirming socket restart. |
-| **`!purge`** | Flags `pendingCompaction = true` and triggers a Supervisor compaction + Worker session reset as soon as current operations finish. | Confirmation that session purge and compaction are underway. |
-| **`!abort`** | Triggers `AbortController.abort()` on any currently active Worker `agy` run, killing the process immediately. | System alert confirming process termination. |
+| **`!status`** | Owner | Reports socket status, Dispatcher/Worker models, Warm Pool readiness, Fast/Heavy active slots, queue length, `AGY_HISTORY_MODE`, tracked bot sessions count, and uptime. |
+| **`!jobs`** | All Users | Displays all active Heavy Worker slots (sender, Owner badge, elapsed seconds, task snippet) and queued tasks. |
+| **`!cancel`** | All Users | Cancels the sender's own active or queued heavy task(s). Owner may pass `!cancel <taskId>` to cancel a specific job. |
+| **`!flush`** / **`!flush-agy`** / **`!flush-history`** | Owner | Disposes idle warm sessions, flushes all non-busy bot-owned `agy` sessions from `brain/`, `conversations/`, and `annotations/`, and re-warms standby. |
+| **`!flush force`** | Owner | Same as `!flush`, without immediately spawning a new warm standby (leaves 0 bot sessions on disk until next chat). |
+| **`!purge`** | Owner | Schedules Supervisor compaction for Owner sessions and resets Owner chat state once active tasks finish. |
+| **`!abort`** | Owner | Aborts all active heavy workers, clears the heavy queue, and aborts any active fast turn in the current chat. |
+| **`!restart-wa`** | Owner | Sends `shutdown` to `whatsapp/index.js` and forks a fresh Baileys child process after 2 seconds. |
 
 ---
 
-## 3. Two-Way Anti-Race Locking & Session Lifecycle
+## 4. Session Lifecycle & Compaction
 
-The orchestrator enforces two deterministic locking invariants:
-
-1. **Lock Invariant 1 (Worker Priority):**  
-   If the idle timeout fires (`IDLE_PURGE_MS`) or `MAX_SESSION_TURNS` is exceeded while the state is `BUSY`, the orchestrator flags `pendingCompaction = true`. It **never** interrupts an active turn. It waits for the Worker process to finish, transitions to `COMPACTING`, and spawns `core/compactor.js`.
-2. **Lock Invariant 2 (Compactor Isolation):**  
-   While in `COMPACTING`, all newly arriving messages (from owners or non-owners) are queued in the in-memory FIFO queue. The orchestrator will **never** spawn a Worker agent while `COMPACTING` is active. Once the compactor writes `overview.md` atomically and exits, Worker session memory is cleared (`turnCount = 0`, `sessionId = null`), state returns to `IDLE`, and the queue resumes.
+- **Per-Chat Isolation:** Each chat tracks its own turn count and idle timer (`IDLE_PURGE_MS`, default 10m). Non-owner chats reaching `MAX_SESSION_TURNS` (default 10) recycle only that chat's session without affecting other chats.
+- **Owner Compaction:** When an Owner session hits `MAX_SESSION_TURNS` or `!purge` is issued, `pendingCompaction` waits until all active fast turns and heavy workers drain, transitions to `COMPACTING` (blocking outbound WhatsApp routes with HTTP `403`), forks `core/compactor.js` with only Owner session logs, atomically updates `overview.md`, purges compacted Owner sessions, and resumes queued messages.
 
 ---
 
-## 4. Linux Container Deployment & Operations Runbook
+## 5. Linux / VPS Deployment Runbook
 
-This section details how to deploy and run `AgenticWhatsappBot` inside an existing Linux container provisioned on a host workstation (without nested Docker).
-
-### 4.1 Container Prerequisites
-Ensure the Linux container has the required runtimes installed:
+### 5.1 Prerequisites & Setup
 ```bash
-# Verify Node.js >= 20
-node -v
-
-# Verify Git
+node -v        # >= 20.0.0
 git --version
-
-# Verify Antigravity CLI (agy) is available
+ffmpeg -version
 agy --version
+agy models     # Verify available Gemini 4 Hydrogen slugs
 ```
 
-### 4.2 Code Checkout & Dependency Installation
 ```bash
-# Clone or pull repository
-git clone <repository-url> /opt/AgenticWhatsappBot
-cd /opt/AgenticWhatsappBot
-
-# Install production dependencies
+cd /root/AgenticWhatsappBot
 npm install
-
-# Validate all files
 npm run check
-```
-
-### 4.3 Environment Configuration (`.env`)
-Create `.env` based on `.env.example`:
-```bash
 cp .env.example .env
-nano .env
-```
-Key configuration values:
-```env
-BOT_MODE=self
-OWNER_JIDS=628xxxxxxxxxx@s.whatsapp.net
-TRIGGER_PREFIX=!agent
-ALLOW_MENTION_TRIGGER=true
-ALLOW_OWNER_DM_DIRECT=true
-AGY_BIN=agy
-INTERNAL_BRIDGE_PORT=39173
 ```
 
-### 4.4 Antigravity MCP Setup in Container
-Ensure the Antigravity CLI discovers the WhatsApp MCP server:
+Mirror MCP configuration if your Linux `agy` installation reads global config:
 ```bash
-# If your container agy installation reads from ~/.gemini/config/mcp_config.json:
 mkdir -p ~/.gemini/config
 cp .agents/mcp_config.json ~/.gemini/config/mcp_config.json
 ```
 
-### 4.5 First-Time WhatsApp Pairing Code Authentication
-Before launching the automated orchestrator service, run the Baileys client standalone once with `PAIRING_PHONE_NUMBER` configured in `.env` to receive a pairing code:
+### 5.2 First-Time Pairing Code Authentication
 ```bash
-# Run standalone pairing mode
 node whatsapp/index.js
 ```
-1. Enter the formatted Pairing Code in your WhatsApp mobile app (**Linked Devices > Link a Device > Link with phone number**).
-2. Wait until the console logs: `[whatsapp/index] Socket connected successfully`.
-3. Press `Ctrl + C` to stop the standalone process. Session credentials are now saved in `auth_info/`.
+Link via **WhatsApp > Linked Devices > Link with phone number**, wait for `Socket connected successfully`, then stop with `Ctrl+C`.
 
-### 4.6 Production 24/7 Execution via PM2
-Run the orchestrator using a process manager.  
-> **CRITICAL NOTE ON EXIT CODE 42:**  
-> Use `--no-autorestart` or a wrapper script so that if WhatsApp credentials are revoked (Exit Code `42`), PM2 does not enter an infinite restart loop!
+### 5.3 Running 24/7 with PM2
+Use `--no-autorestart` so Exit Code `42` (`DisconnectReason.loggedOut`) halts cleanly instead of causing an authentication retry loop:
 
 ```bash
-# Install PM2 globally if not present
-npm install -g pm2
-
-# Start orchestrator with PM2
 pm2 start core/orchestrator.js --name agentic-wa-bot --no-autorestart
-
-# Save PM2 process list
 pm2 save
 ```
 
-### 4.7 Maintenance & Recovery
-- **Inspect Live Logs:** `pm2 logs agentic-wa-bot` or view `logs/messages.jsonl`.
-- **Force Session Reset:** Send `!purge` to the bot on WhatsApp.
-- **Re-Pairing if Logged Out:** If exit code 42 occurs, clear `auth_info/` contents (keeping `.gitkeep`), run `node whatsapp/index.js` to link via Pairing Code, then restart PM2.
+Reloading after `.env` or code updates:
+```bash
+pm2 restart agentic-wa-bot --update-env
+```
+
+### 5.4 Routine Operations
+- **Live logs:** `pm2 logs agentic-wa-bot` or `logs/messages.jsonl`
+- **Manual `agy` history cleanup:** `npm run flush` (or `!flush` / `!flush force` on WhatsApp)
+- **Syntax verification:** `npm run check`
+- **Re-pairing after logout (Exit Code `42`):** Clear `auth_info/` files (keep `.gitkeep`), run `node whatsapp/index.js`, then start PM2 again.

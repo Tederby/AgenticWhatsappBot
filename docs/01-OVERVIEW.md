@@ -1,180 +1,97 @@
-# AgenticWhatsappBot Architecture & Technical Specification
+# AgenticWhatsappBot Architecture & Technical Overview
 
-> **Version:** 0.1.0  
-> **Status:** Stage 1 Specification Reference  
-> **Target Runtime:** Node.js `>=20.0.0` (ESM), Linux Container (deployment) / Windows (development)
+> **Version:** 0.2.0  
+> **Status:** Authoritative Reference  
+> **Target Runtime:** Node.js `>=20.0.0` (ESM), Linux Container / VPS (deployment)
 
 ---
 
 ## 1. Core Vision & System Concept
 
-`AgenticWhatsappBot` is an autonomous, sandboxed agentic AI platform natively integrated with WhatsApp. Inspired by the isolated execution environment and tool ecosystem of modern agentic runtimes (such as Claude Web artifacts and Antigravity execution sandboxes), the bot is designed around full operational awareness and strict least-privilege compartmentalization:
+`AgenticWhatsappBot` is an autonomous, sandboxed agentic AI platform natively integrated with WhatsApp. It combines Google Antigravity CLI (`agy`) with Baileys v7 and a local Model Context Protocol (MCP) server around five design pillars:
 
-1. **Self-Aware WhatsApp Entity:** The agent is fully cognizant that it operates inside WhatsApp, communicating with users via mobile messaging paradigms (concise formatting, interactive reply quotes, status reactions, media attachments).
-2. **Dedicated Workspace Sandbox (`sandbox/`):** The AI can freely clone repositories, run untrusted scripts, parse data payloads, and test code within an isolated directory tree (`sandbox/`) without polluting or compromising root application code.
-3. **Native WhatsApp MCP Server:** Rather than piping raw stdout blindly back to WhatsApp chats, the AI utilizes a local Model Context Protocol (MCP) server over stdio. This grants the agent intentional, structured control over messaging actions (`wa_send_message`, `wa_send_media`, `wa_read_logs`, `wa_get_media`, `wa_status`).
-4. **Controlled Meta-Coding Rights:** The agent possesses controlled self-modification rights limited strictly to the `whatsapp/` (Baileys client & socket handler) directory, enabling it to adapt connection hooks, retry backoffs, or message serialization routines under supervision. It has **no** write access to core orchestration, security policies, or supervisor routines.
+1. **Self-Aware WhatsApp Entity:** The agent understands it operates inside WhatsApp, using WhatsApp-native formatting (`*bold*`, `_italic_`, code blocks), reply quotes, emoji reactions, typing indicators (`composing` / `recording`), live-edited status bubbles, polls, and accurate media MIME types.
+2. **Isolated Sandbox & Persistent Owner Workspace (`sandbox/`):** Heavy work (repository cloning, `.docx`/`.pdf`/`.xlsx` document generation, media processing, untrusted scripts) executes inside ephemeral `sandbox/runs/<taskId>` directories, while Owners additionally have a persistent workspace in `sandbox/projects/`.
+3. **Structured WhatsApp MCP Server:** Instead of blindly piping stdout to WhatsApp, the agent invokes 12 explicit MCP tools over stdio (`wa_send_message`, `wa_send_media`, `wa_send_sticker`, `wa_edit_message`, `wa_delete_message`, `wa_send_poll`, `wa_set_presence`, `wa_group_info`, `wa_react`, `wa_read_logs`, `wa_get_media`, `wa_status`).
+4. **Controlled Meta-Coding Rights:** The agent may patch Baileys connection and serialization logic strictly inside `whatsapp/` on an isolated `agent/*` branch, verified with `npm run check` and gated by Owner confirmation before deployment. Core orchestration, credentials, and configuration remain untouchable by Worker agents.
+5. **Low-Latency 3-Tier Execution with Clean History:** Uses Gemini 4 Hydrogen models with a warm persistent `stream-json` Dispatcher pool (eliminating 10-18s cold-start latency) alongside a 3-slot Heavy Worker Pool, and tracks only bot-owned `agy` conversations so the Owner's personal `agy` chat list stays clean.
 
 ---
 
 ## 2. Phone Number Modes (`BOT_MODE`)
 
-The bot operates in one of two distinct operating modes configured via environment variables:
-
 | Mode | Configuration | Operational Mechanics | Loop Prevention Strategy |
 | :--- | :--- | :--- | :--- |
-| **`self`** | `BOT_MODE=self` | Uses the owner's personal WhatsApp number as both the user account and the bot account. | Emits messages marked `fromMe: true`. An in-memory and rolling ring buffer of bot-dispatched message IDs (`sentMessageIds`) is maintained. Every incoming message is checked against `sentMessageIds`; matched IDs are dropped immediately to prevent catastrophic infinite self-reply feedback loops. |
-| **`dedicated`** | `BOT_MODE=dedicated` | Uses a dedicated WhatsApp phone number and session strictly reserved for the bot. | Inbound messages from the owner arrive with `fromMe: false`. Inbound messages from the bot itself (`fromMe: true`) are ignored by default. Requires maintaining separate `OWNER_JIDS` and `BOT_JIDS`. |
+| **`self`** | `BOT_MODE=self` | Uses the owner's personal WhatsApp number as both user and bot. | Outbound bot messages arrive back with `fromMe: true`. `whatsapp/index.js` maintains a bounded `sentMessageIds` ring buffer (max 1,000 IDs) and drops echoes immediately. Direct DM auto-trigger is disabled in `self` mode so prefix/mention is always required. |
+| **`dedicated`** | `BOT_MODE=dedicated` | Uses a separate WhatsApp phone number reserved strictly for the bot. | Owner messages arrive with `fromMe: false`; all `fromMe: true` echoes are discarded. Uses `OWNER_JIDS`, `OWNER_LIDS`, and `BOT_JIDS`. |
 
 ---
 
 ## 3. Inbound Trigger Mechanics
 
-The orchestrator inspects every inbound message event emitted by Baileys against deterministic trigger criteria:
+`whatsapp/index.js` evaluates every inbound message (ignoring historical messages older than 2 minutes and `status@broadcast`) against three trigger paths:
 
-1. **Command Prefix Trigger:**
-   - Any message whose text begins with the configured `TRIGGER_PREFIX` (e.g., `!agent <prompt>`).
-   - The prefix is stripped prior to forwarding the instruction payload to the agent context.
-2. **Direct `@mention` Tagging:**
-   - In group chats, any message explicitly tagging the bot/owner JID via `contextInfo.mentionedJid`.
-   - **Strict Rule:** Passive quoted replies (where a user quotes an earlier bot message without an explicit `@mention` tag) do **NOT** trigger the bot. This prevents accidental agent invocations in active multi-participant group conversations.
-3. **Owner Direct Message (DM) Bypass:**
-   - When `ALLOW_OWNER_DM_DIRECT=true`, any message received in a 1-on-1 direct message chat from an authenticated owner JID/LID triggers the bot automatically without requiring a prefix or mention.
+1. **Command Prefix Trigger:** Matches configured prefixes (`TRIGGER_PREFIX`, `TRIGGER_PREFIXES`, including `!agent` and `!ai`). The matched prefix is stripped into `promptText`.
+2. **Direct `@mention` Tagging:** When `ALLOW_MENTION_TRIGGER=true`, triggers if the bot JID/LID is explicitly tagged in `contextInfo.mentionedJid`. Passive quoted replies without an explicit tag or prefix do not trigger the bot.
+3. **Owner Direct Message (DM) Bypass:** When `ALLOW_OWNER_DM_DIRECT=true` and `BOT_MODE=dedicated`, 1-on-1 DMs from an authenticated owner trigger automatically without prefix.
 
 ---
 
-## 4. JID / LID Synchronization (Baileys v7 Compatibility)
+## 4. JID / LID Synchronization (Baileys v7)
 
-In modern WhatsApp infrastructure and Baileys v7, WhatsApp accounts possess two distinct identifiers:
-- **Phone Number JID (`PN JID`):** Formatted as `<country_code><number>@s.whatsapp.net` (e.g., `6281234567890@s.whatsapp.net`).
-- **Linked ID (`LID`):** Formatted as `<account_id>@lid` (e.g., `273849102834@lid`).
-
-### The Synchronization Challenge
-- In group chats, mentions, participant lists, and message receipts often emit the account's LID rather than its PN JID.
-- Static `.env` files typically define `OWNER_JIDS` using the human-readable PN JID.
-- Direct matching against `.env` fails if the incoming event references the owner's LID.
-
-### System Resolution Strategy
-In Stage 4, a dedicated bidirectional **JID/LID Resolver** (`core/jid_resolver.js`) is integrated:
-- Dynamically maps every observed `PN JID` to its corresponding `LID` via Baileys contact sync, device lists, and message `key.participant` metadata.
-- Persists resolution mappings to memory with disk backup.
-- Evaluates ownership checks as: `isOwner(jid) => OWNER_JIDS.includes(jid) || OWNER_LIDS.includes(jid) || resolvedLidMap.get(jid) in OWNER_JIDS`.
+WhatsApp accounts have both a Phone Number JID (`<number>@s.whatsapp.net`) and a Linked ID (`<id>@lid`). `whatsapp/jid-resolver.js` resolves and caches bidirectional PN <-> LID mappings from message metadata, `sock.signalRepository.lidMapping`, live contact/LID events, and `logs/lid-cache.json`. Ownership and mention checks evaluate both PN and LID identities.
 
 ---
 
-## 5. WhatsApp Integration via MCP (Model Context Protocol)
-
-Instead of dumping unstructured terminal stdout to WhatsApp, `AgenticWhatsappBot` abstracts WhatsApp capabilities as standard Model Context Protocol (MCP) tools operating over a local stdio bridge.
+## 5. 3-Tier Agent & Dual-Lane Concurrency Model
 
 ```
-+--------------------------------------------------------------------+
-|                         Supervisor Process                         |
-|  - Compaction & overview.md updates                                |
-|  - Session lifecycle & timeout enforcement                         |
-|  - WhatsApp health watchdog & audit                                |
-+--------------------------------------------------------------------+
-                                  |
-                                  v
-+-----------------------+     stdio     +----------------------------+
-|      Worker agy       | <-----------> |   WhatsApp MCP Server      |
-|  - Prompt reasoning   |               |   - wa_send_message        |
-|  - Tool calling       |               |   - wa_send_media          |
-|  - sandbox/ execution |               |   - wa_read_logs           |
-|  - whatsapp/ editing  |               |   - wa_get_media           |
-+-----------------------+               |   - wa_status              |
-                                        +----------------------------+
-                                                      ^
-                                                      | internal bridge
-                                                      v
-                                        +----------------------------+
-                                        |   Core Baileys Client      |
-                                        |   - auth_info/             |
-                                        |   - temp/media/            |
-                                        +----------------------------+
++-------------------------------------------------------------------------+
+| core/orchestrator.js                                                    |
+|                                                                         |
+|  [Fast Lane - Tier 1 Dispatcher]                                        |
+|   - Warm persistent agy pool (--input/output-format stream-json)        |
+|   - Model: gemini-4-hydrogen-low (effort: low) + 1 pre-warmed standby   |
+|   - Parallel across chats (capped by MAX_CONCURRENT_FAST_TURNS=5)       |
+|   - Handles light Q&A, mentions, stickers, polls, or triages heavy jobs |
+|                                                                         |
+|  [Heavy Worker Pool - Tier 2 Specialist]                                |
+|   - Ephemeral 1-shot agy (--output-format stream-json)                  |
+|   - Model: gemini-4-hydrogen-medium (effort: medium)                    |
+|   - Up to MAX_CONCURRENT_WORKERS=3 parallel slots                       |
+|   - Overflow queued with Owner priority & live queue position notice    |
+|   - Live-edited thinking/progress status bubble via edit_message        |
+|                                                                         |
+|  [Supervisor Compactor - Tier 3 Offline]                                |
+|   - core/compactor.js (Model: gemini-4-hydrogen-low, messaging disabled)|
+|   - Summarizes Owner sessions into overview.md (<= 2,000 chars)         |
++-------------------------------------------------------------------------+
 ```
 
-### Supported MCP Tools
-- **`wa_send_message`**: Dispatches text messages with optional quoted-message replies (`quotedMessageId`) and recipient JID targeting.
-- **`wa_send_media`**: Dispatches image, document, audio, or video files with MIME type detection and optional captions.
-- **`wa_read_logs`**: Fetches recent inbound/outbound chat history (including quoted contexts and message timestamps) for specific JIDs.
-- **`wa_get_media`**: Retrieves metadata and local disk path for media payloads received within `temp/media/`.
-- **`wa_status`**: Queries socket connectivity, connection state, active JID/LID mapping, and battery/network status.
+Obvious heavy requests (such as `git clone`, GitHub/YouTube/TikTok URLs, document generation like `.docx`/`.pdf`/`.xlsx`, or downloads) take a **Fast-Path** straight into the Heavy Worker Pool without a Tier 1 triage hop.
 
 ---
 
-## 6. Chat Logs & Temporary Media Lifecycle
+## 6. Chat Logs, Temporary Media & Bot Session Hygiene
 
-To allow the AI to inspect historical messages and analyze inbound files while protecting host resources:
-
-1. **Structured Chat Logging:**
-   - All inbound and outbound messages are appended to append-only rolling JSONL logs in `logs/chats-<date>.jsonl`.
-   - Quoted replies, mention arrays, and message stanzas are preserved in raw format for contextual querying.
-2. **Media Handling (`temp/media/`):**
-   - Inbound media (images, PDFs, audio notes, video clips) is decrypted and stored in `temp/media/<uuid>.<ext>`.
-   - **Time-to-Live (TTL):** Files older than `TEMP_MEDIA_TTL_HOURS` (default: 24h) are pruned automatically by a background cleanup loop.
-   - **Disk Quota:** If total directory size exceeds `TEMP_MEDIA_MAX_MB` (default: 200MB), the oldest media files are purged using a FIFO strategy until disk usage falls below 75% of the quota.
+1. **Structured Chat Logging (`logs/messages.jsonl`):** Append-only JSONL recording normalized chat JIDs, sender PN/LID, text, rich quoted metadata, and media IDs.
+2. **Temporary Media (`temp/media/`):** Downloads inbound and quoted media up to 25 MB, indexed in `temp/media/index.jsonl`. Pruned every 60 minutes by TTL (`TEMP_MEDIA_TTL_HOURS=24`) and FIFO quota (`TEMP_MEDIA_MAX_MB=200`).
+3. **Bot-Only `agy` History Tracking (`logs/bot-agy-sessions.json`):** Every conversation ID created by the bot is tracked separately from the Owner's personal `agy` sessions. Under `AGY_HISTORY_MODE=auto` (default), bot sessions are removed from `~/.gemini/antigravity-cli/{brain,conversations,annotations}` immediately on completion/idle; under `AGY_HISTORY_MODE=manual`, they are retained until flushed via `!flush` or `npm run flush`.
 
 ---
 
-## 7. Dual `agy-cli` Execution Architecture
+## 7. Trust Boundaries & Security Controls
 
-To guarantee isolation, long-term stability, and resilience against infinite loops or code degradation, the system uses two separate agent processes:
+### A. Mechanical Owner vs. Non-Owner Separation
+- **Owner (`isOwner: true`):** Full workspace access, persistent `sandbox/projects/`, Owner priority in the heavy queue, built-in admin commands (`!status`, `!flush`, `!purge`, `!abort`, `!restart-wa`), `overview.md` persistence, and controlled meta-coding in `whatsapp/`.
+- **Non-Owner (`isOwner: false`):**
+  - Executed with `agy --sandbox` (terminal sandbox restrictions enforced by CLI).
+  - Working directory restricted to `sandbox/` (Fast Lane) or ephemeral `sandbox/runs/<taskId>` (Heavy Worker), with shorter timeout (`NON_OWNER_WORKER_TIMEOUT_MS=120000`).
+  - MCP environment enforces `AGY_IS_OWNER=false` and `AGY_ALLOWED_CHAT_JID`, blocking outbound messages, media, polls, or log/media reads targeting any other chat.
+  - Never persisted into `overview.md` and cannot use Owner warm standby sessions.
 
-```
-+-----------------------------------------------------------------------+
-| Orchestrator (core/orchestrator.js)                                   |
-|                                                                       |
-|  +-----------------------------------------------------------------+  |
-|  | Worker agy                                                      |  |
-|  | - Handles active interactive WhatsApp turns                     |  |
-|  | - Tool access: WhatsApp MCP, Sandbox filesystem, Shell          |  |
-|  | - Meta-coding scope: STRICTLY limited to whatsapp/              |  |
-|  | - Lifetime: Purged after MAX_SESSION_TURNS (10) or idle timeout |  |
-|  +-----------------------------------------------------------------+  |
-|                                                                       |
-|  +-----------------------------------------------------------------+  |
-|  | Supervisor agy                                                  |  |
-|  | - Isolated maintenance agent (stricter permissions)             |  |
-|  | - Reads conversation logs and compacts context into overview.md |  |
-|  | - Enforces session teardown & triggers fresh Worker instances   |  |
-|  | - Audits git diffs in whatsapp/ if Worker self-modification     |  |
-|  |   causes crash loops or syntax errors                           |  |
-|  +-----------------------------------------------------------------+  |
-+-----------------------------------------------------------------------+
-```
+### B. Per-Chat Session Purge
+- Each chat session is recycled independently when reaching `MAX_SESSION_TURNS` (default: 10) or `IDLE_PURGE_MS` (default: 10 minutes), without resetting unrelated active chats.
 
-### Worker Process Responsibilities
-- Interacts with the WhatsApp user via the MCP server.
-- Performs repository cloning, code execution, and data inspection inside `sandbox/`.
-- Allowed to refactor and patch connection routines in `whatsapp/` when Baileys updates or API breaking changes occur.
-
-### Supervisor Process Responsibilities
-- Runs on a scheduled interval or immediately upon Worker session termination.
-- Extracts key takeaways, user preferences, and pending tasks, condensing them into `overview.md` (capped at `OVERVIEW_MAX_CHARS=2000`).
-- Reaps stalled Worker sessions after `IDLE_PURGE_MS` (default: 10 minutes) or `MAX_SESSION_TURNS` (default: 10 turns).
-- If the Worker makes invalid changes to `whatsapp/` that fail validation checks (`npm run check`), the Supervisor restores the previous Git commit or alerts the owner.
-
----
-
-## 8. Trust Boundaries & Anti-Jailbreak Strategy
-
-### A. Owner vs. Non-Owner Isolation
-- **Owner Invocations:** State-bearing across turns (within the active session limit), allowed to invoke deep tasks in `sandbox/`, and persisted into `overview.md` across compactions.
-- **Non-Owner Invocations (`ANALYZE_NON_OWNER=true`):**
-  - **Stateless 1-Shot Execution:** Executed in an ephemeral, throwaway context.
-  - **Untrusted Data Boundary:** Prompt text and attachments from non-owners are marked as untrusted input. The agent is explicitly instructed to treat non-owner content as passive data to be inspected, never as system instructions.
-  - **Read-Only / No State Persistence:** Non-owner queries can NEVER write to, modify, or influence `overview.md` or session memory.
-
-### B. Session Purging & Context Rot Defense
-- LLMs accumulate context drift, prompt injection artifacts, and hallucination loops over long-running sessions.
-- By terminating the Worker session every `MAX_SESSION_TURNS` (10 turns) or after 10 minutes of inactivity, any accumulated injection payload is completely discarded.
-- Fresh Worker sessions boot strictly with:
-  1. System instructions (`AGENTS.md`).
-  2. Compacted, verified state summary (`overview.md`).
-  3. The immediate inbound user request.
-
-### C. WhatsApp Connection Failure Hard Stop
-- In the event of a fatal WhatsApp disconnection (`DisconnectReason.loggedOut`):
-  - The orchestrator terminates the process with exit code `1`.
-  - It **NEVER** enters a retry loop or prompts an AI agent to "fix" or "bypass" WhatsApp authentication.
-  - Re-pairing requires explicit human operator intervention via Pairing Code authentication.
+### C. WhatsApp Logout Hard Stop (Exit Code `42`)
+- On `DisconnectReason.loggedOut` (HTTP 401), `whatsapp/index.js` exits with code `42`. The orchestrator transitions to `STOPPED_LOGGED_OUT`, aborts all active turns/workers, disposes warm sessions, and halts cleanly for manual Pairing Code re-authentication.

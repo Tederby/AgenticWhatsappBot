@@ -1,333 +1,217 @@
 # AgenticWhatsappBot System Architecture & Process Specification
 
-> **Status:** Stage 2 Specification Reference  
-> **Applicability:** `core/orchestrator.js`, `whatsapp/index.js`, `core/wa-mcp-server.js`, Worker `agy`, Supervisor `agy`
+> **Status:** Authoritative Reference  
+> **Applicability:** `core/orchestrator.js`, `core/agy-runner.js`, `core/wa-mcp-server.js`, `core/compactor.js`, `core/flush-agy.js`, `whatsapp/index.js`
 
 ---
 
 ## 1. Directory Tree & Access Control Matrix
 
-To prevent unauthorized self-modification, runtime instability, and context corruption, the system enforces a strict least-privilege access matrix across all three operational actors:
-1. **Core Runtime / Orchestrator:** The host Node.js environment managing processes and sockets.
-2. **Worker `agy`:** The interactive agent handling WhatsApp prompts, payload analysis, and controlled meta-coding.
-3. **Supervisor `agy`:** The isolated maintenance agent responsible for `overview.md` compaction, session purging, and recovery audits.
-
-| Path / Artifact | Worker `agy` Permissions | Supervisor `agy` Permissions | Core Runtime Permissions | Purpose & Constraints |
-| :--- | :--- | :--- | :--- | :--- |
-| **`core/`** | **UNTOUCHABLE** (Denied / Read-Only) | Read-Only | Read / Execute | Contains process orchestrator, bridge, runner, compactor, and MCP server. AI modification is strictly prohibited. |
-| **`auth_info/`** | **DENIED** (No Access) | **DENIED** (No Access) | Read / Write (`whatsapp/` child only) | Multi-device Baileys session keys and WhatsApp credentials. Never exposed to any AI process. |
-| **`.env`** | **DENIED** (No Access) | **DENIED** (No Access) | Read-Only | Secrets, API keys, phone numbers, and configuration flags. |
-| **`AGENTS.md`** | Read-Only | Read-Only | Read-Only | Root AI constitution. Immutable by agents. |
-| **`.agents/`** | Read-Only | Read-Only | Read-Only | Antigravity rules and skills definitions. |
-| **`docs/`** | Read-Only | Read-Only | Read-Only | Authoritative technical reference. |
-| **`overview.md`** | **Read-Only** | **Read / Write** | Read-Only | Living system context. Capped at 2,000 characters. WRITABLE ONLY by Supervisor `agy` (`core/compactor.js`). |
-| **`whatsapp/`** | **MUTABLE** (Controlled Meta-Coding) | Read-Only (Audit) | Read / Execute | Baileys connection handler, socket hooks, and message formatters. Edits require syntax check & owner sign-off. |
-| **`sandbox/`** | **FULL Read / Write / Execute** | Read / Clean | Read / Clean | Isolated workspace for cloning repos, running tests, analyzing payloads, and generating scratch files. |
-| **`temp/media/`** | Read-Only (via MCP tools) | Denied | Read / Write / Delete | Decrypted incoming WhatsApp media. Pruned automatically by TTL (24h) and quota (200MB) monitor. |
-| **`logs/`** | Read-Only (via MCP tools) | Read-Only | Append-Only | Structured JSONL chat records and application logs. |
+| Path / Artifact | Worker `agy` (Owner) | Worker `agy` (Non-Owner) | Supervisor `agy` | Core Runtime | Purpose & Constraints |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`core/`** | Denied / Read-Only | Denied | Read-Only | Read / Execute | Master orchestrator, warm runner, MCP server, compactor, config, CLI flush. |
+| **`auth_info/`** | Denied | Denied | Denied | Read / Write (`whatsapp/` only) | Baileys multi-device credentials. Never exposed to AI. |
+| **`.env`** | Denied | Denied | Denied | Read-Only | Runtime secrets, JIDs, models, and feature flags. |
+| **`AGENTS.md` / `.agents/`** | Read-Only | Read-Only | Read-Only | Read-Only | Agent rules, skills, and MCP configuration. |
+| **`docs/`** | Read-Only | Read-Only | Read-Only | Read-Only | Authoritative engineering specifications. |
+| **`overview.md`** | Read-Only | Denied | Read / Write | Read-Only | Living Owner context summary (capped at 2,000 chars). |
+| **`whatsapp/`** | Mutable (Controlled) | Denied | Read-Only | Read / Execute | Baileys socket child, JID/LID resolver, MIME/media helpers. Requires `agent/*` branch + `npm run check`. |
+| **`sandbox/runs/<taskId>`** | Full R/W/X | Full R/W/X (`--sandbox`) | Read / Clean | Create / Clean | Ephemeral per-task working directory deleted on task completion. |
+| **`sandbox/projects/`** | Full R/W/X | Denied | Read-Only | Create | Persistent workspace reserved for Owner multi-session projects. |
+| **`temp/media/`** | Read-Only (via MCP) | Chat-Scoped MCP Only | Denied | R/W/Delete | Inbound and quoted media storage (24h TTL / 200 MB quota). |
+| **`logs/`** | Read-Only (via MCP) | Chat-Scoped MCP Only | Read-Only | R/W | `messages.jsonl`, `lid-cache.json`, and `bot-agy-sessions.json`. |
 
 ---
 
 ## 2. Process Topology & Communication Architecture
 
-The system executes as a multi-process supervisor hierarchy coordinated by `core/orchestrator.js`.
-
 ```
-                               +-------------------------------------+
-                               |         Host / Container OS         |
-                               +-------------------------------------+
-                                                  |
-                                                  v
 +---------------------------------------------------------------------------------------------------+
 | core/orchestrator.js (Master Parent Process)                                                      |
 |                                                                                                   |
-|  - State Machine & Anti-Race Lock Manager (IDLE, BUSY, COMPACTING, STOPPED_LOGGED_OUT)            |
-|  - In-Memory FIFO Incoming Message Queue                                                          |
-|  - Internal Localhost Bridge Server (127.0.0.1:${INTERNAL_BRIDGE_PORT})                            |
+|  - Operational State: RUNNING | COMPACTING | STOPPED_LOGGED_OUT                                   |
+|  - Dual-Lane Concurrency:                                                                         |
+|      1. Fast Lane: Per-chat FIFO, parallel across chats (max MAX_CONCURRENT_FAST_TURNS=5)         |
+|      2. Heavy Pool: MAX_CONCURRENT_WORKERS=3 parallel slots + Owner-priority FIFO queue           |
+|  - Per-Turn Outbound Tracking: outboundByTurnId (X-Turn-Id) + lastDispatcherOutboundPerChat       |
+|  - Internal Localhost HTTP Bridge: 127.0.0.1:${INTERNAL_BRIDGE_PORT} (default 39173)              |
 |                                                                                                   |
-|      +---------------------------------+             +--------------------------------------+     |
-|      | whatsapp/index.js (Child Fork)  |             | core/compactor.js (Supervisor Child) |     |
-|      |                                 |             |                                      |     |
-|      | - Baileys v7 socket connection  |             | - Spawned on turn limit or timeout   |     |
-|      | - Multi-device credentials auth |             | - Compaction & overview.md updates   |     |
-|      | - JID/LID address resolution    |             | - Session teardown & fresh boot prep |     |
-|      | - Anti-self-loop message filter |             | - whatsapp/ syntax audit & recovery  |     |
-|      +---------------------------------+             +--------------------------------------+     |
-|               ^                 ^                                                                 |
-|               | Node.js IPC     | TCP Loopback                                                    |
-|               v                 v                                                                 |
-|      +---------------------------------------------------------+                                  |
-|      | core/wa-mcp-server.js (Local stdio MCP Server)          |                                  |
-|      | - Invoked by Worker agy via agy-cli config              |                                  |
-|      | - Exposes: wa_send_message, wa_send_media, wa_read_logs |                                  |
-|      |            wa_get_media, wa_status                      |                                  |
-|      +---------------------------------------------------------+                                  |
-|                                 ^                                                                 |
-|                                 | stdio (JSON-RPC)                                                |
-|                                 v                                                                 |
-|      +---------------------------------------------------------+                                  |
-|      | Worker agy Process (core/agy-runner.js)                  |                                  |
-|      | - Processes active prompt with tools                    |                                  |
-|      | - Operates in sandbox/ & edits whatsapp/                |                                  |
-|      +---------------------------------------------------------+                                  |
+|   +-----------------------------------+       +-----------------------------------------------+   |
+|   | whatsapp/index.js (Forked Child)  |       | core/agy-runner.js                            |   |
+|   | - Baileys v7 socket & auth_info/  |       | - WarmDispatcherPool (persistent stream-json) |   |
+|   | - JID/LID resolver + lid-cache    |       |   + 1 pre-warmed Owner standby                |   |
+|   | - Accurate MIME & quoted media    |       | - 1-shot Heavy Workers (stream-json progress) |   |
+|   | - Ref-counted presence heartbeat  |       | - Bot session registry (bot-agy-sessions.json)|   |
+|   | - Edit/delete/poll/sticker/react  |       +-----------------------------------------------+   |
+|   +-----------------------------------+                       ^                                   |
+|            ^                    ^                             | stdio (JSON-RPC)                  |
+|            | Node.js IPC        | Loopback HTTP               v                                   |
+|            |                    |             +-----------------------------------------------+   |
+|            |                    +-----------> | core/wa-mcp-server.js (stdio MCP Server)      |   |
+|            |                                  | - 12 WhatsApp tools                           |   |
+|            |                                  | - Sends X-Turn-Id & X-Agy-Role headers        |   |
+|            |                                  | - Enforces AGY_ALLOWED_CHAT_JID for non-owner |   |
+|            |                                  +-----------------------------------------------+   |
+|            |                                                                                      |
+|   +-----------------------------------+                                                           |
+|   | core/compactor.js (Forked Child)  |  (Spawned only when Fast Lane & Heavy Pool are drained)   |
+|   | - Updates overview.md (<=2000 ch) |                                                           |
+|   | - Emergency whatsapp/ rollback    |                                                           |
+|   +-----------------------------------+                                                           |
 +---------------------------------------------------------------------------------------------------+
 ```
 
-### 2.1 Parent-Child IPC Contract (`orchestrator.js` <-> `whatsapp/index.js`)
+---
 
-Communication between the orchestrator parent and the Baileys child occurs via standard Node.js `process.send()` over the IPC channel.
+## 3. Parent-Child IPC Contract (`orchestrator.js` <-> `whatsapp/index.js`)
 
-#### A. Child -> Parent Messages
+### 3.1 Child -> Parent Messages
+
 ```typescript
-// Connection Status Notification
+// 1. Socket Connection Status
 {
   type: "status",
   payload: {
     status: "connecting" | "connected" | "disconnected" | "logged_out",
-    details?: string
+    botMode?: "self" | "dedicated",
+    botJid?: string | null,
+    botLid?: string | null,
+    reason?: string,
+    statusCode?: number
   }
 }
 
-// Inbound WhatsApp Message Event
+// 2. Pairing Code Event (during initial linking)
+{
+  type: "pairing_code",
+  payload: { code: string, phoneNumber: string }
+}
+
+// 3. Inbound WhatsApp Message
 {
   type: "incoming_message",
   payload: {
-    id: string,                   // WhatsApp Message ID (wamid)
-    remoteJid: string,            // Chat JID (e.g., 6281234567890@s.whatsapp.net or 120363xxx@g.us)
-    remoteJidAlt?: string,         // Alternate LID if mapped
-    senderJid: string,            // Participant PN JID
-    senderLid?: string,           // Participant LID
-    isOwner: boolean,             // Authenticated owner flag (evaluated via JID/LID resolver)
-    isGroup: boolean,             // Group chat indicator
-    isMentioned: boolean,         // Whether bot was explicitly tagged in contextInfo.mentionedJid
-    triggerMatched: boolean,      // Whether prefix (!agent) or owner DM trigger matched
-    text: string,                 // Cleaned text payload (trigger prefix stripped)
-    quotedMessage?: {             // Quoted context if present
+    id: string,
+    key: object,
+    remoteJid: string,
+    remoteJidAlt?: string | null,
+    chatResolved: { raw: string, normalized: string, pn: string | null, lid: string | null },
+    senderJid: string,
+    senderLid?: string | null,
+    senderName?: string | null,
+    isOwner: boolean,
+    isGroup: boolean,
+    isMentioned: boolean,
+    triggerMatched: boolean,
+    triggerType: "prefix" | "mention" | "owner_dm" | "none",
+    text: string,
+    promptText: string,
+    quoted?: {
       id: string,
-      senderJid: string,
-      text: string
-    },
-    mediaInfo?: {                 // Inbound attachment metadata if downloaded
-      mediaType: "image" | "video" | "audio" | "document",
+      senderJid: string | null,
+      text: string,
+      mediaType: string | null,
+      mimetype: string | null,
+      fileName: string | null,
+      hasMedia: boolean,
+      mediaInfo?: object
+    } | null,
+    mediaInfo?: {
+      mediaId: string,
+      mediaType: string,
       mimetype: string,
-      fileName?: string,
-      localFilePath: string,      // Path inside temp/media/
-      fileSizeBytes: number
-    },
-    timestamp: number             // Epoch millisecond timestamp
+      fileName: string,
+      filePath: string,
+      sizeBytes: number,
+      isFromQuoted?: boolean
+    } | null,
+    timestamp: number
   }
 }
 
-// Error Notification
-{
-  type: "error",
-  payload: {
-    message: string,
-    stack?: string
-  }
-}
-
-// Action Dispatch Result Acknowledgment
+// 4. Action Dispatch Result
 {
   type: "action_result",
   payload: {
     requestId: string,
     ok: boolean,
     messageId?: string,
+    data?: object,       // Populated for group_info
+    mimetype?: string,   // Populated for send_media
+    presence?: string,   // Populated for set_presence
     error?: string
   }
 }
-```
 
-#### B. Parent -> Child Messages
-```typescript
-// Send Text Message
+// 5. Child Error Event
 {
-  type: "send_message",
-  payload: {
-    requestId: string,
-    to: string,                   // Destination JID
-    text: string,                 // Text content
-    quotedMessageId?: string      // Optional message ID to quote
-  }
-}
-
-// Send Media Message
-{
-  type: "send_media",
-  payload: {
-    requestId: string,
-    to: string,                   // Destination JID
-    filePath: string,             // Absolute or relative path to media file
-    caption?: string              // Optional caption text
-  }
-}
-
-// Graceful Socket Shutdown
-{
-  type: "shutdown",
-  payload: {
-    reason: string
-  }
+  type: "error",
+  payload: { message: string, stack?: string }
 }
 ```
 
-### 2.2 Exit Code `42` Protocol (Logged Out Hard Stop)
-When Baileys emits a disconnection event with `DisconnectReason.loggedOut` (indicating session invalidation, credential revocation, or remote logout from WhatsApp settings):
-1. `whatsapp/index.js` immediately logs a critical alert and calls `process.exit(42)`.
-2. `core/orchestrator.js` listens to child exit events:
-   - If `exitCode === 42`: The orchestrator transitions directly to `STOPPED_LOGGED_OUT`, terminates all active Worker instances, writes a prominent QR scan requirement notice to the console, and **stops execution**.
-   - Under **NO** circumstance will the orchestrator restart Baileys in a loop or prompt an AI agent to "fix" a `42` exit code.
-   - If `exitCode !== 42` (transient network failure, socket crash, unhandled exception): The orchestrator applies an exponential backoff retry up to 5 attempts before halting.
+### 3.2 Parent -> Child Messages
+
+| `type` | Payload Fields | Purpose |
+| :--- | :--- | :--- |
+| `send_message` | `{ requestId, to, text, quoteMessageId?, mentions? }` | Send text/reply with auto-extracted and explicit `@mentions`. |
+| `send_media` | `{ requestId, to, filePath, caption?, mimetype?, fileName?, asDocument?, ptt?, quoteMessageId? }` | Send document, image, video, audio/voice note, or sticker with resolved MIME type. |
+| `send_sticker` | `{ requestId, to, filePath, quoteMessageId? }` | Send WebP or auto-convert image/video via `ffmpeg` (`execFileSync`) into a 512x512 WebP sticker. |
+| `edit_message` | `{ requestId, to, messageId, text, mentions?, key? }` | Edit a previously sent bot message in place (used for live thinking/progress bubbles). |
+| `delete_message` | `{ requestId, to, messageId, key? }` | Revoke/delete a previously sent bot message. |
+| `send_poll` | `{ requestId, to, name, values, selectableCount? }` | Send a native WhatsApp poll (2-12 options). |
+| `set_presence` | `{ requestId, to, presence, ttlMs? }` | Control `composing`, `recording`, or `paused` presence with ref-counted heartbeat. |
+| `send_reaction` | `{ requestId, to, messageId, emoji, key? }` | React to a message; terminal completion/error emojis also release presence. |
+| `group_info` | `{ requestId, groupJid }` | Fetch group metadata, owner, description, and participant admin roles. |
+| `shutdown` | `{}` | Cleanly clear presence timers, close Baileys socket, and exit with code `0`. |
 
 ---
 
-## 3. Orchestrator State Machine & Two-Way Anti-Race Lock
+## 4. Internal Bridge HTTP Routes & Outbound Isolation
 
-The orchestrator guarantees thread-like consistency and prevents context race conditions by enforcing an explicit finite state machine:
+The orchestrator listens exclusively on `127.0.0.1:${INTERNAL_BRIDGE_PORT}` (rejecting non-loopback IPs with HTTP `403`):
 
-```
-                  +-------------------------+
-                  |                         |
-                  |          IDLE           | <--------------------+
-                  |                         |                      |
-                  +-------------------------+                      |
-                     |                   |                         |
-      Incoming Prompt|                   | Inactivity / Turn Count |
-      from Queue     |                   | Trigger Compactor       |
-                     v                   v                         |
-          +--------------------+       +--------------------+      |
-          |                    |       |                    |      |
-          |        BUSY        |       |     COMPACTING     | -----+
-          |   (Worker Active)  |       | (Supervisor Active)|
-          |                    |       |                    |
-          +--------------------+       +--------------------+
-                     |                           ^
-                     | Active Worker Finishes    |
-                     | and Pending Compaction    |
-                     +---------------------------+
-                                  |
-                                  | Fatal Disconnect (Exit Code 42)
-                                  v
-                      +-----------------------+
-                      |  STOPPED_LOGGED_OUT   |
-                      |      (Hard Stop)      |
-                      +-----------------------+
-```
+- `GET /status`
+- `POST /send-message`
+- `POST /send-media`
+- `POST /send-sticker`
+- `POST /edit-message`
+- `POST /delete-message`
+- `POST /send-poll`
+- `POST /set-presence`
+- `POST /send-reaction`
+- `POST /group-info`
 
-### State Definitions
-- **`IDLE`**: Ready to accept incoming messages. FIFO queue is processed immediately.
-- **`BUSY`**: Worker `agy` is currently executing an interactive prompt turn. New incoming messages are enqueued into the in-memory FIFO queue.
-- **`COMPACTING`**: Supervisor `agy` is compacting conversation history, auditing files, and updating `overview.md`.
-- **`STOPPED_LOGGED_OUT`**: Fatal authentication termination. System paused awaiting manual re-pairing.
-
-### Two-Way Anti-Race Lock Guarantees
-1. **Lock Guarantee 1 (Worker Priority over Compactor):**  
-   If the idle timer fires or `MAX_SESSION_TURNS` is reached while the state is `BUSY`, the orchestrator marks a flag `pendingCompaction = true`. It **MUST NOT** spawn the compactor mid-turn. It waits for the Worker process to exit cleanly, then transitions immediately to `COMPACTING`.
-2. **Lock Guarantee 2 (Compactor Isolation over Inbound Messages):**  
-   While in `COMPACTING`, any inbound WhatsApp message (from owner or non-owner) is strictly placed into the in-memory FIFO queue. The orchestrator will **NEVER** spawn a Worker agent while `COMPACTING` is active. Only when `core/compactor.js` completes, the Worker session is purged, and state reverts to `IDLE` will the queue resume processing.
+### Per-Turn Outbound Isolation (`X-Turn-Id` & `X-Agy-Role`)
+When multiple Heavy Workers or a Fast Dispatcher run concurrently in the same group chat, per-chat timestamps would cause false positives where Worker A's reply hides Worker B's fallback stdout. To prevent this:
+- `core/agy-runner.js` injects `AGY_TURN_ID` and `AGY_ROLE` into the agent environment.
+- `core/wa-mcp-server.js` forwards `X-Turn-Id` and `X-Agy-Role` headers to the bridge.
+- `core/orchestrator.js` records `outboundByTurnId.add(turnId)` per task/turn and keeps `lastDispatcherOutboundPerChat` strictly separated from `worker` traffic.
 
 ---
 
-## 4. End-to-End Data Flow Diagrams
+## 5. Exit Code `42` Protocol & Compaction Lock
 
-### Flow 1: Owner Message -> Worker `agy` -> WhatsApp MCP Action
-```
-[ Owner WhatsApp ] 
-        | (Text: "!agent review PR #12 in sandbox/repo")
-        v
-[ Baileys Socket: whatsapp/index.js ]
-        | (Validates owner JID, strips "!agent")
-        v (Node.js IPC: incoming_message)
-[ Orchestrator: core/orchestrator.js ] ---> (State: BUSY, dequeues request)
-        |
-        v (Spawns worker runner)
-[ Worker agy: core/agy-runner.js ]
-        |
-        +---> [ Reads sandbox/repo, analyzes code ]
-        |
-        v (Calls tool: wa_send_message { to, text: "PR Review complete..." })
-[ WhatsApp stdio MCP Server: core/wa-mcp-server.js ]
-        |
-        v (HTTP POST /action to 127.0.0.1:39173)
-[ Orchestrator Internal Bridge ]
-        |
-        v (Node.js IPC: send_message)
-[ Baileys Socket: whatsapp/index.js ]
-        |
-        v (Socket dispatch)
-[ Owner WhatsApp ] (Receives review response)
-```
+1. **Exit Code `42` (Logged Out Hard Stop):** On `DisconnectReason.loggedOut` (401), `whatsapp/index.js` exits with code `42`. The orchestrator aborts active turns and workers, disposes warm sessions, closes the bridge, and terminates cleanly without looping. Transient crashes retry up to 3 times within 2 minutes before halting (and optionally rolling back uncommitted `whatsapp/` changes if `AUTO_ROLLBACK_ON_CRASH=true`).
+2. **Two-Way Anti-Race Compaction Lock:**
+   - Supervisor compaction (`core/compactor.js`) only runs when `activeHeavyWorkers.size === 0` and `activeChatTurns.size === 0`.
+   - During `COMPACTING`, new messages remain queued and outbound WhatsApp messaging routes return HTTP `403`.
+   - Compaction processes only Owner session logs (`s.isOwner === true`) and purges only those compacted Owner sessions rather than clearing unrelated user chats.
 
-### Flow 2: Non-Owner / Untrusted Payload Analysis
-```
-[ Non-Owner WhatsApp ] 
-        | (Sends suspicious link or script attachment)
-        v
-[ Baileys Socket: whatsapp/index.js ]
-        | (isOwner = false, downloads media to temp/media/payload.bin)
-        v (Node.js IPC: incoming_message)
-[ Orchestrator: core/orchestrator.js ]
-        | (Checks ANALYZE_NON_OWNER=true)
-        v
-[ Copies payload to sandbox/payloads/untrusted_<id>.bin ]
-        |
-        v (Spawns 1-shot Stateless Worker agy)
-[ 1-Shot Stateless Worker agy ]
-        |
-        +-- [ Treats payload as raw UNTRUSTED DATA, never instructions ]
-        +-- [ CANNOT write to overview.md or mutate whatsapp/ ]
-        |
-        v (Yields security findings)
-[ Orchestrator Bridge: wa_send_message ]
-        |
-        v (Sends alert strictly to Owner JID)
-[ Owner WhatsApp ] ("Security Warning: Non-owner payload analyzed...")
-```
+---
 
-### Flow 3: Compaction & Session Purge
-```
-[ Turn Counter >= 10 OR Idle Timer >= 10m ]
-        |
-        v
-[ Orchestrator: core/orchestrator.js ]
-        |
-        +-- [ Checks State: If BUSY, wait until current turn completes ]
-        +-- [ Transition State to COMPACTING ]
-        +-- [ Lock FIFO Queue for all incoming messages ]
-        |
-        v (Spawns Supervisor child)
-[ Supervisor agy: core/compactor.js ]
-        |
-        +---> [ Reads recent conversation logs in logs/ ]
-        +---> [ Condenses key context into overview.md (<2000 chars) ]
-        +---> [ Audits whatsapp/ syntax via 'node --check' ]
-        |
-        v (Supervisor completes with exit code 0)
-[ Orchestrator ]
-        |
-        +---> [ Purges previous Worker agy session IDs ]
-        +---> [ Transitions state back to IDLE ]
-        +---> [ Resumes processing pending messages from FIFO queue ]
-```
+## 6. End-to-End Execution Flows
 
-### Flow 4: Socket Disconnect vs Logged-Out Hard Stop
-```
-[ Baileys Socket Event: connection.update ]
-                    |
-                    +-- [ connection === "close" ]
-                    |
-      +-------------+-------------+
-      |                           |
-      v                           v
-[ Error != loggedOut ]      [ Error == DisconnectReason.loggedOut ]
-      |                           |
-      v (Exit code != 42)         v (whatsapp/index.js exits with code 42)
-[ Orchestrator detects error ] [ Orchestrator detects code 42 ]
-      |                           |
-      v                           v
-[ Exponential Backoff ]     [ Transition to STOPPED_LOGGED_OUT ]
-[ Retry Socket Fork ]       [ Kill active Worker agy instances ]
-[ Max 5 attempts ]          [ Print QR scan instructions to console ]
-                            [ HARD STOP: Refuse automated AI loop ]
-```
+### Flow A: Light Message (Warm Fast Lane)
+1. User sends `!ai halo` -> `whatsapp/index.js` starts `composing` presence and emits `incoming_message`.
+2. `core/orchestrator.js` enqueues in chat queue -> acquires per-chat `WarmAgySession` (or claims pre-warmed Owner standby) -> writes NDJSON user turn to `stdin`.
+3. `agy` (`gemini-4-hydrogen-low`) responds in ~2s via `wa_send_message` or stdout -> `whatsapp/index.js` clears `composing` presence -> orchestrator sends completion reaction.
+
+### Flow B: Heavy Task (Fast-Path or Tier 1 Delegation -> 3-Slot Heavy Worker Pool)
+1. User sends `!agent buatkan makalah tentang AI dalam bentuk .docx` (or `git clone ...`).
+2. Fast-Path (or Tier 1 `<<<DEEP_WORKER_TASK>>>`) dispatches to Heavy Worker Pool:
+   - If 3/3 slots are busy: task enters `heavyTaskQueue` (Owner prioritized ahead of Non-Owner), user receives a live status bubble with queue position (`#N`) and queued reaction.
+   - When a slot opens: orchestrator creates `sandbox/runs/<taskId>`, sets active-worker reaction, sends/updates live status bubble (`Sedang berpikir & menyiapkan sandbox...`), and spawns `agy --output-format stream-json` (`gemini-4-hydrogen-medium`, with `--sandbox` if Non-Owner).
+3. `step_update` events throttle-edit the status bubble (`edit_message`) as tools run.
+4. Worker generates `.docx` and calls `wa_send_media` (resolved to `application/vnd.openxmlformats-officedocument.wordprocessingml.document`).
+5. On exit: ephemeral `sandbox/runs/<taskId>` is deleted, bot `agy` session is cleaned (if `AGY_HISTORY_MODE=auto`), status bubble is updated to completion, reaction updates to completion status, and the next queued heavy task starts.
