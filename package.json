@@ -1,19 +1,24 @@
 {
   "name": "agentic-whatsapp-bot",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.5.0"
   },
   "scripts": {
-    "start": "node core/orchestrator.js",
-    "flush": "node core/flush-agy.js",
-    "check": "node --check core/logger.js && node --check core/config.js && node --check core/wa-mcp-server.js && node --check core/agy-runner.js && node --check core/compactor.js && node --check core/orchestrator.js && node --check core/flush-agy.js && node --check whatsapp/jid-resolver.js && node --check whatsapp/media-and-logs.js && node --check whatsapp/index.js"
+    "start:gateway": "node src/gateway/index.js",
+    "start:agent": "node src/agent-daemon/index.js",
+    "relogin": "node src/cli/relogin.js",
+    "doctor": "node src/cli/doctor.js",
+    "flush": "node src/cli/flush.js",
+    "test": "node --test test/*.test.js",
+    "check": "node --check src/shared/config.js && node --check src/shared/logger.js && node --check src/shared/db.js && node --check src/shared/ipc-protocol.js && node --check src/gateway/auth-store.js && node --check src/gateway/jid-resolver.js && node --check src/gateway/media-store.js && node --check src/gateway/presence.js && node --check src/gateway/logout-guard.js && node --check src/gateway/actions.js && node --check src/gateway/index.js && node --check src/agent-daemon/router.js && node --check src/agent-daemon/history-cleaner.js && node --check src/agent-daemon/agy-pool.js && node --check src/agent-daemon/prompt-builder.js && node --check src/agent-daemon/feedback-controller.js && node --check src/agent-daemon/bridge-server.js && node --check src/agent-daemon/session-manager.js && node --check src/agent-daemon/index.js && node --check src/mcp/wa-mcp-server.js && node --check src/cli/relogin.js && node --check src/cli/doctor.js && node --check src/cli/flush.js",
+    "start:legacy": "node core/orchestrator.js"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "latest",
-    "@modelcontextprotocol/sdk": "latest",
+    "@whiskeysockets/baileys": "7.0.0-rc14",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "dotenv": "^16.4.7",
     "pino": "^9.6.0",
     "zod": "^3.24.2"

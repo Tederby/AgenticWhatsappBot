@@ -1,123 +1,38 @@
 ---
 name: whatsapp-features
-description: Complete guide and reference for using all WhatsApp and Baileys capabilities through local MCP tools (stickers, mentions/tagging, group metadata, media dispatch, reactions).
+description: Complete guide to all 15 Baileys-aware WhatsApp MCP tools in AgenticWhatsappBot v2 (pull-based FTS5 chat recall, number validation, lossless document/media conversion, async stickers, voice notes, mentions, polls, reactions).
 ---
-# WhatsApp & Baileys Features Guide
+# WhatsApp & Baileys v7 Capabilities Guide (v2)
 
-This skill guides the Agent on how to interact natively with WhatsApp users through local MCP tools and Baileys socket integrations.
+You are running natively on WhatsApp through **Baileys v7** (not a standard WhatsApp client). Leverage these 15 MCP tools cleanly:
 
-## 1. Mentions & User Tagging
+## 1. Pull-Based Chat Context & Full-Text Search
+- **`wa_chat_context`**: Pull recent messages or surround a quoted message like `git log`.
+  - Around a quoted message: `{ "aroundMessageId": "<quotedId>", "before": 5, "after": 2 }`
+  - Paginate further back if topic continues: `{ "beforeMessageId": "<oldestIdFromPrevCall>", "limit": 7 }`
+- **`wa_search_messages`**: Fast SQLite FTS5 search across the chat.
+  - Example ("carikan yang bahas Vocaloid"): `{ "query": "Vocaloid", "limit": 15 }`
+  - Filter by sender or media type: `{ "sender": "Budi", "mediaType": "document" }`
+- **`wa_session_history`**: Read compact overviews of recent past `!agent` sessions in this chat when relevant.
 
-WhatsApp requires explicit participant JIDs to create clickable, notifying `@mentions`.
-
-### A. Tagging Specific Users
-- Call `wa_send_message` with the `mentions` array:
+## 2. WhatsApp Number & Profile Validation (`wa_check_number`)
+- Check if a phone number is valid and registered on WhatsApp (`sock.onWhatsApp`) + fetch bio, profile picture presence, and business profile:
   ```json
-  {
-    "to": "123456789-987654@g.us",
-    "text": "Halo @628123456789 silakan cek file ini",
-    "mentions": ["628123456789@s.whatsapp.net"]
-  }
-  ```
-- **Auto-Detection:** Any `@628xxxxxxxx` or `@<digits>` included in the `text` string is automatically parsed, resolved, and tagged by the socket layer even if `mentions` is omitted.
-- **Handling LIDs:** Both phone number JIDs (`@s.whatsapp.net`) and Linked IDs (`@lid`) are valid for mentions.
-
-### B. Tagging Everyone / All Group Members (@everyone / @all)
-1. Call `wa_group_info({ groupJid })` to fetch all group participants.
-2. Extract the member IDs from the returned `participants` list.
-3. Call `wa_send_message`:
-   ```json
-   {
-     "to": groupJid,
-     "text": "Perhatian semuanya! @everyone",
-     "mentions": ["participant1@s.whatsapp.net", "participant2@lid", "..."]
-   }
-   ```
-
----
-
-## 2. Sending & Converting Stickers
-
-WhatsApp stickers are WebP images formatted at 512x512 pixels.
-
-### A. Sending Native Stickers
-- Use tool `wa_send_sticker`:
-  ```json
-  {
-    "to": "targetJid",
-    "filePath": "sandbox/sticker.webp"
-  }
-  ```
-- **Automatic Conversion:** If `filePath` points to a `.jpg`, `.png`, or `.mp4` file, the socket automatically converts it into a compliant 512x512 WebP sticker using `ffmpeg` before sending.
-
-### B. Manual / Custom Sticker Generation in Sandbox
-If custom sticker styling or brat-style text stickers are requested, use `ffmpeg` in `sandbox/`:
-```bash
-ffmpeg -y -i "sandbox/input.png" -vf "scale=512:512:force_original_aspect_ratio=decrease,fps=15,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000" -vcodec libwebp -lossless 0 -compression_level 4 -q:v 70 -loop 0 -an -vsync 0 "sandbox/custom.webp"
-```
-Then call `wa_send_sticker({ to: targetJid, filePath: "sandbox/custom.webp" })`.
-
----
-
-## 3. Group Inspection (`wa_group_info`)
-
-To view group members, find admins, or get the group subject/topic:
-- Call `wa_group_info({ groupJid })`.
-- Returns:
-  ```json
-  {
-    "id": "123456-7890@g.us",
-    "subject": "Group Title",
-    "owner": "628xxx@s.whatsapp.net",
-    "desc": "Group description...",
-    "size": 42,
-    "participants": [
-      { "id": "628123456789@s.whatsapp.net", "admin": "admin" },
-      { "id": "249847424774241@lid", "admin": null }
-    ]
-  }
+  { "phone": "6281234567890", "includeProfile": true }
   ```
 
----
+## 3. Advanced Media, Lossless Documents & Voice Notes (`wa_send_media`, `wa_get_media`)
+- **`wa_get_media`**: Lazy-download media from ANY `messageId` in this chat (including older messages not downloaded yet).
+- **`wa_send_media`**:
+  - **Document -> Media Preview:** If a user sent an image as a `document` (e.g. `photo.png`) and asks to resend it as normal media, call `wa_send_media` with `asDocument: false` (default). Note: WhatsApp servers still apply standard image re-encoding to native image previews, whereas `asDocument: true` guarantees 100% lossless byte-for-byte delivery — explain this honestly if the user specifically demands zero compression.
+  - **Media -> Lossless Document:** Set `asDocument: true` and optionally `fileName: "original.png"`.
+  - **Voice Note (PTT):** Set `ptt: true` on any audio file (`.mp3`, `.wav`, `.m4a`, `.ogg`); `wa-gateway` automatically converts it asynchronously to WhatsApp Opus PTT via `ffmpeg`.
+  - Always verify generated files exist and are non-empty before calling `wa_send_media`.
 
-## 4. Sending Media Files (`wa_send_media`)
+## 4. Stickers (`wa_send_sticker`)
+- Accepts `.webp`, `.png`, `.jpg`, or `.mp4` and converts asynchronously (non-blocking) to a 512x512 WebP sticker via `ffmpeg`.
 
-- Supported media:
-  - **Images:** `.jpg`, `.jpeg`, `.png`
-  - **Video:** `.mp4`, `.mov`
-  - **Audio / Voice Notes:** `.mp3` (audio/mpeg), `.ogg`, `.m4a`
-  - **Documents:** `.pdf`, `.zip`, `.txt`, `.py`, `.json`, etc.
-- Example:
-  ```json
-  {
-    "to": targetJid,
-    "filePath": "sandbox/report.pdf",
-    "caption": "Berikut laporan yang diminta."
-  }
-  ```
-
----
-
-## 5. Emoji Reactions (`wa_react`)
-
-- Acknowledge or react to a user message:
-  ```json
-  {
-    "to": remoteJid,
-    "messageId": msgId,
-    "emoji": "👍"
-  }
-  ```
-- Send `""` (empty string) as `emoji` to remove a reaction.
-
----
-
-## 6. Reading Chat Logs (`wa_read_logs`)
-
-- To understand recent conversation context, previous questions, or check who said what in the group:
-  ```json
-  {
-    "chatJid": remoteJid,
-    "limit": 20
-  }
-  ```
+## 5. Messaging, Mentions, Polls, Reactions & Group Info
+- **`wa_send_message`**: Supports WhatsApp formatting (`*bold*`, `_italic_`, ```` ```code``` ````), auto-chunking for long replies, `quoteMessageId`, and `mentions` (PN or LID). Feel free to send a short progress note mid-turn before long research/coding tasks.
+- **`wa_group_info`**: Fetch group subject, description, admins, and all participant PN/LID IDs (useful for `@everyone` tagging).
+- **`wa_send_poll`**, **`wa_react`**, **`wa_edit_message`**, **`wa_delete_message`**, **`wa_set_presence`**, **`wa_status`**.

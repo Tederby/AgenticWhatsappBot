@@ -1,0 +1,143 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { BotDatabase, buildSafeFtsQuery } from "../src/shared/db.js";
+import {
+  importFromMultiFileAuth,
+  useSqliteAuthState,
+  wipeSqliteAuthStore
+} from "../src/gateway/auth-store.js";
+
+test("BotDatabase FTS5 search & pull-based getChatContext (git-log style)", () => {
+  const db = new BotDatabase(":memory:");
+  const chat = "12345@g.us";
+  const baseTs = 1700000000000;
+
+  const sampleMsgs = [
+    { id: "m1", senderName: "Andi", text: "Halo semua, ada yang suka lagu Vocaloid?" },
+    { id: "m2", senderName: "Budi", text: "Aku suka Hatsune Miku banget!" },
+    { id: "m3", senderName: "Citra", text: "Nanti malam mabar yuk" },
+    { id: "m4", senderName: "Andi", text: "Btw lagu Vocaloid favoritku World is Mine" },
+    { id: "m5", senderName: "Dina", text: "Setuju, klasik banget itu" },
+    { id: "m6", senderName: "Budi", text: "Ada link konsernya gak?" },
+    { id: "m7", senderName: "Citra", text: "Coba cek di youtube" }
+  ];
+
+  sampleMsgs.forEach((m, i) => {
+    db.insertMessage({
+      id: m.id,
+      chatJid: chat,
+      senderJid: `6280000${i}@s.whatsapp.net`,
+      senderName: m.senderName,
+      isGroup: true,
+      text: m.text,
+      timestamp: baseTs + i * 1000
+    });
+  });
+
+  // FTS5 keyword search ("Vocaloid")
+  const hits = db.searchMessages({ chatJid: chat, query: "Vocaloid" });
+  assert.equal(hits.length, 2);
+  assert.deepEqual(
+    hits.map((h) => h.id),
+    ["m1", "m4"]
+  );
+
+  // Special punctuation in query must not throw FTS5 syntax error
+  assert.equal(buildSafeFtsQuery("vocaloid: (miku)*"), '"vocaloid" AND "miku"');
+  const safeHits = db.searchMessages({ chatJid: chat, query: "Hatsune (Miku)!" });
+  assert.equal(safeHits.length, 1);
+  assert.equal(safeHits[0].id, "m2");
+
+  // Context around quoted message m4 (before: 2, after: 1) -> m2, m3, m4, m5
+  const around = db.getChatContext({ chatJid: chat, aroundMessageId: "m4", before: 2, after: 1 });
+  assert.deepEqual(
+    around.map((m) => m.id),
+    ["m2", "m3", "m4", "m5"]
+  );
+
+  // Paginate further backward before m2 -> m1
+  const older = db.getChatContext({ chatJid: chat, beforeMessageId: "m2", limit: 5 });
+  assert.deepEqual(
+    older.map((m) => m.id),
+    ["m1"]
+  );
+
+  db.close();
+});
+
+test("BotDatabase independent per-chat model settings & mute policy", () => {
+  const db = new BotDatabase(":memory:");
+  const groupA = "111@g.us";
+  const dmB = "628111@s.whatsapp.net";
+
+  db.upsertChatSettings(groupA, { model: "gemini-4-hydrogen-low", effort: "low", muted: true });
+  db.upsertChatSettings(dmB, { model: "gemini-4-hydrogen-high", effort: "high" });
+
+  const cfgA = db.getChatSettings(groupA);
+  const cfgB = db.getChatSettings(dmB);
+
+  assert.equal(cfgA.model, "gemini-4-hydrogen-low");
+  assert.equal(cfgA.muted, true);
+  assert.equal(cfgB.model, "gemini-4-hydrogen-high");
+  assert.equal(cfgB.muted, false);
+
+  // Reset groupA model back to default without touching muted flag
+  db.upsertChatSettings(groupA, { model: null, effort: null });
+  assert.equal(db.getChatSettings(groupA).model, null);
+  assert.equal(db.getChatSettings(groupA).muted, true);
+
+  db.close();
+});
+
+test("SQLite auth store read/write, legacy import, and overwrite wipe", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-auth-test-"));
+  const authDbPath = path.join(tmpDir, "wa-auth.db");
+  const legacyDir = path.join(tmpDir, "legacy_auth");
+  fs.mkdirSync(legacyDir, { recursive: true });
+
+  try {
+    // 1. Create fresh SQLite auth store & persist creds + key
+    const handle = await useSqliteAuthState(authDbPath);
+    handle.state.creds.me = { id: "6281234567890@s.whatsapp.net", name: "Tester" };
+    await handle.saveCreds();
+    await handle.state.keys.set({
+      "pre-key": {
+        "1": { public: Buffer.from("pub1"), private: Buffer.from("priv1") }
+      }
+    });
+    const loaded = await handle.state.keys.get("pre-key", ["1"]);
+    assert.equal(Buffer.from(loaded["1"].public).toString(), "pub1");
+    handle.close();
+
+    // 2. Wipe for relogin
+    const removed = wipeSqliteAuthStore(authDbPath);
+    assert.ok(removed >= 1);
+    assert.equal(fs.existsSync(authDbPath), false);
+
+    // 3. Test non-destructive import from legacy multi-file directory
+    fs.writeFileSync(
+      path.join(legacyDir, "creds.json"),
+      JSON.stringify({ registered: true, me: { id: "628999@s.whatsapp.net" } })
+    );
+    fs.writeFileSync(
+      path.join(legacyDir, "session-628111-0.json"),
+      JSON.stringify({ dummy: true })
+    );
+
+    const migrated = importFromMultiFileAuth(legacyDir, authDbPath);
+    assert.equal(migrated.imported, true);
+    assert.equal(migrated.keysImported, 1);
+
+    const handle2 = await useSqliteAuthState(authDbPath);
+    assert.equal(handle2.state.creds.me.id, "628999@s.whatsapp.net");
+    // Legacy key with ':' falls back to '-' lookup seamlessly
+    const sessionLookup = await handle2.state.keys.get("session", ["628111:0"]);
+    assert.deepEqual(sessionLookup["628111:0"], { dummy: true });
+    handle2.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

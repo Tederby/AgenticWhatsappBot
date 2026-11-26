@@ -1,97 +1,56 @@
-# AgenticWhatsappBot Architecture & Technical Overview
+# AgenticWhatsappBot v2 — Architecture & Technical Overview
 
-> **Version:** 0.2.0  
+> **Version:** 2.0.0  
 > **Status:** Authoritative Reference  
-> **Target Runtime:** Node.js `>=20.0.0` (ESM), Linux Container / VPS (deployment)
+> **Target Runtime:** Node.js `>=22.5.0` (Node 24 LTS with native `node:sqlite`), Linux Container / VPS
 
 ---
 
-## 1. Core Vision & System Concept
+## 1. Core Vision & Design Pillars
 
-`AgenticWhatsappBot` is an autonomous, sandboxed agentic AI platform natively integrated with WhatsApp. It combines Google Antigravity CLI (`agy`) with Baileys v7 and a local Model Context Protocol (MCP) server around five design pillars:
+`AgenticWhatsappBot v2` brings the full autonomous capabilities of **Google Antigravity CLI (`agy`)** natively into WhatsApp via **Baileys v7**, **SQLite (`node:sqlite` + FTS5)**, and **Model Context Protocol (MCP)**.
 
-1. **Self-Aware WhatsApp Entity:** The agent understands it operates inside WhatsApp, using WhatsApp-native formatting (`*bold*`, `_italic_`, code blocks), reply quotes, emoji reactions, typing indicators (`composing` / `recording`), live-edited status bubbles, polls, and accurate media MIME types.
-2. **Isolated Sandbox & Persistent Owner Workspace (`sandbox/`):** Heavy work (repository cloning, `.docx`/`.pdf`/`.xlsx` document generation, media processing, untrusted scripts) executes inside ephemeral `sandbox/runs/<taskId>` directories, while Owners additionally have a persistent workspace in `sandbox/projects/`.
-3. **Structured WhatsApp MCP Server:** Instead of blindly piping stdout to WhatsApp, the agent invokes 12 explicit MCP tools over stdio (`wa_send_message`, `wa_send_media`, `wa_send_sticker`, `wa_edit_message`, `wa_delete_message`, `wa_send_poll`, `wa_set_presence`, `wa_group_info`, `wa_react`, `wa_read_logs`, `wa_get_media`, `wa_status`).
-4. **Controlled Meta-Coding Rights:** The agent may patch Baileys connection and serialization logic strictly inside `whatsapp/` on an isolated `agent/*` branch, verified with `npm run check` and gated by Owner confirmation before deployment. Core orchestration, credentials, and configuration remain untouchable by Worker agents.
-5. **Low-Latency 3-Tier Execution with Clean History:** Uses Gemini 4 Hydrogen models with a warm persistent `stream-json` Dispatcher pool (eliminating 10-18s cold-start latency) alongside a 3-slot Heavy Worker Pool, and tracks only bot-owned `agy` conversations so the Owner's personal `agy` chat list stays clean.
-
----
-
-## 2. Phone Number Modes (`BOT_MODE`)
-
-| Mode | Configuration | Operational Mechanics | Loop Prevention Strategy |
-| :--- | :--- | :--- | :--- |
-| **`self`** | `BOT_MODE=self` | Uses the owner's personal WhatsApp number as both user and bot. | Outbound bot messages arrive back with `fromMe: true`. `whatsapp/index.js` maintains a bounded `sentMessageIds` ring buffer (max 1,000 IDs) and drops echoes immediately. Direct DM auto-trigger is disabled in `self` mode so prefix/mention is always required. |
-| **`dedicated`** | `BOT_MODE=dedicated` | Uses a separate WhatsApp phone number reserved strictly for the bot. | Owner messages arrive with `fromMe: false`; all `fromMe: true` echoes are discarded. Uses `OWNER_JIDS`, `OWNER_LIDS`, and `BOT_JIDS`. |
+1. **Thread-Based Parallel `!agent` Sessions:** Every `!agent` (or `.agent`, `/agent`, `!ai`, `.ai`, `/ai`) starts a fresh, independent parallel session with its own warm `agy` process and isolated sandbox workspace (`sandbox/sessions/<sessionId>`). Multiple users in the same group never block each other.
+2. **Seamless Reply-to-AI Continuation & Anti-Spam Expiry:** Every final bot message carries a continuation footer (`> Balas chat ini untuk melanjutkan sesi chat`). Replying to any message from an active session continues it (even by another participant in a collaborative group session) and refreshes its sliding TTL (default 10 minutes). Once expired, the **very first** stale reply receives a single `❌` reaction and atomically unbinds all message listeners for that session so subsequent spam replies produce zero noise.
+3. **Clean Pull-Based Context (Like `git log`):** Prompts carry only the clean user text, sender identity/role, and attachment/quote metadata. Instead of dumping chat history into every prompt, the agent pulls context on demand via `wa_chat_context` (especially 5–7 messages surrounding a quoted message) and searches full chat history instantaneously via `wa_search_messages` (SQLite FTS5).
+4. **True Baileys Awareness & Hybrid Thinking Feedback:** The agent can send multiple messages per turn, check phone number registration (`wa_check_number`), download older media lazily (`wa_get_media`), convert audio to Opus voice notes (`ptt: true`), send uncompressed documents (`asDocument: true`), or convert document images into media previews. Live thinking bubbles automatically edit into text answers or cleanly self-delete when output involves media uploads.
+5. **Two-Process Resilience & Zero-Clutter Hygiene:** `wa-gateway` (Baileys) and `agent-daemon` (Agent runtime) run as completely independent PM2 processes. If WhatsApp logs out (`401`), `agent-daemon` pauses gracefully without restarting and continues running its 24/7 TTL reaper and bot-only `agy` history cleaner. Recovery is a single `npm run relogin` command.
 
 ---
 
-## 3. Inbound Trigger Mechanics
+## 2. Adaptive Phone Number Modes (`BOT_MODE`)
 
-`whatsapp/index.js` evaluates every inbound message (ignoring historical messages older than 2 minutes and `status@broadcast`) against three trigger paths:
-
-1. **Command Prefix Trigger:** Matches configured prefixes (`TRIGGER_PREFIX`, `TRIGGER_PREFIXES`, including `!agent` and `!ai`). The matched prefix is stripped into `promptText`.
-2. **Direct `@mention` Tagging:** When `ALLOW_MENTION_TRIGGER=true`, triggers if the bot JID/LID is explicitly tagged in `contextInfo.mentionedJid`. Passive quoted replies without an explicit tag or prefix do not trigger the bot.
-3. **Owner Direct Message (DM) Bypass:** When `ALLOW_OWNER_DM_DIRECT=true` and `BOT_MODE=dedicated`, 1-on-1 DMs from an authenticated owner trigger automatically without prefix.
-
----
-
-## 4. JID / LID Synchronization (Baileys v7)
-
-WhatsApp accounts have both a Phone Number JID (`<number>@s.whatsapp.net`) and a Linked ID (`<id>@lid`). `whatsapp/jid-resolver.js` resolves and caches bidirectional PN <-> LID mappings from message metadata, `sock.signalRepository.lidMapping`, live contact/LID events, and `logs/lid-cache.json`. Ownership and mention checks evaluate both PN and LID identities.
+| Mode | Configuration | Detection & Loop Prevention |
+| :--- | :--- | :--- |
+| **`auto`** *(Default)* | `BOT_MODE=auto` | On `connection === "open"`, `wa-gateway` compares `sock.user` (normalized PN and LID) against `OWNER_JIDS` / `OWNER_LIDS`. If matched → operates as **`self`**; otherwise → operates as **`dedicated`**. |
+| **`self`** | `BOT_MODE=self` (or auto-detected) | Bot shares the Owner's WhatsApp account. `wa-gateway` tracks outbound message IDs in a bounded ring buffer (`sentMessageIds`, max 1,500) to drop echoes. |
+| **`dedicated`** | `BOT_MODE=dedicated` (or auto-detected) | Bot runs on a separate phone number. All `fromMe: true` echoes are dropped; Owner messages arrive as `fromMe: false` matched via `OWNER_JIDS` / `OWNER_LIDS`. |
 
 ---
 
-## 5. 3-Tier Agent & Dual-Lane Concurrency Model
+## 3. Multi-Prefix Triggers & Built-In Commands
 
-```
-+-------------------------------------------------------------------------+
-| core/orchestrator.js                                                    |
-|                                                                         |
-|  [Fast Lane - Tier 1 Dispatcher]                                        |
-|   - Warm persistent agy pool (--input/output-format stream-json)        |
-|   - Model: gemini-4-hydrogen-low (effort: low) + 1 pre-warmed standby   |
-|   - Parallel across chats (capped by MAX_CONCURRENT_FAST_TURNS=5)       |
-|   - Handles light Q&A, mentions, stickers, polls, or triages heavy jobs |
-|                                                                         |
-|  [Heavy Worker Pool - Tier 2 Specialist]                                |
-|   - Ephemeral 1-shot agy (--output-format stream-json)                  |
-|   - Model: gemini-4-hydrogen-medium (effort: medium)                    |
-|   - Up to MAX_CONCURRENT_WORKERS=3 parallel slots                       |
-|   - Overflow queued with Owner priority & live queue position notice    |
-|   - Live-edited thinking/progress status bubble via edit_message        |
-|                                                                         |
-|  [Supervisor Compactor - Tier 3 Offline]                                |
-|   - core/compactor.js (Model: gemini-4-hydrogen-low, messaging disabled)|
-|   - Summarizes Owner sessions into overview.md (<= 2,000 chars)         |
-+-------------------------------------------------------------------------+
-```
-
-Obvious heavy requests (such as `git clone`, GitHub/YouTube/TikTok URLs, document generation like `.docx`/`.pdf`/`.xlsx`, or downloads) take a **Fast-Path** straight into the Heavy Worker Pool without a Tier 1 triage hop.
+- **Configurable Prefixes (`COMMAND_PREFIXES=!,.,/`):** Both AI triggers and built-in commands work with `!`, `.`, or `/` using strict word-boundary parsing (`^([a-zA-Z0-9_-]+)(?:\s+|$)`) so words like `!air` or `.agentic` never false-trigger.
+- **Evaluation Order (`src/agent-daemon/router.js`):**
+  1. **Built-in Commands First:** `!help`, `!end`/`!cancel`, and Owner commands (`!model`, `!mute`/`!block`, `!unmute`/`!unblock`, `!blockuser`, `!access`, `!status`/`!sessions`, `!flush`). Owner commands remain active even inside muted chats so the Owner can always `!unmute`.
+  2. **Access Control:** Open-by-default (`access_mode = open`). Respects per-chat `muted`, global `blocked_users`, and optional `whitelist` mode.
+  3. **AI Triggers:** `!agent`, `.agent`, `/agent`, `!ai`, `.ai`, `/ai` start a new parallel session. Owner-only `!admin` or `!agent --elevated` starts an elevated session in a group.
+  4. **Reply-to-AI Validation:** Checks `session_messages` in SQLite for `active` (continue or reject `🔒` if `owner_only`), `expired_unnotified` (1x `❌` + atomic unbind), or `unbound` (ignore).
 
 ---
 
-## 6. Chat Logs, Temporary Media & Bot Session Hygiene
+## 4. Trust Boundaries & Security Controls
 
-1. **Structured Chat Logging (`logs/messages.jsonl`):** Append-only JSONL recording normalized chat JIDs, sender PN/LID, text, rich quoted metadata, and media IDs.
-2. **Temporary Media (`temp/media/`):** Downloads inbound and quoted media up to 25 MB, indexed in `temp/media/index.jsonl`. Pruned every 60 minutes by TTL (`TEMP_MEDIA_TTL_HOURS=24`) and FIFO quota (`TEMP_MEDIA_MAX_MB=200`).
-3. **Bot-Only `agy` History Tracking (`logs/bot-agy-sessions.json`):** Every conversation ID created by the bot is tracked separately from the Owner's personal `agy` sessions. Under `AGY_HISTORY_MODE=auto` (default), bot sessions are removed from `~/.gemini/antigravity-cli/{brain,conversations,annotations}` immediately on completion/idle; under `AGY_HISTORY_MODE=manual`, they are retained until flushed via `!flush` or `npm run flush`.
+### A. Sandboxed-by-Default Groups vs. Owner Elevated Sessions
+- **Group Chats (Default Sandboxed):** Even when initiated by the Owner, normal `!agent` sessions in groups run with `agy --sandbox`, an isolated `sandbox/sessions/<sessionId>` directory, and a server-side chat-locked Bearer token. This guarantees safety when other group members reply into the collaborative thread.
+- **Owner 1-on-1 DM (Default Elevated):** Full Owner privilege with access to `sandbox/projects/`.
+- **Explicit Elevated Group Session (`!admin` / `!agent --elevated`):** Strictly verified `isOwner === true` and marked `owner_only = true` in SQLite (footer shows `🔒 Sesi Elevated (Owner-only)`). Any reply from a non-owner is rejected immediately with `🔒` and never reaches `agy`.
 
----
+### B. Server-Side Bearer Token Bridge Isolation
+- Every `agy` process receives a unique 192-bit random `AGY_SESSION_TOKEN` bound on the server (`BridgeServer`) to `{ sessionId, chatJid, isOwner, isElevated, sandboxDir }`.
+- Unbound standby tokens return HTTP `403`. Sandboxed tokens cannot call outbound tools targeting another chat, cannot read logs/media from another chat, and cannot access paths outside their session sandbox or `temp/media/` (enforced with `path.sep` boundary checks).
 
-## 7. Trust Boundaries & Security Controls
-
-### A. Mechanical Owner vs. Non-Owner Separation
-- **Owner (`isOwner: true`):** Full workspace access, persistent `sandbox/projects/`, Owner priority in the heavy queue, built-in admin commands (`!status`, `!flush`, `!purge`, `!abort`, `!restart-wa`), `overview.md` persistence, and controlled meta-coding in `whatsapp/`.
-- **Non-Owner (`isOwner: false`):**
-  - Executed with `agy --sandbox` (terminal sandbox restrictions enforced by CLI).
-  - Working directory restricted to `sandbox/` (Fast Lane) or ephemeral `sandbox/runs/<taskId>` (Heavy Worker), with shorter timeout (`NON_OWNER_WORKER_TIMEOUT_MS=120000`).
-  - MCP environment enforces `AGY_IS_OWNER=false` and `AGY_ALLOWED_CHAT_JID`, blocking outbound messages, media, polls, or log/media reads targeting any other chat.
-  - Never persisted into `overview.md` and cannot use Owner warm standby sessions.
-
-### B. Per-Chat Session Purge
-- Each chat session is recycled independently when reaching `MAX_SESSION_TURNS` (default: 10) or `IDLE_PURGE_MS` (default: 10 minutes), without resetting unrelated active chats.
-
-### C. WhatsApp Logout Hard Stop (Exit Code `42`)
-- On `DisconnectReason.loggedOut` (HTTP 401), `whatsapp/index.js` exits with code `42`. The orchestrator transitions to `STOPPED_LOGGED_OUT`, aborts all active turns/workers, disposes warm sessions, and halts cleanly for manual Pairing Code re-authentication.
+### C. Low-Token Session Overviews & 24/7 History Hygiene
+- Before expiring an idle session, `SessionManager` disables outbound WhatsApp tools on its bridge token and captures a ≤350-character summary into SQLite `session_overviews` while the `agy` process is still warm.
+- Only a compact 1-line topic index is hinted on new sessions in the same chat; full details are loaded only if the agent calls `wa_session_history`.
+- Every bot-created `agy` `conversation_id` is tracked in SQLite `bot_agy_sessions` and purged automatically from `~/.gemini/antigravity-cli/{brain,conversations,annotations}` without ever touching the Owner's personal `agy` conversations.

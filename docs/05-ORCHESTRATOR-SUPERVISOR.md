@@ -1,108 +1,95 @@
-# Master Orchestrator, Heavy Worker Pool, Supervisor & Deployment Runbook
+# Process 2: Agent Daemon, Routing, Feedback & Operational Runbook
 
+> **Version:** 2.0.0  
 > **Status:** Authoritative Reference  
-> **Target Module:** `core/` (Untouchable by Worker `agy`)
+> **Target Modules:** `src/agent-daemon/`, `src/cli/`, `ecosystem.config.cjs`
 
 ---
 
-## 1. Core Module Responsibilities
+## 1. Module Responsibilities
 
 | File | Responsibility |
 | :--- | :--- |
-| **`core/config.js`** | Centralized environment configuration: bot mode, JID/LID seeds, Gemini 4 Hydrogen defaults, Warm Pool flags, concurrency limits, `AGY_HISTORY_MODE`, and resolved workspace paths (`sandbox/runs/`, `sandbox/projects/`, `logs/bot-agy-sessions.json`). |
-| **`core/agy-runner.js`** | `WarmAgySession` + `WarmDispatcherPool` (persistent `stream-json` + pre-warmed Owner standby), 1-shot `stream-json` worker runner with `onProgress` callbacks, `--sandbox` isolation for non-owners, and bot-only `agy` session registry & flush helpers. |
-| **`core/wa-mcp-server.js`** | Stdio MCP server exposing 12 WhatsApp tools, forwarding `X-Turn-Id` / `X-Agy-Role` headers and enforcing `AGY_ALLOWED_CHAT_JID` chat boundaries for non-owners. |
-| **`core/orchestrator.js`** | Master process coordinating the Baileys child, Dual-Lane Concurrency (Fast Lane + 3-slot Heavy Worker Pool), Fast-Path heavy routing, Owner priority queue, live-edited status bubbles, built-in commands, localhost HTTP bridge, and compaction locks. |
-| **`core/compactor.js`** | Isolated offline Supervisor child process (`DISABLE_WA_MESSAGING=true`) updating `overview.md` within `OVERVIEW_MAX_CHARS` (2,000 chars) and performing optional crash rollback (`AUTO_ROLLBACK_ON_CRASH=true`). |
-| **`core/flush-agy.js`** | Standalone CLI utility (`npm run flush`) to flush all bot-owned `agy` sessions from `~/.gemini/antigravity-cli/{brain,conversations,annotations}` without touching personal `agy` chats. |
+| **`src/agent-daemon/index.js`** | 24/7 PM2 daemon entry point, resilient `IpcClient`, `PAUSED_WAITING_GATEWAY` ↔ `ACTIVE` transitions, built-in command executor, and 15-minute hygiene reaper. |
+| **`src/agent-daemon/router.js`** | Multi-prefix (`!`/`.`/`/`) parser with strict word boundary, built-in command priority, open/mute/whitelist/blockuser access control, group sandbox vs. Owner elevated rules, and atomic one-shot expired unbind. |
+| **`src/agent-daemon/session-manager.js`** | Parallel session registry keyed by `sessionId` (FIFO within a session, parallel across sessions up to `MAX_ACTIVE_SESSIONS`), sliding TTL timer, pre-purge micro-summary capture, and lazy media fetching. |
+| **`src/agent-daemon/agy-pool.js`** | Persistent `WarmAgyProcess` (`stream-json`) and `AgyProcessPool` (pre-warmed sandboxed & elevated standbys + dynamic per-chat `!model` spawns). |
+| **`src/agent-daemon/feedback-controller.js`** | Hybrid WhatsApp UX feedback: `⏳` + `turnId` typing, delayed live progress bubble, edit-in-place for text vs. clean delete for media/multi-message turns, and automatic continuation footer. |
+| **`src/agent-daemon/prompt-builder.js`** | Token-frugal initial, follow-up, and micro-summary prompt generators with special quoted-message recall directives. |
+| **`src/agent-daemon/bridge-server.js`** | Authenticated loopback HTTP bridge enforcing per-session Bearer tokens, chat locking, and `path.sep` sandbox path boundaries. |
+| **`src/agent-daemon/history-cleaner.js`** | 24/7 bot-only `agy` artifact cleaner (`brain/`, `conversations/`, `annotations/`) and stale `sandbox/sessions/` directory reaper. |
 
 ---
 
-## 2. Dual-Lane Concurrency & Live Thinking Feedback
+## 2. Hybrid "Thinking..." Feedback Matrix (`feedback-controller.js`)
 
-1. **Fast Lane (Light Tasks & Triage):**
-   - Serialized per `chatJid`, parallel across distinct chats up to `MAX_CONCURRENT_FAST_TURNS` (default: 5).
-   - Uses `WarmDispatcherPool` for ~2s warm turn latency and logs per-turn telemetry (`warm`, `total`, `model`).
-   - Group anti-spam throttling applies per-user cooldown (`USER_COOLDOWN_MS`), queue capacity caps (`MAX_QUEUE_SIZE`), and stale TTL (`QUEUE_TTL_MS`) for non-owners.
-2. **Fast-Path Heavy Routing:**
-   - Prompts containing clear heavy indicators (`git clone`, GitHub/GitLab/YouTube/TikTok/Instagram/AniList URLs, creating `.docx`/`.pdf`/`.xlsx`/`.pptx`/makalah/laporan/scripts, repository/document audits, or downloads) route directly to the Heavy Worker Pool without a Tier 1 triage hop.
-3. **Heavy Worker Pool (`MAX_CONCURRENT_WORKERS = 3`):**
-   - Runs up to 3 isolated heavy workers concurrently in ephemeral `sandbox/runs/<taskId>` directories.
-   - Overflow tasks enter `heavyTaskQueue` with **Owner Priority** (Owner tasks insert ahead of Non-Owner tasks, FIFO within priority) and notify the user of their exact queue position (`#N`) plus how to cancel (`!cancel`).
-4. **Live-Edited Status Bubble (`ENABLE_LIVE_STATUS_BUBBLE=true`):**
-   - Heavy tasks send one status bubble and edit it in place (throttled by `STATUS_EDIT_THROTTLE_MS`, default 2,500ms) as `agy` emits `step_update` tool events, then replace it with the final summary or completion notice on exit.
+| Scenario | Behavior |
+| :--- | :--- |
+| **Fast turn (< `THINKING_BUBBLE_DELAY_MS`, default 3s)** | React `⏳` + typing → direct reply with footer `> Balas chat ini untuk melanjutkan sesi chat` → react `✅`. Zero status bubble clutter. |
+| **Long turn — pure text output (≤ 3,600 chars)** | Delayed live progress bubble (`🧠 *Sedang berpikir...*` → throttled tool updates) → **edited in-place** into the final answer + footer → react `✅`. |
+| **Long turn — long text (> 3,600 chars)** | Temporary progress bubble is **deleted** → reply sent via auto-chunking (`splitLongMessage`) with footer on final chunk → react `✅`. |
+| **Long turn — media upload or multi-message MCP output** | Temporary progress bubble is **deleted** cleanly (never attempting impossible text-to-file edits); footer appended cleanly to final text message or as a minimal 1-line cue after media → react `✅`. |
+| **Timeout / error / abort** | Friendly Indonesian error/abort explanation (never a silent `❌`), plus terminal reaction (`❌` or `🚫`). |
 
 ---
 
-## 3. Built-In WhatsApp Commands
+## 3. Built-In WhatsApp Commands (All Support `!`, `.`, `/` Prefixes)
 
-Intercepted directly by `core/orchestrator.js` with zero LLM token usage:
-
-| Command | Access | Action |
+| Command | Access | Effect |
 | :--- | :--- | :--- |
-| **`!status`** | Owner | Reports socket status, Dispatcher/Worker models, Warm Pool readiness, Fast/Heavy active slots, queue length, `AGY_HISTORY_MODE`, tracked bot sessions count, and uptime. |
-| **`!jobs`** | All Users | Displays all active Heavy Worker slots (sender, Owner badge, elapsed seconds, task snippet) and queued tasks. |
-| **`!cancel`** | All Users | Cancels the sender's own active or queued heavy task(s). Owner may pass `!cancel <taskId>` to cancel a specific job. |
-| **`!flush`** / **`!flush-agy`** / **`!flush-history`** | Owner | Disposes idle warm sessions, flushes all non-busy bot-owned `agy` sessions from `brain/`, `conversations/`, and `annotations/`, and re-warms standby. |
-| **`!flush force`** | Owner | Same as `!flush`, without immediately spawning a new warm standby (leaves 0 bot sessions on disk until next chat). |
-| **`!purge`** | Owner | Schedules Supervisor compaction for Owner sessions and resets Owner chat state once active tasks finish. |
-| **`!abort`** | Owner | Aborts all active heavy workers, clears the heavy queue, and aborts any active fast turn in the current chat. |
-| **`!restart-wa`** | Owner | Sends `shutdown` to `whatsapp/index.js` and forks a fresh Baileys child process after 2 seconds. |
+| **`!help`** | All Users | Role-aware usage summary. |
+| **`!end`** / **`!cancel`** | All Users | Ends the replied session or sender's active session(s) in the current chat immediately. |
+| **`!admin <prompt>`** / **`!agent --elevated <prompt>`** | Owner | Starts an elevated `owner_only` (`🔒`) session inside a group chat. |
+| **`!model [name\|low\|medium\|high\|reset\|list]`** | Owner | Views or overrides model & effort **independently per chat** in SQLite `chat_settings`. |
+| **`!mute`** / **`!block`** & **`!unmute`** / **`!unblock`** | Owner | Disables or re-enables bot responses in the current chat (DM or group). Owner commands still work inside muted chats. |
+| **`!blockuser <@tag\|phone>`** / **`!unblockuser`** | Owner | Globally blocks or unblocks a specific user. |
+| **`!access [open\|whitelist\|allow\|disallow]`** | Owner | Switches global access mode (default `open`) or manages whitelisted chats. |
+| **`!status`** / **`!sessions`** | Owner | Shows daemon/gateway health, detected `bot_mode`, active chat model, standby pool, parallel sessions, and DB stats. |
+| **`!flush`** | Owner | Disposes standby sessions and flushes all idle bot-owned `agy` history from disk. |
 
 ---
 
-## 4. Session Lifecycle & Compaction
+## 4. Linux / VPS Deployment & Maintenance Runbook
 
-- **Per-Chat Isolation:** Each chat tracks its own turn count and idle timer (`IDLE_PURGE_MS`, default 10m). Non-owner chats reaching `MAX_SESSION_TURNS` (default 10) recycle only that chat's session without affecting other chats.
-- **Owner Compaction:** When an Owner session hits `MAX_SESSION_TURNS` or `!purge` is issued, `pendingCompaction` waits until all active fast turns and heavy workers drain, transitions to `COMPACTING` (blocking outbound WhatsApp routes with HTTP `403`), forks `core/compactor.js` with only Owner session logs, atomically updates `overview.md`, purges compacted Owner sessions, and resumes queued messages.
-
----
-
-## 5. Linux / VPS Deployment Runbook
-
-### 5.1 Prerequisites & Setup
+### 4.1 Prerequisites & Verification
 ```bash
-node -v        # >= 20.0.0
-git --version
+node -v        # >= 22.5.0 (Node 24 LTS recommended for node:sqlite)
 ffmpeg -version
 agy --version
-agy models     # Verify available Gemini 4 Hydrogen slugs
-```
-
-```bash
 cd /root/AgenticWhatsappBot
-npm install
 npm run check
-cp .env.example .env
+npm test
 ```
 
-Mirror MCP configuration if your Linux `agy` installation reads global config:
+### 4.2 MCP Config & Environment Setup
 ```bash
+cp .env.example .env
 mkdir -p ~/.gemini/config
 cp .agents/mcp_config.json ~/.gemini/config/mcp_config.json
 ```
 
-### 5.2 First-Time Pairing Code Authentication
+### 4.3 Starting Both Independent Services with PM2
 ```bash
-node whatsapp/index.js
-```
-Link via **WhatsApp > Linked Devices > Link with phone number**, wait for `Socket connected successfully`, then stop with `Ctrl+C`.
-
-### 5.3 Running 24/7 with PM2
-Use `--no-autorestart` so Exit Code `42` (`DisconnectReason.loggedOut`) halts cleanly instead of causing an authentication retry loop:
-
-```bash
-pm2 start core/orchestrator.js --name agentic-wa-bot --no-autorestart
+pm2 start ecosystem.config.cjs
 pm2 save
+npm run doctor
 ```
+- `wa-gateway` uses `autorestart: false` so Exit Code `42` stops cleanly without looping.
+- `agent-daemon` uses `autorestart: true` and stays online 24/7 (pausing automatically whenever `wa-gateway` is offline or logged out).
 
-Reloading after `.env` or code updates:
+### 4.4 Fast Recovery on Logout (`npm run relogin`)
 ```bash
-pm2 restart agentic-wa-bot --update-env
+npm run relogin
 ```
+1. Stops only `wa-gateway` (`agent-daemon` stays alive).
+2. Overwrites `data/wa-auth.db` and clears `data/logged-out.json`.
+3. Requests and prints the WhatsApp Pairing Code (`XXXX-XXXX`) directly in the terminal.
+4. Restarts only `wa-gateway` via PM2 once linked — `agent-daemon` reconnects and resumes automatically.
 
-### 5.4 Routine Operations
-- **Live logs:** `pm2 logs agentic-wa-bot` or `logs/messages.jsonl`
-- **Manual `agy` history cleanup:** `npm run flush` (or `!flush` / `!flush force` on WhatsApp)
-- **Syntax verification:** `npm run check`
-- **Re-pairing after logout (Exit Code `42`):** Clear `auth_info/` files (keep `.gitkeep`), run `node whatsapp/index.js`, then start PM2 again.
+### 4.5 Routine Maintenance Commands
+```bash
+npm run doctor                # Full health check (PM2, SQLite, IPC, disk, sentinel)
+npm run flush                 # Manual flush of bot-owned agy sessions (personal chats untouched)
+pm2 logs wa-gateway           # Inspect Baileys gateway logs
+pm2 logs agent-daemon         # Inspect agent runtime & session logs
+```

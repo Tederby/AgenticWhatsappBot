@@ -2,7 +2,7 @@
   "mcpServers": {
     "whatsapp": {
       "command": "node",
-      "args": ["/root/AgenticWhatsappBot/core/wa-mcp-server.js"]
+      "args": ["/root/AgenticWhatsappBot/src/mcp/wa-mcp-server.js"]
     }
   }
 }

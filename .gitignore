@@ -5,7 +5,11 @@ node_modules/
 .env
 overview.md
 
-# WhatsApp Session Auth Data
+# Runtime Data (SQLite DBs, Auth DB, IPC Socket, IPC Secret, Logout Sentinel)
+data/*
+!data/.gitkeep
+
+# Legacy WhatsApp Session Auth Data
 auth_info/*
 !auth_info/.gitkeep
 

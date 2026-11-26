@@ -1,0 +1,541 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  buildCompactSummaryPrompt,
+  buildFollowUpPrompt,
+  buildInitialSessionPrompt
+} from "./prompt-builder.js";
+import { TurnFeedbackController } from "./feedback-controller.js";
+
+/**
+ * Copies lazy-downloaded media into the session's own isolated `inbox/` folder
+ * so `agy --sandbox` can natively read images, stickers, PDFs, audio, and video via `read_file`.
+ */
+export function stageMediaIntoSandbox(mediaData, sandboxDir, rootDir) {
+  if (!mediaData || !sandboxDir) return mediaData;
+  const srcPath = mediaData.absolutePath
+    ? mediaData.absolutePath
+    : mediaData.filePath
+    ? path.isAbsolute(mediaData.filePath)
+      ? mediaData.filePath
+      : path.resolve(rootDir, mediaData.filePath)
+    : null;
+
+  if (!srcPath || !fs.existsSync(srcPath)) return mediaData;
+
+  const resolvedSandbox = path.resolve(sandboxDir);
+  if (path.resolve(srcPath).startsWith(resolvedSandbox + path.sep)) {
+    return { ...mediaData, filePath: path.resolve(srcPath), absolutePath: path.resolve(srcPath) };
+  }
+
+  try {
+    const inboxDir = path.join(resolvedSandbox, "inbox");
+    if (!fs.existsSync(inboxDir)) fs.mkdirSync(inboxDir, { recursive: true });
+    const baseName = path.basename(srcPath);
+    const destPath = path.join(inboxDir, baseName);
+    if (!fs.existsSync(destPath)) {
+      fs.copyFileSync(srcPath, destPath);
+    }
+    return {
+      ...mediaData,
+      originalPath: mediaData.filePath,
+      filePath: destPath,
+      absolutePath: destPath,
+      relativeSandboxPath: path.join("inbox", baseName).replace(/\\/g, "/")
+    };
+  } catch {
+    return mediaData;
+  }
+}
+
+function parseSummaryOutput(raw) {
+  const clean = String(raw || "").trim();
+  if (!clean) return { topic: null, summary: "" };
+  const topicMatch = clean.match(/Topik\s*:\s*(.+)/i);
+  const topic = topicMatch ? topicMatch[1].trim().slice(0, 100) : clean.split("\n")[0].slice(0, 80);
+  const summary = clean.replace(/\s+\n/g, "\n").slice(0, 380);
+  return { topic, summary };
+}
+
+/**
+ * Manages true parallel `!agent` sessions keyed by `sessionId` (NOT `chatJid`!):
+ * - Multiple `!agent` sessions in the same group run in parallel (up to `maxActiveSessions`).
+ * - Replies within the SAME session serialize cleanly via that session's FIFO queue.
+ * - Sliding TTL timer expires idle sessions, extracts a micro-overview before closing,
+ *   cleans sandbox + agy history, and transitions to `expired_unnotified` for one-shot ❌.
+ * - Survives `wa-gateway` logout/disconnect by pausing cleanly without restarting.
+ */
+export class SessionManager {
+  constructor({ config, db, agyPool, bridgeServer, historyCleaner, gatewayCall, logger = console }) {
+    this.config = config;
+    this.db = db;
+    this.agyPool = agyPool;
+    this.bridgeServer = bridgeServer;
+    this.historyCleaner = historyCleaner;
+    this.gatewayCall = gatewayCall;
+    this.logger = logger;
+
+    this.sessions = new Map(); // sessionId -> RuntimeSession
+    this.paused = true; // Starts paused until wa-gateway reports 'connected'
+    this.userLastStart = new Map(); // senderJid -> timestamp
+  }
+
+  setPaused(isPaused, reason = "") {
+    const changed = this.paused !== Boolean(isPaused);
+    this.paused = Boolean(isPaused);
+    if (changed) {
+      this.logger.info?.({ paused: this.paused, reason }, "[session-manager] Operational state changed");
+    }
+    if (!this.paused) {
+      this.agyPool.prewarm("both");
+    }
+  }
+
+  isPaused() {
+    return this.paused;
+  }
+
+  checkCooldown(senderJid, isOwner) {
+    if (isOwner || !this.config.userCooldownMs) return 0;
+    const last = this.userLastStart.get(senderJid) || 0;
+    const elapsed = Date.now() - last;
+    if (elapsed < this.config.userCooldownMs) {
+      return Math.ceil((this.config.userCooldownMs - elapsed) / 1000);
+    }
+    this.userLastStart.set(senderJid, Date.now());
+    return 0;
+  }
+
+  async startNewSession(msg, { promptText, isElevated = false, ownerOnly = false }) {
+    if (this.paused) {
+      return { ok: false, reason: "paused" };
+    }
+
+    if (this.sessions.size >= this.config.maxActiveSessions) {
+      // Try evicting the oldest idle session first if capacity is reached
+      const evicted = await this._evictOldestIdleIfPossible();
+      if (!evicted && this.sessions.size >= this.config.maxActiveSessions) {
+        await this.gatewayCall("send_message", {
+          to: msg.chatJid,
+          text: `⏳ *Semua slot sesi aktif sedang penuh (${this.sessions.size}/${this.config.maxActiveSessions}).* Coba lagi sebentar atau akhiri sesi lama dengan \`!end\`.`,
+          quoteMessageId: msg.id
+        }).catch(() => {});
+        return { ok: false, reason: "capacity_full" };
+      }
+    }
+
+    const chatSettings = this.db.getChatSettings(msg.chatJid);
+    const model = chatSettings.model || this.config.defaultModel;
+    const effort = chatSettings.effort || this.config.defaultEffort;
+
+    const sessionId = `ses_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+    const proc = this.agyPool.claim({
+      sessionId,
+      chatJid: msg.chatJid,
+      isOwner: Boolean(msg.isOwner),
+      isElevated: Boolean(isElevated),
+      model,
+      effort
+    });
+
+    const runtime = {
+      sessionId,
+      chatJid: msg.chatJid,
+      initiatorJid: msg.senderJid,
+      initiatorName: msg.senderName || msg.senderJid,
+      isOwnerInitiator: Boolean(msg.isOwner),
+      isElevated: Boolean(isElevated),
+      ownerOnly: Boolean(ownerOnly),
+      model,
+      effort,
+      proc,
+      sandboxDir: proc.sandboxDir,
+      queue: [],
+      running: false,
+      activeAbort: null,
+      turnCount: 0,
+      createdAt: Date.now(),
+      lastActiveAt: Date.now(),
+      ttlTimer: null,
+      closing: false
+    };
+
+    this.sessions.set(sessionId, runtime);
+    this.db.createSession({
+      sessionId,
+      chatJid: msg.chatJid,
+      initiatorJid: msg.senderJid,
+      initiatorName: msg.senderName || null,
+      isOwnerInitiator: Boolean(msg.isOwner),
+      isElevated: Boolean(isElevated),
+      ownerOnly: Boolean(ownerOnly),
+      model,
+      effort,
+      agyConversationId: proc.conversationId || null,
+      sandboxDir: proc.sandboxDir
+    });
+
+    this._resetTtlTimer(runtime);
+    this._enqueueTurn(runtime, { msg, promptText, isFirstTurn: true });
+    return { ok: true, sessionId };
+  }
+
+  async continueSession(sessionId, msg, { promptText }) {
+    if (this.paused) {
+      return { ok: false, reason: "paused" };
+    }
+    const runtime = this.sessions.get(sessionId);
+    if (!runtime || runtime.closing) {
+      // In-memory runtime already gone; treat as expired once
+      this.db.unbindSession(sessionId);
+      await this.gatewayCall("send_reaction", {
+        to: msg.chatJid,
+        messageId: msg.id,
+        key: msg.key,
+        emoji: "❌"
+      }).catch(() => {});
+      return { ok: false, reason: "expired" };
+    }
+
+    this._resetTtlTimer(runtime);
+
+    // If this session is currently busy running a turn, queue safely (FIFO) without interrupting it
+    if (runtime.running) {
+      const maxQueue = this.config.maxSessionQueueSize ?? 3;
+      if (runtime.queue.length >= maxQueue) {
+        this.gatewayCall("send_reaction", {
+          to: msg.chatJid,
+          messageId: msg.id,
+          key: msg.key,
+          emoji: "🚫"
+        }).catch(() => {});
+        return { ok: false, reason: "session_queue_full", sessionId };
+      }
+
+      this.gatewayCall("send_reaction", {
+        to: msg.chatJid,
+        messageId: msg.id,
+        key: msg.key,
+        emoji: "🕒"
+      }).catch(() => {});
+    }
+
+    this._enqueueTurn(runtime, { msg, promptText, isFirstTurn: false });
+    return { ok: true, sessionId, queued: runtime.running, queuePosition: runtime.queue.length };
+  }
+
+  async cancelOrEndSession({ sessionId = null, senderJid, chatJid, isOwner = false }) {
+    const targets = [];
+    if (sessionId) {
+      const s = this.sessions.get(sessionId);
+      if (s && (isOwner || s.initiatorJid === senderJid)) targets.push(s);
+    } else {
+      for (const s of this.sessions.values()) {
+        if (s.chatJid === chatJid && (isOwner || s.initiatorJid === senderJid)) {
+          targets.push(s);
+        }
+      }
+    }
+
+    let ended = 0;
+    for (const s of targets) {
+      try {
+        s.activeAbort?.abort();
+      } catch {}
+      s.queue.length = 0;
+      await this.expireSession(s.sessionId, { skipSummary: true, reason: "manual_end" });
+      ended++;
+    }
+    return ended;
+  }
+
+  _enqueueTurn(runtime, item) {
+    runtime.queue.push(item);
+    if (!runtime.running) {
+      setImmediate(() => this._drainSessionQueue(runtime));
+    }
+  }
+
+  async _drainSessionQueue(runtime) {
+    if (runtime.running || runtime.closing) return;
+    const next = runtime.queue.shift();
+    if (!next) return;
+
+    runtime.running = true;
+    const { msg, promptText, isFirstTurn } = next;
+    const turnId = `turn_${Date.now()}_${crypto.randomBytes(2).toString("hex")}`;
+    const abortController = new AbortController();
+    runtime.activeAbort = abortController;
+
+    const timeoutMs = runtime.isElevated
+      ? this.config.turnTimeoutMs
+      : this.config.sandboxedTurnTimeoutMs;
+
+    const feedback = new TurnFeedbackController({
+      gatewayCall: this.gatewayCall,
+      db: this.db,
+      config: this.config,
+      chatJid: runtime.chatJid,
+      triggerMsgId: msg.id,
+      triggerKey: msg.key,
+      sessionId: runtime.sessionId,
+      turnId,
+      isElevated: runtime.isElevated,
+      timeoutMs
+    });
+
+    this.bridgeServer.setTokenFeedback(runtime.proc.processToken, feedback);
+    await feedback.start();
+
+    try {
+      // Lazy media downloads strictly on demand for triggered / active turns
+      // Stage into session sandbox/inbox/ so `agy --sandbox` can always inspect them via read_file
+      let attachedMedia = null;
+      if (msg.media) {
+        try {
+          const dl = await this.gatewayCall("download_media", { messageId: msg.id });
+          if (dl?.ok && dl.data) {
+            attachedMedia = stageMediaIntoSandbox(dl.data, runtime.sandboxDir, this.config.rootDir);
+          }
+        } catch (err) {
+          this.logger.warn?.({ err: err.message, msgId: msg.id }, "[session-manager] Attached media download warning");
+        }
+      }
+
+      let quotedMedia = null;
+      if (msg.quoted?.id && msg.quoted?.hasMedia) {
+        try {
+          const dl = await this.gatewayCall("download_media", { messageId: msg.quoted.id });
+          if (dl?.ok && dl.data) {
+            quotedMedia = stageMediaIntoSandbox(dl.data, runtime.sandboxDir, this.config.rootDir);
+          }
+        } catch (err) {
+          this.logger.warn?.(
+            { err: err.message, quotedId: msg.quoted.id },
+            "[session-manager] Quoted media download warning"
+          );
+        }
+      }
+
+      // If process died unexpectedly between turns, respawn a fresh warm one for this session
+      if (runtime.proc.closed) {
+        this.bridgeServer.revokeToken(runtime.proc.processToken);
+        runtime.proc = this.agyPool.claim({
+          sessionId: runtime.sessionId,
+          chatJid: runtime.chatJid,
+          isOwner: runtime.isOwnerInitiator,
+          isElevated: runtime.isElevated,
+          model: runtime.model,
+          effort: runtime.effort
+        });
+        runtime.sandboxDir = runtime.proc.sandboxDir;
+        this.bridgeServer.setTokenFeedback(runtime.proc.processToken, feedback);
+      }
+
+      let prompt;
+      if (isFirstTurn) {
+        const recentOverviews = this.db.getRecentOverviews(
+          runtime.chatJid,
+          3,
+          24 * 60 * 60 * 1000
+        );
+        prompt = buildInitialSessionPrompt({
+          msg,
+          promptText,
+          session: runtime,
+          attachedMedia,
+          quotedMedia,
+          recentOverviews,
+          projectsDir: this.config.projectsDir
+        });
+      } else {
+        prompt = buildFollowUpPrompt({
+          msg,
+          promptText,
+          attachedMedia,
+          quotedMedia
+        });
+      }
+
+      const result = await runtime.proc.sendTurn(prompt, {
+        timeoutMs,
+        signal: abortController.signal,
+        onProgress: (progress) => feedback.onProgress(progress)
+      });
+
+      runtime.turnCount++;
+      runtime.lastActiveAt = Date.now();
+      this.db.touchSession(runtime.sessionId, {
+        incrementTurn: true,
+        agyConversationId: result?.conversationId || runtime.proc.conversationId || null
+      });
+
+      await feedback.finish({
+        ok: Boolean(result?.ok),
+        stdout: result?.stdout || "",
+        aborted: Boolean(result?.aborted),
+        timedOut: Boolean(result?.timedOut),
+        errorMessage: !result?.ok ? result?.stderr : null
+      });
+    } catch (err) {
+      this.logger.error?.({ err, sessionId: runtime.sessionId }, "[session-manager] Turn execution failed");
+      await feedback.finish({
+        ok: false,
+        errorMessage: err instanceof Error ? err.message : String(err)
+      });
+    } finally {
+      this.bridgeServer.setTokenFeedback(runtime.proc.processToken, null);
+      runtime.activeAbort = null;
+      runtime.running = false;
+      this._resetTtlTimer(runtime);
+
+      if (!runtime.closing && runtime.queue.length > 0) {
+        setImmediate(() => this._drainSessionQueue(runtime));
+      }
+    }
+  }
+
+  _resetTtlTimer(runtime) {
+    if (runtime.ttlTimer) clearTimeout(runtime.ttlTimer);
+    if (runtime.closing) return;
+    runtime.ttlTimer = setTimeout(() => {
+      if (runtime.running) {
+        // Never expire mid-turn; re-check after current turn finishes
+        this._resetTtlTimer(runtime);
+        return;
+      }
+      this.expireSession(runtime.sessionId, { reason: "ttl_idle" }).catch(() => {});
+    }, this.config.sessionTtlMs);
+    if (runtime.ttlTimer.unref) runtime.ttlTimer.unref();
+  }
+
+  async _evictOldestIdleIfPossible() {
+    let oldest = null;
+    for (const s of this.sessions.values()) {
+      if (!s.running && !s.closing) {
+        if (!oldest || s.lastActiveAt < oldest.lastActiveAt) {
+          oldest = s;
+        }
+      }
+    }
+    if (!oldest) return false;
+    await this.expireSession(oldest.sessionId, { reason: "capacity_evict" });
+    return true;
+  }
+
+  /**
+   * Gracefully expires a session:
+   * 1. Extracts a micro-overview (<=350 chars) while agy is still warm (zero cold-start).
+   * 2. Disposes agy process, revokes bridge token, removes sandbox dir & agy brain history.
+   * 3. Marks session `expired_unnotified` so the first stale reply triggers 1x ❌ + unbind.
+   */
+  async expireSession(sessionId, { skipSummary = false, reason = "ttl_idle" } = {}) {
+    const runtime = this.sessions.get(sessionId);
+    if (!runtime || runtime.closing) return;
+
+    runtime.closing = true;
+    if (runtime.ttlTimer) clearTimeout(runtime.ttlTimer);
+    this.sessions.delete(sessionId);
+
+    this.logger.info?.(
+      { sessionId, chatJid: runtime.chatJid, turns: runtime.turnCount, reason },
+      "[session-manager] Expiring session"
+    );
+
+    // 1. Optional compact micro-summary while process is warm & idle
+    if (!skipSummary && runtime.turnCount >= 1 && !runtime.proc.closed && !runtime.proc.busy) {
+      try {
+        this.bridgeServer.setTokenDisabled(runtime.proc.processToken, true);
+        const sumRes = await runtime.proc.sendTurn(buildCompactSummaryPrompt(), {
+          timeoutMs: 20000
+        });
+        if (sumRes?.ok && sumRes.stdout) {
+          const { topic, summary } = parseSummaryOutput(sumRes.stdout);
+          if (summary) {
+            this.db.saveSessionOverview({
+              sessionId: runtime.sessionId,
+              chatJid: runtime.chatJid,
+              topic,
+              summary
+            });
+          }
+        }
+      } catch (err) {
+        this.logger.warn?.({ err: err.message, sessionId }, "[session-manager] Micro-summary skipped");
+      }
+    }
+
+    // 2. Dispose process + revoke token + clean sandbox dir
+    const convId = runtime.proc.conversationId;
+    this.bridgeServer.revokeToken(runtime.proc.processToken);
+    runtime.proc.dispose();
+
+    // Delay slightly so agy releases handles before deleting sandbox/history
+    const sandboxToClean = runtime.sandboxDir;
+    setTimeout(() => {
+      this.historyCleaner.cleanupSandboxDir(sandboxToClean);
+      if (convId && this.config.cleanupAgyHistory && this.config.agyHistoryMode === "auto") {
+        this.historyCleaner.deleteConversationArtifacts(convId);
+      }
+    }, 1800).unref?.();
+
+    // 3. Transition DB state -> expired_unnotified (ready for 1x ❌ on next reply, then unbind)
+    this.db.markSessionExpiredUnnotified(sessionId);
+  }
+
+  getActiveConversationIds() {
+    const ids = [...this.agyPool.getStandbyConversationIds()];
+    for (const s of this.sessions.values()) {
+      if (s.proc?.conversationId && !s.proc.closed) ids.push(s.proc.conversationId);
+    }
+    return ids;
+  }
+
+  getActiveSandboxDirs() {
+    const dirs = [];
+    for (const s of this.sessions.values()) {
+      if (s.sandboxDir) dirs.push(s.sandboxDir);
+    }
+    for (const profile of ["sandboxed", "elevated"]) {
+      const p = this.agyPool.standby?.[profile];
+      if (p?.sandboxDir) dirs.push(p.sandboxDir);
+    }
+    return dirs;
+  }
+
+  listRuntimeSessions() {
+    const list = [];
+    for (const s of this.sessions.values()) {
+      list.push({
+        sessionId: s.sessionId,
+        chatJid: s.chatJid,
+        initiatorName: s.initiatorName,
+        isElevated: s.isElevated,
+        model: s.model,
+        effort: s.effort,
+        running: s.running,
+        queuedTurns: s.queue.length,
+        turnCount: s.turnCount,
+        idleSeconds: Math.floor((Date.now() - s.lastActiveAt) / 1000)
+      });
+    }
+    return list;
+  }
+
+  async shutdownAll() {
+    for (const s of this.sessions.values()) {
+      try {
+        s.activeAbort?.abort();
+      } catch {}
+      if (s.ttlTimer) clearTimeout(s.ttlTimer);
+      this.bridgeServer.revokeToken(s.proc.processToken);
+      s.proc.dispose();
+      this.db.markSessionExpiredUnnotified(s.sessionId);
+    }
+    this.sessions.clear();
+    this.agyPool.disposeStandby();
+  }
+}
+
+export default SessionManager;

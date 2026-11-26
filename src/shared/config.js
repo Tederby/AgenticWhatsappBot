@@ -1,0 +1,240 @@
+import dotenv from "dotenv";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
+
+// Load .env silently so stdout stays clean for MCP / CLI framing
+dotenv.config({ quiet: true });
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+function parseList(val, fallback = []) {
+  if (!val || typeof val !== "string") return [...fallback];
+  const items = val
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return items.length > 0 ? items : [...fallback];
+}
+
+function parseLowerList(val, fallback = []) {
+  return Array.from(new Set(parseList(val, fallback).map((s) => s.toLowerCase())));
+}
+
+function parseBool(val, defaultValue) {
+  if (val === undefined || val === null || val === "") return defaultValue;
+  const s = String(val).trim().toLowerCase();
+  if (["true", "1", "yes", "on"].includes(s)) return true;
+  if (["false", "0", "no", "off"].includes(s)) return false;
+  return defaultValue;
+}
+
+function parseIntSafe(val, defaultValue, min = 0) {
+  if (val === undefined || val === null || val === "") return defaultValue;
+  const n = Number.parseInt(String(val), 10);
+  if (!Number.isFinite(n) || n < min) return defaultValue;
+  return n;
+}
+
+const ConfigSchema = z.object({
+  botMode: z.enum(["auto", "self", "dedicated"]),
+  ownerJids: z.array(z.string()),
+  ownerLids: z.array(z.string()),
+  botJids: z.array(z.string()),
+
+  commandPrefixes: z.array(z.string().min(1)).min(1),
+  aiTriggerWords: z.array(z.string().min(1)).min(1),
+  adminTriggerWords: z.array(z.string().min(1)).min(1),
+  allowMentionTrigger: z.boolean(),
+  allowOwnerDmDirect: z.boolean(),
+
+  pairingPhoneNumber: z.string().nullable(),
+
+  agyBin: z.string().min(1),
+  defaultModel: z.string().min(1),
+  defaultEffort: z.enum(["low", "medium", "high", "xhigh", "max"]),
+  sessionTtlMs: z.number().int().min(10000),
+  expiredRetentionMs: z.number().int().min(60000),
+  turnTimeoutMs: z.number().int().min(10000),
+  sandboxedTurnTimeoutMs: z.number().int().min(10000),
+  maxActiveSessions: z.number().int().min(1).max(20),
+  maxSessionQueueSize: z.number().int().min(1).max(20),
+  prewarmSandboxed: z.boolean(),
+  prewarmOwner: z.boolean(),
+
+  enableLiveStatusBubble: z.boolean(),
+  thinkingBubbleDelayMs: z.number().int().min(500),
+  statusEditThrottleMs: z.number().int().min(1000),
+  userCooldownMs: z.number().int().min(0),
+
+  agyHistoryMode: z.enum(["auto", "manual"]),
+  cleanupAgyHistory: z.boolean(),
+  historyRetentionHours: z.number().int().min(1),
+
+  tempMediaTtlHours: z.number().int().min(1),
+  tempMediaMaxMb: z.number().int().min(10),
+
+  internalBridgePort: z.number().int().min(1024).max(65535),
+  logLevel: z.enum(["fatal", "error", "warn", "info", "debug", "trace"]),
+  maxLogBytes: z.number().int().min(1024 * 1024),
+
+  rootDir: z.string(),
+  dataDir: z.string(),
+  botDbPath: z.string(),
+  authDbPath: z.string(),
+  legacyAuthDir: z.string(),
+  sentinelPath: z.string(),
+  ipcSocketPath: z.string(),
+  ipcSecretPath: z.string(),
+  sandboxDir: z.string(),
+  sessionsDir: z.string(),
+  projectsDir: z.string(),
+  tempMediaDir: z.string(),
+  logsDir: z.string()
+});
+
+export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
+  const dataDir = path.join(rootDir, "data");
+  const rawMode = (env.BOT_MODE || "auto").trim().toLowerCase();
+  const botMode = ["auto", "self", "dedicated"].includes(rawMode) ? rawMode : "auto";
+
+  const rawEffort = (env.DEFAULT_EFFORT || env.WORKER_EFFORT || env.AGY_EFFORT || "medium")
+    .trim()
+    .toLowerCase();
+  const defaultEffort = ["low", "medium", "high", "xhigh", "max"].includes(rawEffort)
+    ? rawEffort
+    : "medium";
+
+  const rawHistoryMode = (env.AGY_HISTORY_MODE || "auto").trim().toLowerCase();
+  const agyHistoryMode = rawHistoryMode === "manual" ? "manual" : "auto";
+
+  const rawLogLevel = (env.LOG_LEVEL || "info").trim().toLowerCase();
+  const logLevel = ["fatal", "error", "warn", "info", "debug", "trace"].includes(rawLogLevel)
+    ? rawLogLevel
+    : "info";
+
+  const pairingDigits = (env.PAIRING_PHONE_NUMBER || "").replace(/\D/g, "");
+
+  // Support legacy TRIGGER_PREFIX alongside new COMMAND_PREFIXES + AI_TRIGGER_WORDS
+  const commandPrefixes = parseList(env.COMMAND_PREFIXES, ["!", ".", "/"]);
+  const aiTriggerWords = parseLowerList(env.AI_TRIGGER_WORDS, ["agent", "ai"]);
+  const adminTriggerWords = parseLowerList(env.ADMIN_TRIGGER_WORDS, ["admin"]);
+
+  const candidate = {
+    botMode,
+    ownerJids: parseLowerList(env.OWNER_JIDS, []),
+    ownerLids: parseLowerList(env.OWNER_LIDS, []),
+    botJids: parseLowerList(env.BOT_JIDS, []),
+
+    commandPrefixes,
+    aiTriggerWords,
+    adminTriggerWords,
+    allowMentionTrigger: parseBool(env.ALLOW_MENTION_TRIGGER, false),
+    allowOwnerDmDirect: parseBool(env.ALLOW_OWNER_DM_DIRECT, false),
+
+    pairingPhoneNumber: pairingDigits || null,
+
+    agyBin: (env.AGY_BIN || "agy").trim(),
+    defaultModel: (
+      env.DEFAULT_MODEL ||
+      env.WORKER_MODEL ||
+      env.AGY_MODEL ||
+      "gemini-4-hydrogen-medium"
+    ).trim(),
+    defaultEffort,
+
+    sessionTtlMs: parseIntSafe(env.SESSION_TTL_MS || env.IDLE_PURGE_MS, 600000, 10000),
+    expiredRetentionMs: parseIntSafe(env.EXPIRED_RETENTION_MS, 24 * 60 * 60 * 1000, 60000),
+    turnTimeoutMs: parseIntSafe(env.TURN_TIMEOUT_MS || env.WORKER_TIMEOUT_MS, 300000, 10000),
+    sandboxedTurnTimeoutMs: parseIntSafe(
+      env.SANDBOXED_TURN_TIMEOUT_MS || env.NON_OWNER_WORKER_TIMEOUT_MS,
+      180000,
+      10000
+    ),
+    maxActiveSessions: parseIntSafe(env.MAX_ACTIVE_SESSIONS, 5, 1),
+    maxSessionQueueSize: parseIntSafe(env.MAX_SESSION_QUEUE_SIZE, 3, 1),
+    prewarmSandboxed: parseBool(env.PREWARM_SANDBOXED, true),
+    prewarmOwner: parseBool(env.PREWARM_OWNER, true),
+
+    enableLiveStatusBubble: parseBool(env.ENABLE_LIVE_STATUS_BUBBLE, true),
+    thinkingBubbleDelayMs: parseIntSafe(env.THINKING_BUBBLE_DELAY_MS, 3000, 500),
+    statusEditThrottleMs: parseIntSafe(env.STATUS_EDIT_THROTTLE_MS, 2500, 1000),
+    userCooldownMs: parseIntSafe(env.USER_COOLDOWN_MS, 3000, 0),
+
+    agyHistoryMode,
+    cleanupAgyHistory: parseBool(env.CLEANUP_AGY_HISTORY, true),
+    historyRetentionHours: parseIntSafe(env.HISTORY_RETENTION_HOURS, 24, 1),
+
+    tempMediaTtlHours: parseIntSafe(env.TEMP_MEDIA_TTL_HOURS, 24, 1),
+    tempMediaMaxMb: parseIntSafe(env.TEMP_MEDIA_MAX_MB, 200, 10),
+
+    internalBridgePort: parseIntSafe(env.INTERNAL_BRIDGE_PORT, 39173, 1024),
+    logLevel,
+    maxLogBytes: parseIntSafe(env.MAX_LOG_BYTES, 10 * 1024 * 1024, 1024 * 1024),
+
+    rootDir,
+    dataDir,
+    botDbPath: env.BOT_DB_PATH ? path.resolve(rootDir, env.BOT_DB_PATH) : path.join(dataDir, "bot.db"),
+    authDbPath: env.AUTH_DB_PATH ? path.resolve(rootDir, env.AUTH_DB_PATH) : path.join(dataDir, "wa-auth.db"),
+    legacyAuthDir: path.join(rootDir, "auth_info"),
+    sentinelPath: path.join(dataDir, "logged-out.json"),
+    ipcSocketPath: env.IPC_SOCKET_PATH
+      ? path.resolve(rootDir, env.IPC_SOCKET_PATH)
+      : path.join(dataDir, "gateway.sock"),
+    ipcSecretPath: path.join(dataDir, "ipc.secret"),
+    sandboxDir: path.join(rootDir, "sandbox"),
+    sessionsDir: path.join(rootDir, "sandbox", "sessions"),
+    projectsDir: path.join(rootDir, "sandbox", "projects"),
+    tempMediaDir: path.join(rootDir, "temp", "media"),
+    logsDir: path.join(rootDir, "logs")
+  };
+
+  return ConfigSchema.parse(candidate);
+}
+
+export function ensureDirectories(cfg = config) {
+  const dirs = [
+    cfg.dataDir,
+    cfg.sandboxDir,
+    cfg.sessionsDir,
+    cfg.projectsDir,
+    cfg.tempMediaDir,
+    cfg.logsDir
+  ];
+  for (const dir of dirs) {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+  }
+}
+
+/**
+ * Loads or generates a persistent 256-bit shared secret for local IPC authentication
+ * between wa-gateway and agent-daemon (file mode 0600).
+ */
+export function ensureIpcSecret(cfg = config, env = process.env) {
+  if (env.IPC_SHARED_SECRET && env.IPC_SHARED_SECRET.trim().length >= 16) {
+    return env.IPC_SHARED_SECRET.trim();
+  }
+  ensureDirectories(cfg);
+  try {
+    if (fs.existsSync(cfg.ipcSecretPath)) {
+      const existing = fs.readFileSync(cfg.ipcSecretPath, "utf-8").trim();
+      if (existing.length >= 16) return existing;
+    }
+  } catch {}
+  const secret = crypto.randomBytes(32).toString("hex");
+  fs.writeFileSync(cfg.ipcSecretPath, secret + "\n", { encoding: "utf-8", mode: 0o600 });
+  return secret;
+}
+
+export const MODEL_SHORTCUTS = {
+  low: { model: "gemini-4-hydrogen-low", effort: "low" },
+  medium: { model: "gemini-4-hydrogen-medium", effort: "medium" },
+  high: { model: "gemini-4-hydrogen-high", effort: "high" }
+};
+
+export const config = loadConfig();
+export default config;

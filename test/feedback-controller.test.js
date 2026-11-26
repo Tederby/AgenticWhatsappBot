@@ -1,0 +1,103 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { BotDatabase } from "../src/shared/db.js";
+import { PresenceManager } from "../src/gateway/presence.js";
+import { splitLongMessage } from "../src/gateway/actions.js";
+import {
+  NORMAL_SESSION_FOOTER,
+  TurnFeedbackController
+} from "../src/agent-daemon/feedback-controller.js";
+
+test("PresenceManager ref-counts per turnId so parallel turns never kill each other's typing", () => {
+  const emitted = [];
+  const pm = new PresenceManager((jid, presence) => emitted.push({ jid, presence }), {
+    heartbeatMs: 60000
+  });
+
+  pm.acquire("g1@g.us", "turn_1", "composing");
+  pm.acquire("g1@g.us", "turn_2", "composing");
+  // Releasing turn_1 MUST NOT send paused while turn_2 is still active
+  pm.release("g1@g.us", "turn_1");
+  assert.equal(emitted.filter((e) => e.presence === "paused").length, 0);
+
+  // Releasing turn_2 finally sends paused
+  pm.release("g1@g.us", "turn_2");
+  assert.equal(emitted.filter((e) => e.presence === "paused").length, 1);
+  pm.clearAll();
+});
+
+test("splitLongMessage chunks cleanly and balances code fences", () => {
+  const block = "```js\n" + "console.log('line');\n".repeat(120) + "```";
+  const chunks = splitLongMessage(block, 500);
+  assert.ok(chunks.length >= 2);
+  for (const c of chunks) {
+    const fences = (c.match(/```/g) || []).length;
+    assert.equal(fences % 2, 0, "Each chunk must have balanced code fences");
+  }
+});
+
+test("TurnFeedbackController edits thinking bubble on text-only output & DELETES bubble on media upload", async () => {
+  const db = new BotDatabase(":memory:");
+  db.createSession({
+    sessionId: "ses_fb",
+    chatJid: "g1@g.us",
+    initiatorJid: "u1@s.whatsapp.net"
+  });
+
+  // Case 1: Slow text-only output -> edit bubble into final answer + footer
+  const calls1 = [];
+  let seq = 1;
+  const gateway1 = async (method, params) => {
+    calls1.push({ method, params });
+    if (method === "send_message") return { ok: true, messageId: `bot_${seq++}` };
+    return { ok: true };
+  };
+
+  const fb1 = new TurnFeedbackController({
+    gatewayCall: gateway1,
+    db,
+    config: { enableLiveStatusBubble: true, thinkingBubbleDelayMs: 20, statusEditThrottleMs: 10 },
+    chatJid: "g1@g.us",
+    triggerMsgId: "u_msg_1",
+    sessionId: "ses_fb",
+    turnId: "t1",
+    isElevated: false
+  });
+  await fb1.start();
+  await new Promise((r) => setTimeout(r, 40)); // Wait for thinking bubble
+  await fb1.finish({ ok: true, stdout: "Ini jawabannya!" });
+
+  const editCall = calls1.find((c) => c.method === "edit_message");
+  assert.ok(editCall, "Should edit thinking bubble in place for text-only output");
+  assert.ok(editCall.params.text.includes("Ini jawabannya!"));
+  assert.ok(editCall.params.text.includes(NORMAL_SESSION_FOOTER));
+
+  // Case 2: Media upload -> DELETE temporary thinking bubble cleanly (no edit-to-file crash!)
+  const calls2 = [];
+  const gateway2 = async (method, params) => {
+    calls2.push({ method, params });
+    if (method === "send_message") return { ok: true, messageId: `bot_${seq++}` };
+    return { ok: true };
+  };
+
+  const fb2 = new TurnFeedbackController({
+    gatewayCall: gateway2,
+    db,
+    config: { enableLiveStatusBubble: true, thinkingBubbleDelayMs: 20, statusEditThrottleMs: 10 },
+    chatJid: "g1@g.us",
+    triggerMsgId: "u_msg_2",
+    sessionId: "ses_fb",
+    turnId: "t2",
+    isElevated: false
+  });
+  await fb2.start();
+  await new Promise((r) => setTimeout(r, 40));
+  fb2.recordOutbound("media_msg_99", { kind: "media" });
+  await fb2.finish({ ok: true, stdout: "" });
+
+  const deleteCall = calls2.find((c) => c.method === "delete_message");
+  assert.ok(deleteCall, "Must DELETE temporary thinking bubble when media was sent");
+  assert.equal(db.findSessionByBotMessageId("media_msg_99")?.sessionId, "ses_fb");
+
+  db.close();
+});

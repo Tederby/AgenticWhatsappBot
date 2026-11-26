@@ -1,36 +1,31 @@
-# AgenticWhatsappBot Technical Documentation Index
+# AgenticWhatsappBot v2 Technical Documentation Index
 
-Welcome to the internal engineering documentation for **AgenticWhatsappBot**.
+Welcome to the authoritative engineering documentation for **AgenticWhatsappBot v2**.
 
-> **CRITICAL RULE FOR AI AGENTS (Worker `agy`):**  
-> The entire `docs/` directory is an **authoritative, read-only** technical specification.  
-> Worker agents must **NEVER** modify, overwrite, delete, or create files within `docs/`. Use these documents strictly as reference ground truth to inform code generation, debugging, and tool interactions.
+> **CRITICAL RULE FOR AI AGENTS (`agy`):**
+> The entire `docs/` directory is an **authoritative, read-only** technical specification.
+> Agent sessions must **NEVER** modify, overwrite, delete, or create files within `docs/`. Use these documents strictly as ground truth for architecture, tool schemas, and operational contracts.
 
 ---
 
 ## 1. Documentation Map
 
-| Document | Primary Scope | Status |
+| Document | Primary Scope | Version |
 | :--- | :--- | :--- |
-| **[`01-OVERVIEW.md`](./01-OVERVIEW.md)** | Core vision, phone number modes (`self` vs. `dedicated`), trigger mechanics, 3-tier Hydrogen architecture, WhatsApp MCP concept, and trust boundaries. | Current |
-| **[`02-ARCHITECTURE.md`](./02-ARCHITECTURE.md)** | Directory access control matrix, multi-process topology, IPC JSON contracts, Dual-Lane concurrency, per-turn outbound tracking, and data flow diagrams. | Current |
-| **[`03-AGY-AND-MCP.md`](./03-AGY-AND-MCP.md)** | `agy` Warm persistent `stream-json` protocol, 1-shot streaming workers, `--sandbox` isolation, 12 WhatsApp MCP tools schema, and tracked bot-only history flush. | Current |
-| **[`04-WHATSAPP-BAILEYS.md`](./04-WHATSAPP-BAILEYS.md)** | Baileys v7 socket child process, JID/LID resolver, accurate MIME dispatch, quoted media download, live typing presence heartbeat, meta actions, and meta-coding invariants. | Current |
-| **[`05-ORCHESTRATOR-SUPERVISOR.md`](./05-ORCHESTRATOR-SUPERVISOR.md)** | Master orchestrator, 3-slot Heavy Worker Pool with Owner priority queue, live-edited status bubbles, built-in commands (`!status`, `!jobs`, `!cancel`, `!flush`, `!purge`, `!abort`), Supervisor compaction, and Linux/PM2 runbook. | Current |
+| **[`01-OVERVIEW.md`](./01-OVERVIEW.md)** | Core v2 vision, adaptive `BOT_MODE` (`auto` -> `self`/`dedicated`), multi-prefix triggers, parallel `!agent` threads, reply-to-AI TTL & one-shot `❌`, access control, and security boundaries. | v2.0.0 |
+| **[`02-ARCHITECTURE.md`](./02-ARCHITECTURE.md)** | Directory access matrix, 2-process PM2 topology (`wa-gateway` & `agent-daemon`), authenticated Unix Socket IPC contract, SQLite WAL + FTS5 schema, Bearer-token HTTP bridge, and Exit Code `42` pause/relogin flows. | v2.0.0 |
+| **[`03-AGY-AND-MCP.md`](./03-AGY-AND-MCP.md)** | Unified Warm `stream-json` Pool (sandboxed + elevated standbys), per-chat `!model` overrides, pull-based chat recall & quote protocol, compact session overviews, 24/7 `AgyHistoryCleaner`, and full 15-tool WhatsApp MCP schema. | v2.0.0 |
+| **[`04-WHATSAPP-BAILEYS.md`](./04-WHATSAPP-BAILEYS.md)** | Process 1 (`wa-gateway`): Baileys v7 runtime, SQLite Auth Store (`data/wa-auth.db`) + legacy migration, JID/LID sync, lazy media downloads, async `ffmpeg` stickers & Opus PTT, `turnId` presence heartbeat, auto-chunking, and `check_number`. | v2.0.0 |
+| **[`05-ORCHESTRATOR-SUPERVISOR.md`](./05-ORCHESTRATOR-SUPERVISOR.md)** | Process 2 (`agent-daemon`): Multi-prefix router, parallel `SessionManager`, hybrid thinking feedback controller (edit vs. delete for media), built-in commands, PM2 2-process deployment runbook, `npm run relogin`, `npm run doctor`, and testing. | v2.0.0 |
 
 ---
 
 ## 2. "When to Read What" Decision Table
 
-Consult this decision matrix before taking action:
-
 | Task / Context | Primary Document | Secondary Cross-Reference | Key Takeaway / Guardrail |
 | :--- | :--- | :--- | :--- |
-| **Waking up in a fresh session / Self-orientation** | `docs/README.md` | `overview.md` | Review runtime facts and active owner tasks before inspecting code. |
-| **Editing or fixing `whatsapp/` code** | `docs/04-WHATSAPP-BAILEYS.md` | `docs/02-ARCHITECTURE.md` | Meta-coding is permitted only in `whatsapp/` on an `agent/*` branch. Run `npm run check` and await owner sign-off before restart. |
-| **Investigating IPC contracts, concurrency, or crashes** | `docs/02-ARCHITECTURE.md` | `docs/05-ORCHESTRATOR-SUPERVISOR.md` | Validate IPC schemas, `X-Turn-Id` outbound tracking, and Exit Code `42` (`loggedOut` hard stop). |
-| **Executing WhatsApp actions via MCP tools** | `docs/03-AGY-AND-MCP.md` | `docs/04-WHATSAPP-BAILEYS.md` | Use the 12 MCP tools (`wa_send_message`, `wa_send_media`, `wa_send_sticker`, `wa_edit_message`, `wa_send_poll`, `wa_set_presence`, etc.). |
-| **Handling incoming or quoted media and chat logs** | `docs/04-WHATSAPP-BAILEYS.md` | `docs/01-OVERVIEW.md` | Media lives in `temp/media/` (24h TTL / 200MB quota). Logs reside in `logs/messages.jsonl`. |
-| **Cloning repos, generating `.docx`/`.pdf`, or testing untrusted code** | `docs/01-OVERVIEW.md` | `docs/02-ARCHITECTURE.md` | Heavy jobs run inside ephemeral `sandbox/runs/<taskId>`. Owner persistent work may use `sandbox/projects/`. |
-| **Processing messages from non-owner senders** | `docs/01-OVERVIEW.md` | `docs/03-AGY-AND-MCP.md` | Non-owner turns run with `agy --sandbox`, isolated `cwd`, and `AGY_ALLOWED_CHAT_JID` enforcement. Never persisted into `overview.md`. |
-| **Managing `agy` session history and compaction** | `docs/03-AGY-AND-MCP.md` | `docs/05-ORCHESTRATOR-SUPERVISOR.md` | Bot-owned sessions are tracked in `logs/bot-agy-sessions.json` (`AGY_HISTORY_MODE=auto\|manual`), flushable via `!flush` or `npm run flush`. |
+| **Understanding v2 session UX & permissions** | `docs/01-OVERVIEW.md` | `docs/05-ORCHESTRATOR-SUPERVISOR.md` | Each `!agent` spawns an independent parallel session; groups default to Sandboxed, Owner elevated sessions are `owner_only` (`🔒`). |
+| **Inspecting 2-process IPC, SQLite schema, or Bridge auth** | `docs/02-ARCHITECTURE.md` | `docs/03-AGY-AND-MCP.md` | `wa-gateway` and `agent-daemon` communicate over `data/gateway.sock` (`0o600` + shared secret); MCP calls require per-session Bearer tokens. |
+| **Calling WhatsApp MCP tools (15 tools)** | `docs/03-AGY-AND-MCP.md` | `.agents/skills/whatsapp-features/SKILL.md` | Use `wa_chat_context` & `wa_search_messages` (FTS5) for pull-based recall, `wa_check_number` for number checks, and `wa_send_media` for media/documents/PTT. |
+| **Working on Baileys socket, SQLite auth, or media transcoding** | `docs/04-WHATSAPP-BAILEYS.md` | `docs/02-ARCHITECTURE.md` | Media download is lazy; `ffmpeg` runs asynchronously; Exit Code `42` pauses `agent-daemon` without restarting it. |
+| **Operating PM2, relogin, mute/model commands, or testing** | `docs/05-ORCHESTRATOR-SUPERVISOR.md` | `README.md` | Use `ecosystem.config.cjs`, `npm run relogin`, `npm run doctor`, `npm run flush`, and `npm test`. |

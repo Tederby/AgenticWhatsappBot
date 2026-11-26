@@ -1,150 +1,156 @@
-# AgenticWhatsappBot
+# AgenticWhatsappBot v2
 
-`AgenticWhatsappBot` adalah platform AI agent otonom berbasis Google Antigravity CLI (`agy`) yang terintegrasi secara native dengan WhatsApp melalui Baileys v7 dan Model Context Protocol (MCP). Bot ini tidak sekadar meneruskan teks ke LLM, melainkan menjalankan agent yang sadar akan konteks WhatsApp, bekerja di workspace sandbox terisolasi, memanggil tool WhatsApp secara eksplisit (pesan, dokumen dengan MIME type akurat, stiker, poll, reaksi, status mengetik, edit pesan), serta memiliki batas privilege yang jelas antara Owner dan pengguna lain.
+`AgenticWhatsappBot v2` adalah platform AI agent otonom berbasis **Google Antigravity CLI (`agy`)** yang terintegrasi secara native dengan **WhatsApp (Baileys v7)**, **Node 24 native SQLite (`node:sqlite` + FTS5)**, dan **Model Context Protocol (MCP)**.
+
+Dirancang untuk dua tujuan utama:
+1. **UX Seamless di WhatsApp (Owner & Pengguna Lain):** Terasa seperti memakai `agy-cli` secara langsung dari WhatsApp — setiap `!agent` membuka sesi paralel mandiri, lanjut ngobrol cukup dengan *reply* pesan AI (dengan TTL & indikator expired anti-spam), menarik konteks chat sendiri layaknya `git log` saat dibutuhkan, memberi feedback *thinking* yang aman untuk teks maupun upload file, dan memanfaatkan kapabilitas penuh Baileys.
+2. **Maintenance Seamless (24/7 & Fast Relogin):** Terpisah menjadi **2 proses PM2 independen** (`wa-gateway` & `agent-daemon`). Saat WhatsApp logged out (`401`), `agent-daemon` hanya masuk mode **PAUSED** (tanpa restart) sambil tetap menjalankan TTL reaper & pembersihan history `agy` 24/7. Pemulihan cukup dengan satu perintah **`npm run relogin`**.
 
 ---
 
 ## Fitur Utama
 
-- **Arsitektur 3-Tier & Warm `stream-json` Pool:** Menggunakan model default seri **Gemini 4 Hydrogen** (`gemini-4-hydrogen-low` untuk Dispatcher & Supervisor, `gemini-4-hydrogen-medium` untuk Heavy Worker). Tier 1 mempertahankan proses `agy` hangat via `--input-format stream-json --output-format stream-json` plus 1 standby pre-warmed sehingga latensi respons turun dari ~18-21 detik (cold-start) menjadi ~2 detik per turn.
-- **Dual-Lane Concurrency (Ringan + 3 Tugas Berat Paralel):** Pesan ringan berjalan paralel lintas chat di Fast Lane, sedangkan tugas berat (buat dokumen `.docx`/`.pdf`, `git clone`, analisis repo, script, download media) berjalan hingga 3 worker paralel di Heavy Worker Pool dengan antrean FIFO berprioritas Owner dan Fast-Path routing untuk permintaan berat yang jelas.
-- **Feedback "AI Sedang Berpikir" Real-Time:** Menggabungkan indikator mengetik otomatis (`composing` heartbeat per-chat), reaksi emoji bertahap, serta live-edited status bubble (`edit_message`) yang memperbarui progres eksekusi tool secara langsung di satu pesan tanpa memenuhi chat.
-- **12 Native WhatsApp MCP Tools:** Agent memanggil tool terstruktur melalui stdio MCP (`wa_send_message`, `wa_send_media`, `wa_send_sticker`, `wa_edit_message`, `wa_delete_message`, `wa_send_poll`, `wa_set_presence`, `wa_group_info`, `wa_react`, `wa_read_logs`, `wa_get_media`, `wa_status`).
-- **Media Akurat & Konteks Quoted Media:** Resolusi MIME type otomatis untuk dokumen (`.docx`, `.pdf`, `.xlsx`, `.pptx`, `.zip`, `.csv`, `.json`, dll.), dukungan `asDocument` (tanpa kompresi) dan `ptt` (voice note), konversi stiker otomatis via `ffmpeg`, serta pengunduhan otomatis media dari pesan yang di-reply/quote.
-- **Isolasi Privilege Owner vs. Non-Owner:**
-  - **Owner:** Akses penuh ke workspace, folder proyek persisten `sandbox/projects/`, meta-coding terkontrol pada `whatsapp/` (di branch `agent/*`), prioritas antrean tertinggi, dan seluruh perintah administrasi.
-  - **Non-Owner:** Dijalankan dengan `agy --sandbox`, working directory terkunci di ephemeral `sandbox/runs/<taskId>`, timeout lebih ketat, serta pembatasan chat via `AGY_ALLOWED_CHAT_JID` agar tidak dapat mengirim pesan atau membaca log chat lain.
-- **History `agy` Bersih & Flush Terkendali:** Setiap sesi `agy` yang dibuat bot dicatat di `logs/bot-agy-sessions.json`. Pembersihan otomatis (`AGY_HISTORY_MODE=auto`) maupun manual (`AGY_HISTORY_MODE=manual` + `!flush` / `npm run flush`) hanya menghapus sesi milik bot di `brain/`, `conversations/`, dan `annotations/` tanpa pernah menyentuh chat `agy` pribadi milik Owner.
+- **Arsitektur 2 Proses Independen (`wa-gateway` & `agent-daemon`):**
+  - **`wa-gateway` (`src/gateway/`):** Proses murni Baileys v7 — koneksi socket, SQLite Auth Store (`data/wa-auth.db`), deteksi `bot_mode` adaptif (`auto`: otomatis `self` jika nomor bot sama dengan Owner, atau `dedicated` jika berbeda), lazy media download, konversi `ffmpeg` asinkron (tidak memblokir socket), dan indeks chat SQLite FTS5.
+  - **`agent-daemon` (`src/agent-daemon/`):** Berjalan 24/7 terhubung via Unix Domain Socket IPC terautentikasi (`data/gateway.sock`). Menangani sesi paralel, Pre-Warm `agy` Pool, TTL & ringkasan singkat, Bearer-token HTTP Bridge, dan pembersih history `agy`.
+- **Sesi `!agent` Paralel & Lanjut via Reply:**
+  - Multi-prefix (`!`, `.`, `/`) dengan *strict word boundary*: `!agent`, `.agent`, `/agent`, `!ai`, `.ai`, `/ai`.
+  - Setiap `!agent` memulai sesi paralel baru (`MAX_ACTIVE_SESSIONS=5`) sehingga banyak pengguna di grup yang sama dapat berinteraksi bersamaan tanpa saling menunggu.
+  - Pesan final AI otomatis memuat footer `> Balas chat ini untuk melanjutkan sesi chat`.
+  - Membalas (*reply*) pesan AI melanjutkan sesi tersebut dan mereset sliding TTL (default 10 menit). Jika sesi sudah expired, balasan pertama mendapat **1x reaksi `❌`** lalu seluruh listener sesi dicabut (*unbound*) agar spam reply berikutnya diabaikan total.
+- **Pull-Based Chat Context & Perlakuan Spesial Quote:**
+  - Prompt yang dikirim ke `agy` benar-benar bersih (hemat token), dilengkapi identitas pengirim & role.
+  - Agent dibekali `wa_chat_context` (menarik 5–7 pesan di sekitar pesan yang di-quote layaknya `git log`, dan bisa paginasi mundur bila topik berlanjut) serta `wa_search_messages` (pencarian full-text **SQLite FTS5**, misal *"tolong carikan di chat ini yang membahas Vocaloid"*).
+- **Feedback "Thinking..." Hybrid (Aman untuk Upload File):**
+  - Instan: reaksi `⏳` + indikator mengetik (`composing`) berbasis `turnId` yang tidak mati saat bot mengirim multi-pesan.
+  - Respon cepat (<3 detik): langsung kirim jawaban tanpa bubble tambahan.
+  - Tugas lama: muncul 1 progress bubble yang di-edit live mengikuti `step_update` `agy`. Saat selesai, bubble di-**edit jadi jawaban akhir** (jika output teks murni) atau otomatis di-**delete** (jika output berupa upload file/media atau multi-pesan). Pesan panjang (>3.800 karakter) di-chunk otomatis tanpa merusak blok kode.
+- **15 Native Baileys-Aware MCP Tools:**
+  - Termasuk `wa_check_number` (cek validitas nomor WhatsApp via `onWhatsApp` + bio/profil/bisnis), `wa_send_media` (MIME akurat, `asDocument: true` lossless, `ptt: true` auto-convert voice note Opus, kirim ulang gambar dokumen ↔ media), `wa_send_sticker` (async `ffmpeg`), `wa_get_media` (lazy download pesan lama), `wa_chat_context`, `wa_search_messages`, `wa_session_history`, `wa_group_info`, `wa_send_poll`, `wa_react`, `wa_edit_message`, `wa_delete_message`, `wa_set_presence`, `wa_send_message`, `wa_status`.
+- **Keamanan Multi-User & Kontrol Akses Live:**
+  - **Grup:** Default **Sandboxed** (`agy --sandbox`, folder isolasi `sandbox/sessions/<sessionId>`, Bearer token bridge terkunci ke chat tersebut) sehingga aman untuk kolaborasi lintas member lewat reply.
+  - **Elevated Owner-Only:** Otomatis di DM Owner, atau eksplisit di grup via `!admin <prompt>` / `!agent --elevated <prompt>` (terkunci `owner_only` `🔒` agar Non-Owner tidak bisa reply masuk ke sesi elevated).
+  - **Kontrol Live dari WhatsApp (Tanpa Restart):** Open-by-default, dapat diblokir/dibuka per chat dengan `!mute` / `!unmute`, per user dengan `!blockuser`, ubah mode ke whitelist (`!access whitelist`), serta ubah model **independen per chat** lewat `!model` / `/model`.
+- **Compact Overview & History `agy` Bersih 24/7:**
+  - Sebelum sesi di-purge karena TTL, agent membuat ringkasan mikro (≤350 karakter) ke SQLite `session_overviews` (di-expose secara *lazy* agar tidak boros token).
+  - Semua sesi `agy` milik bot tercatat di SQLite `bot_agy_sessions` dan dibersihkan otomatis dari `~/.gemini/antigravity-cli/{brain,conversations,annotations}` tanpa pernah menyentuh chat `agy` pribadi milik Owner.
 
 ---
 
 ## Prasyarat
 
-- **Node.js** `>= 20.0.0` (ESM)
-- **Antigravity CLI (`agy`)** terpasang dan sudah terautentikasi di host/container
-- **Git** dan **FFmpeg** (untuk konversi stiker & pemrosesan media)
-- **PM2** (disarankan untuk operasional 24/7)
+- **Node.js** `>= 22.5.0` (direkomendasikan Node 24 LTS untuk `node:sqlite` bawaan)
+- **Antigravity CLI (`agy`)** terpasang & terautentikasi
+- **FFmpeg** & **Git**
+- **PM2** (untuk menjalankan 2 proses independen 24/7)
 
 ---
 
-## Quick Start
+## Quick Start & Cutover
 
-### 1. Instalasi & Verifikasi
-
+### 1. Verifikasi Instalasi & Test
 ```bash
-git clone <repository-url> AgenticWhatsappBot
-cd AgenticWhatsappBot
+cd /root/AgenticWhatsappBot
 npm install
 npm run check
+npm test
 ```
 
-### 2. Konfigurasi Lingkungan (`.env`)
-
-Salin template konfigurasi dan sesuaikan nilainya:
-
+### 2. Konfigurasi Lingkungan (`.env`) & MCP
 ```bash
 cp .env.example .env
 ```
-
-Variabel utama yang perlu diisi:
-
+Sesuaikan variabel utama di `.env`:
 ```env
-BOT_MODE=self
+BOT_MODE=auto
 OWNER_JIDS=628xxxxxxxxxx@s.whatsapp.net
 PAIRING_PHONE_NUMBER=628xxxxxxxxxx
-TRIGGER_PREFIX=!agent
-ALLOW_MENTION_TRIGGER=true
-ALLOW_OWNER_DM_DIRECT=true
 
-# Model Gemini 4 Hydrogen
-DISPATCHER_MODEL=gemini-4-hydrogen-low
-DISPATCHER_EFFORT=low
-WORKER_MODEL=gemini-4-hydrogen-medium
-WORKER_EFFORT=medium
-SUPERVISOR_MODEL=gemini-4-hydrogen-low
-SUPERVISOR_EFFORT=low
+COMMAND_PREFIXES=!,.,/
+AI_TRIGGER_WORDS=agent,ai
+ADMIN_TRIGGER_WORDS=admin
 
-# Concurrency, Warm Pool & Feedback
-MAX_CONCURRENT_WORKERS=3
-MAX_CONCURRENT_FAST_TURNS=5
-USE_WARM_DISPATCHER=true
-PREWARM_STANDBY=true
-ENABLE_LIVE_STATUS_BUBBLE=true
-
-# Kebersihan History agy ('auto' = bersih otomatis, 'manual' = simpan sampai !flush)
-AGY_HISTORY_MODE=auto
-CLEANUP_AGY_HISTORY=true
+DEFAULT_MODEL=gemini-4-hydrogen-medium
+DEFAULT_EFFORT=medium
+SESSION_TTL_MS=600000
+MAX_ACTIVE_SESSIONS=5
 ```
 
-Pastikan konfigurasi MCP `.agents/mcp_config.json` terbaca oleh `agy` (atau salin ke `~/.gemini/config/mcp_config.json` jika lingkungan Linux container membutuhkannya).
-
-### 3. Autentikasi Awal WhatsApp (Pairing Code)
-
+Pastikan config MCP global juga menunjuk ke MCP server v2 (jika `agy` di container membaca `~/.gemini/config/mcp_config.json`):
 ```bash
-node whatsapp/index.js
+mkdir -p ~/.gemini/config
+cp .agents/mcp_config.json ~/.gemini/config/mcp_config.json
 ```
 
-Masukkan Pairing Code yang tampil di terminal melalui **WhatsApp > Linked Devices > Link with phone number**. Setelah muncul pesan koneksi berhasil, hentikan dengan `Ctrl+C` (kredensial tersimpan di `auth_info/`).
-
-### 4. Menjalankan Bot 24/7 dengan PM2
-
-Gunakan `--no-autorestart` agar protokol Exit Code `42` (`DisconnectReason.loggedOut`) tidak memicu loop restart otomatis saat sesi WhatsApp dicabut:
-
+### 3. Menjalankan 2 Proses Independen dengan PM2
 ```bash
-pm2 start core/orchestrator.js --name agentic-wa-bot --no-autorestart
+pm2 start ecosystem.config.cjs
 pm2 save
+npm run doctor
 ```
+> **Migrasi Mulus dari v1:** Jika folder `auth_info/` lama masih ada dan `data/wa-auth.db` belum terbentuk, `wa-gateway` akan otomatis mengimpor kredensial ke SQLite pada boot pertama tanpa perlu pairing ulang.
 
-Untuk menerapkan perubahan `.env` di kemudian hari:
-
+### 4. Fast Relogin (Jika WhatsApp Logged Out / `401`)
+Ketika `wa-gateway` berhenti karena `401`, `agent-daemon` tetap berjalan (`PAUSED`) dan tidak perlu direstart. Cukup jalankan:
 ```bash
-pm2 restart agentic-wa-bot --update-env
+npm run relogin
 ```
+Script akan otomatis menghentikan `wa-gateway`, menimpa sesi lama di `data/wa-auth.db`, menampilkan **Pairing Code (`XXXX-XXXX`)** di terminal, lalu setelah kamu tautkan di HP akan menyalakan kembali hanya `wa-gateway` — `agent-daemon` langsung aktif otomatis.
 
 ---
 
 ## Perintah Bawaan WhatsApp
 
+Semua perintah mendukung prefix `!`, `.`, atau `/` (contoh: `!model`, `/model`, `.mute`):
+
 | Perintah | Akses | Fungsi |
 | :--- | :--- | :--- |
-| `!status` | Owner | Menampilkan status socket, model aktif, kondisi Warm Pool, slot Fast/Heavy, antrean, mode history `agy`, dan uptime. |
-| `!jobs` | Semua User | Menampilkan daftar tugas berat yang sedang berjalan di 3 slot worker beserta antrean yang menunggu. |
-| `!cancel` | Semua User | Membatalkan tugas berat aktif atau antrean milik pengirim sendiri. Owner dapat menggunakan `!cancel <taskId>`. |
-| `!flush` / `!flush force` | Owner | Membersihkan sesi `agy` milik bot dari `brain/`, `conversations/`, dan `annotations/` (`force` tidak langsung membuat standby baru). |
-| `!purge` | Owner | Menjadwalkan compaction Supervisor untuk memperbarui `overview.md` dan mereset sesi Owner. |
-| `!abort` | Owner | Menghentikan seluruh worker berat aktif dan mengosongkan antrean tugas berat. |
-| `!restart-wa` | Owner | Memulai ulang child process socket Baileys tanpa menghentikan orchestrator. |
+| `!agent <prompt>` / `!ai <prompt>` | Semua | Memulai sesi chat AI baru secara paralel (di grup = sandboxed; di DM Owner = elevated). |
+| *(Reply ke pesan AI)* | Semua *(atau Owner untuk sesi `🔒`)* | Melanjutkan sesi aktif. Jika expired → 1x reaksi `❌` lalu listener dicabut. |
+| `!help` | Semua | Menampilkan panduan penggunaan & daftar perintah sesuai role. |
+| `!end` / `!cancel` | Semua | Menghentikan & menutup sesi aktif milik sendiri (atau sesi yang di-reply). |
+| `!admin <prompt>` / `!agent --elevated` | Owner | Memulai sesi elevated di grup (terkunci `owner_only` `🔒`). |
+| `!model [nama\|low\|medium\|high\|reset\|list]` | Owner | Melihat/mengubah model AI **khusus untuk chat ini** secara independen. |
+| `!mute` / `!block` & `!unmute` / `!unblock` | Owner | Menonaktifkan / mengaktifkan kembali respons bot di chat ini (grup atau DM). |
+| `!blockuser <@tag\|nomor>` / `!unblockuser` | Owner | Memblokir / membuka blokir user tertentu secara global. |
+| `!access [open\|whitelist\|allow\|disallow]` | Owner | Mengatur mode akses global (default `open`). |
+| `!status` / `!sessions` | Owner | Menampilkan status `wa-gateway` (`bot_mode` terdeteksi), daftar sesi paralel aktif, model chat ini, pool, dan statistik DB. |
+| `!flush` | Owner | Membersihkan paksa seluruh sesi idle & jejak `agy` milik bot. |
 
-Perintah CLI tambahan di terminal host:
-
+### Perintah CLI Operasional
 ```bash
-npm run check   # Verifikasi sintaks seluruh modul core/ dan whatsapp/
-npm run flush   # Flush manual seluruh sesi agy milik bot dari disk
+npm run doctor              # Cek kesehatan 2 proses PM2, SQLite, IPC, disk, dan sentinel
+npm run relogin             # Relogin cepat: timpa sesi lama -> Pairing Code -> restart wa-gateway
+npm run relogin -- --status # Cek status logout sentinel (read-only)
+npm run flush               # Bersihkan manual jejak sesi agy milik bot dari disk
+npm run check               # Verifikasi sintaks seluruh 23 modul src/
+npm test                    # Jalankan automated test suite (node --test)
 ```
 
 ---
 
-## Struktur Direktori
+## Struktur Direktori v2
 
 | Path | Deskripsi |
 | :--- | :--- |
-| `core/` | Master orchestrator, warm `agy` runner, stdio WhatsApp MCP server, Supervisor compactor, konfigurasi, dan utilitas CLI flush. |
-| `whatsapp/` | Child process Baileys v7 (socket, Pairing Code, JID/LID resolver, media/MIME handler, presence heartbeat, logging). |
-| `sandbox/` | Workspace kerja agent: `sandbox/runs/<taskId>` (ephemeral per task), `sandbox/projects/` (persisten khusus Owner), `sandbox/payloads/`. |
-| `temp/media/` | Penyimpanan sementara media masuk (auto-cleanup TTL 24 jam dan kuota 200 MB). |
-| `logs/` | Log pesan (`messages.jsonl`), cache pemetaan JID/LID (`lid-cache.json`), dan registry sesi bot (`bot-agy-sessions.json`). |
-| `auth_info/` | Kredensial sesi multi-device WhatsApp (tidak pernah diakses oleh AI). |
-| `docs/` | Spesifikasi teknis lengkap arsitektur, IPC, MCP, Baileys, dan operasional. |
+| `src/shared/` | Konfigurasi `zod` (`config.js`), Pino logger (`logger.js`), SQLite WAL + FTS5 (`db.js`), dan protokol Unix Socket IPC (`ipc-protocol.js`). |
+| `src/gateway/` | **Process 1 (`wa-gateway`):** Baileys v7 socket, SQLite Auth Store, adaptive `bot_mode` & JID/LID resolver, lazy media + async `ffmpeg`, presence manager, RPC actions, dan logout guard. |
+| `src/agent-daemon/` | **Process 2 (`agent-daemon`):** Multi-prefix router, parallel session manager + sliding TTL, pre-warm `agy` pool, hybrid feedback controller, Bearer-token HTTP bridge, dan 24/7 history cleaner. |
+| `src/mcp/` | Stdio MCP server v2 (`wa-mcp-server.js`) dengan 15 tools Baileys-aware. |
+| `src/cli/` | Utilitas CLI operasional (`relogin.js`, `doctor.js`, `flush.js`). |
+| `data/` | Data runtime terisolasi: `bot.db` (chat FTS5, sesi, setting), `wa-auth.db` (kredensial Baileys), `gateway.sock`, `ipc.secret`, dan `logged-out.json`. |
+| `sandbox/` | Workspace kerja agent: `sandbox/sessions/<sessionId>` (ephemeral per sesi) dan `sandbox/projects/` (persisten Owner). |
+| `temp/media/` | Cache media masuk hasil lazy download (auto-GC TTL 24 jam / kuota 200 MB). |
+| `test/` | Automated test suite menggunakan `node --test`. |
+| `docs/` | Spesifikasi teknis lengkap arsitektur v2. |
 
 ---
 
 ## Dokumentasi Teknis (`docs/`)
 
-Seluruh detail arsitektur, kontrak IPC, skema MCP, mekanisme Baileys, dan panduan deployment terdokumentasi di direktori `docs/`:
-
-- **[`docs/README.md`](./docs/README.md)** — Indeks dokumentasi dan matriks acuan cepat.
-- **[`docs/01-OVERVIEW.md`](./docs/01-OVERVIEW.md)** — Visi sistem, mode nomor (`self` vs `dedicated`), trigger, model 3-tier, dan batas keamanan.
-- **[`docs/02-ARCHITECTURE.md`](./docs/02-ARCHITECTURE.md)** — Matriks hak akses direktori, topologi proses, kontrak JSON IPC, Dual-Lane concurrency, dan diagram alur data.
-- **[`docs/03-AGY-AND-MCP.md`](./docs/03-AGY-AND-MCP.md)** — Protokol `agy` Warm `stream-json`, konfigurasi model Hydrogen, isolasi `--sandbox`, spesifikasi 12 MCP tools, dan mekanisme flush history bot.
-- **[`docs/04-WHATSAPP-BAILEYS.md`](./docs/04-WHATSAPP-BAILEYS.md)** — Implementasi Baileys v7, JID/LID resolver, resolusi MIME, quoted media, presence heartbeat, dan aturan meta-coding.
-- **[`docs/05-ORCHESTRATOR-SUPERVISOR.md`](./docs/05-ORCHESTRATOR-SUPERVISOR.md)** — Master orchestrator, Heavy Worker Pool, Supervisor compactor (`overview.md`), perintah bawaan, dan runbook deployment Linux/PM2.
+- **[`docs/README.md`](./docs/README.md)** — Indeks dokumentasi & matriks acuan cepat.
+- **[`docs/01-OVERVIEW.md`](./docs/01-OVERVIEW.md)** — Visi v2, adaptive `BOT_MODE`, sesi paralel berbasis reply/TTL, akses kontrol, dan batas keamanan.
+- **[`docs/02-ARCHITECTURE.md`](./docs/02-ARCHITECTURE.md)** — Matriks hak akses, topologi 2 proses PM2, kontrak IPC Unix Socket, skema SQLite, dan Bearer-token HTTP Bridge.
+- **[`docs/03-AGY-AND-MCP.md`](./docs/03-AGY-AND-MCP.md)** — Unified Warm `stream-json` Pool, pull-based chat recall, compact overview, history cleaner 24/7, dan spesifikasi 15 MCP tools.
+- **[`docs/04-WHATSAPP-BAILEYS.md`](./docs/04-WHATSAPP-BAILEYS.md)** — Implementasi `wa-gateway`, SQLite Auth Store, lazy media, async `ffmpeg`, presence `turnId`, chunking, dan Exit Code `42`.
+- **[`docs/05-ORCHESTRATOR-SUPERVISOR.md`](./docs/05-ORCHESTRATOR-SUPERVISOR.md)** — Implementasi `agent-daemon`, router, hybrid feedback controller, perintah bawaan, dan runbook operasional PM2 & `relogin`.

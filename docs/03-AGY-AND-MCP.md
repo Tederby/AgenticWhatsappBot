@@ -1,103 +1,81 @@
-# Antigravity CLI (`agy`), Warm Stream Pool & WhatsApp MCP Specification
+# Antigravity CLI (`agy`), Warm Pool, Context Recall & 15-Tool MCP Specification
 
+> **Version:** 2.0.0  
 > **Status:** Authoritative Reference  
-> **Applicability:** `core/agy-runner.js`, `core/wa-mcp-server.js`, `core/compactor.js`, `core/flush-agy.js`, `.agents/`
+> **Applicability:** `src/agent-daemon/agy-pool.js`, `src/agent-daemon/prompt-builder.js`, `src/agent-daemon/history-cleaner.js`, `src/mcp/wa-mcp-server.js`, `.agents/`
 
 ---
 
-## 1. `agy` Execution Profiles & Model Defaults
+## 1. Unified Warm `stream-json` Execution Model
 
-`AgenticWhatsappBot` uses Google Antigravity CLI (`agy`) authenticated directly on the host/container (no hardcoded API keys required). Default models use the **Gemini 4 Hydrogen** family (configurable via `.env`):
-
-| Tier / Role | Default Model | Default Effort | Execution Mode |
-| :--- | :--- | :--- | :--- |
-| **Tier 1: Fast Dispatcher** | `gemini-4-hydrogen-low` | `low` | Persistent warm `stream-json` pool (`WarmDispatcherPool`), 1-shot fallback |
-| **Tier 2: Heavy Worker** | `gemini-4-hydrogen-medium` | `medium` | Ephemeral 1-shot `--output-format stream-json` inside `sandbox/runs/<taskId>` |
-| **Tier 3: Supervisor Compactor** | `gemini-4-hydrogen-low` | `low` | Ephemeral 1-shot `--output-format stream-json`, WhatsApp messaging disabled |
-
----
-
-## 2. Warm Persistent `stream-json` Protocol (`core/agy-runner.js`)
-
-Spawning a cold `agy -p` process per WhatsApp message incurs 10-18 seconds of CLI, language server, and MCP startup overhead. To eliminate cold-start latency, `WarmAgySession` keeps persistent processes alive using:
+Instead of splitting light vs. heavy tasks into disconnected tiers (which broke conversation continuity in v1), v2 runs **one unified warm `agy` process per `!agent` session**:
 
 ```bash
 agy --project whatsapp-bot \
-    --model gemini-4-hydrogen-low \
-    --effort low \
+    --model gemini-4-hydrogen-medium \
+    --effort medium \
+    [--sandbox] \
     --dangerously-skip-permissions \
     --input-format stream-json \
     --output-format stream-json
 ```
 
-### 2.1 Wire Contract (NDJSON)
-- **Stdin (Host -> `agy`):** One JSON object per line to trigger a turn:
-  ```json
-  {"event":"user","message":{"role":"user","content":"<prompt>"}}
-  ```
-- **Stdout (`agy` -> Host):** Real-time NDJSON events:
-  - `init`: Signals process readiness and returns `conversation_id`.
-  - `step_update`: Emits real-time `step_type`, tool names, and `text_delta` chunks, mapped by `describeStepProgress()` into live status updates for WhatsApp.
-  - `result`: Terminal event for the turn carrying `status` (`SUCCESS` / `ERROR`), `response`, `duration_seconds`, and `usage` metrics.
+### 1.1 Pre-Warm Standby Pool (`src/agent-daemon/agy-pool.js`)
+- Keeps up to 2 lightweight pre-warmed standby processes ready for the global default model (`gemini-4-hydrogen-medium`):
+  - **`sandboxed`** (`--sandbox`, own isolated empty `sandbox/sessions/sb_<id>` directory)
+  - **`elevated`** (Owner full privilege, `cwd = rootDir`)
+- Each process starts with a unique random `AGY_SESSION_TOKEN` registered as `bound: false` on `BridgeServer`.
+- When a `!agent` session claims a standby matching its profile and `(model, effort)`, `AgyProcessPool.claim()` binds that token immediately to `{ sessionId, chatJid, isOwner, isElevated, sandboxDir }` and replenishes the standby in the background.
+- If a chat has a custom per-chat `!model` override (e.g. `gemini-4-hydrogen-low`), `claim()` spawns a dedicated warm process with that exact model & effort, and all subsequent reply turns in that session remain 100% warm.
 
-### 2.2 Warm Pool & Standby Lifecycle (`WarmDispatcherPool`)
-- Maintains per-chat warm sessions up to `MAX_WARM_SESSIONS` (default: 4) with LRU eviction.
-- Pre-warms 1 Owner standby session on socket connect (`PREWARM_STANDBY=true`) so even the first message of a new Owner chat avoids cold start.
-- **Non-Owner Isolation:** Non-owner sessions never claim the Owner standby, always launch with `--sandbox`, run inside `sandbox/` or `sandbox/runs/<taskId>`, and receive `AGY_IS_OWNER=false` plus `AGY_ALLOWED_CHAT_JID`.
-- **Automatic Fallback:** If a warm session errors or disconnects mid-turn, it is disposed and the runner transparently falls back to 1-shot `executeAgy()`.
-
----
-
-## 3. Bot-Owned `agy` History Tracking & Safe Flush
-
-To prevent WhatsApp bot traffic from cluttering the Owner's personal `agy` conversations:
-
-1. **Registry (`logs/bot-agy-sessions.json`):** Every `conversation_id` created by `WarmAgySession`, `executeAgy`, or `core/compactor.js` is registered via `registerBotAgySession()`.
-2. **Scoped Deletion (`deleteAgySessionBrain` / `flushBotAgySessions`):** Removes matching artifacts strictly for bot-registered IDs across:
-   - `~/.gemini/antigravity-cli/brain/<sessionId>`
-   - `~/.gemini/antigravity-cli/conversations/<sessionId>*`
-   - `~/.gemini/antigravity-cli/annotations/<sessionId>*`
-   Personal `agy` sessions not present in `logs/bot-agy-sessions.json` are never touched.
-3. **Retention Modes (`AGY_HISTORY_MODE`):**
-   - `auto` (default): Automatically removes Worker and Compactor sessions on exit, and removes Dispatcher sessions on idle/purge/dispose.
-   - `manual`: Retains bot sessions for debugging/inspection until explicitly cleared via `!flush` (WhatsApp) or `npm run flush` (`core/flush-agy.js`).
+### 1.2 NDJSON Stream Protocol
+- **Stdin (`agent-daemon` → `agy`):** `{"event":"user","message":{"role":"user","content":"<prompt>"}}`
+- **Stdout (`agy` → `agent-daemon`):**
+  - `init`: Captures `conversation_id` and registers it in SQLite `bot_agy_sessions`.
+  - `step_update`: Maps live tool calls (`wa_search_messages`, `wa_chat_context`, `wa_check_number`, `search_web`, `run_command`, `write`, `wa_send_media`, etc.) via `describeStepProgress()` into Indonesian progress labels for `TurnFeedbackController`.
+  - `result`: Delivers final `response`, `status`, `duration_seconds`, and `usage`.
 
 ---
 
-## 4. Antigravity Customizations & Permissions
+## 2. Clean Prompting, Quote Protocol & Compact Overviews
 
-- **Rules (`.agents/rules/*.md`):** Flat directory with YAML frontmatter (`trigger: always_on`, `trigger: glob`, or `trigger: model_decision`).
-- **Skills (`.agents/skills/<name>/SKILL.md`):** On-demand procedures (`patch-baileys`, `whatsapp-features`, `analyze-whatsapp-payload`, `compact-overview`, `git-sync-and-push`).
-- **MCP Configuration (`.agents/mcp_config.json`):** Registers `core/wa-mcp-server.js` over stdio. On Linux containers that read global MCP config, mirror it to `~/.gemini/config/mcp_config.json`.
-- **Headless Permissions:** Headless `agy` runs use `--dangerously-skip-permissions` (plus `--sandbox` for Non-Owner) so local WhatsApp MCP tools are not soft-denied without a TTY.
-
----
-
-## 5. WhatsApp MCP Server Tool Specifications (`core/wa-mcp-server.js`)
-
-The stdio MCP server (`v0.2.0`) translates tool calls to the orchestrator bridge (`http://127.0.0.1:${INTERNAL_BRIDGE_PORT}`), attaching `X-Turn-Id` (`AGY_TURN_ID`) and `X-Agy-Role` (`AGY_ROLE`) headers. When `DISABLE_WA_MESSAGING=true` or `AGY_ROLE=compactor`, all outbound messaging tools are omitted. When `AGY_IS_OWNER=false` and `AGY_ALLOWED_CHAT_JID` is set, cross-chat sends and log/media queries are blocked.
-
-| Tool | Bridge Endpoint | Parameters (`zod` schema) | Description |
-| :--- | :--- | :--- | :--- |
-| **`wa_status`** | `GET /status` | None | Socket connectivity, active models, warm pool health, fast/heavy slot counts, and uptime. |
-| **`wa_send_message`** | `POST /send-message` | `to`, `text`, `quoteMessageId?`, `mentions?` | Send text/reply with optional `@phone`/`@lid` mentions. |
-| **`wa_send_media`** | `POST /send-media` | `to`, `filePath`, `caption?`, `mimetype?`, `fileName?`, `asDocument?`, `ptt?`, `quoteMessageId?` | Send document (`.docx`, `.pdf`, `.xlsx`, `.zip`, etc.), image, video, or audio/voice note strictly from `sandbox/` or `temp/media/` with resolved MIME type. |
-| **`wa_send_sticker`** | `POST /send-sticker` | `to`, `filePath`, `quoteMessageId?` | Send WebP or auto-convert image/video via `ffmpeg` to native 512x512 WhatsApp sticker. |
-| **`wa_edit_message`** | `POST /edit-message` | `to`, `messageId`, `text`, `mentions?` | Edit a previously sent bot message in place. |
-| **`wa_delete_message`** | `POST /delete-message` | `to`, `messageId` | Revoke/delete a previously sent bot message. |
-| **`wa_send_poll`** | `POST /send-poll` | `to`, `name`, `values` (2-12), `selectableCount?` | Send a native WhatsApp poll. |
-| **`wa_set_presence`** | `POST /set-presence` | `to`, `presence` (`composing`\|`recording`\|`paused`), `ttlMs?` | Update chat typing/recording indicator. |
-| **`wa_group_info`** | `POST /group-info` | `groupJid` | Fetch group subject, owner, description, member count, and participant admin roles. |
-| **`wa_react`** | `POST /send-reaction` | `to`, `messageId`, `emoji` | React to a message with an emoji (or `""` to clear). |
-| **`wa_read_logs`** | Local disk (`logs/*.jsonl`) | `chatJid?`, `limit?` (1-50, default 20) | Read recent chat history in chronological order (locked to `AGY_ALLOWED_CHAT_JID` for non-owners). |
-| **`wa_get_media`** | Local disk (`temp/media/`) | `mediaId?`, `limit?` (1-20, default 10) | Inspect metadata and local paths for downloaded inbound/quoted media (chat-scoped for non-owners). |
+1. **Turn 1 (`buildInitialSessionPrompt`):** Sends only structured metadata (chat JID, sender name/JID/role, sandbox dir, attached media if any), the clean text after `!agent`, and a 1-line index of recent past session topics (if any exist within 24h).
+2. **Special Quoted Context Handling:** When the user quotes a message, `[QUOTED MESSAGE - KONTEKS UTAMA]` embeds the quoted message ID, sender, text, and lazy-downloaded quoted media, instructing the agent to pull 5–7 surrounding messages via `wa_chat_context(aroundMessageId, before: 5, after: 2)` if surrounding context is relevant and paginate backward only if the topic continues.
+3. **Follow-Up Turns (`buildFollowUpPrompt`):** Ultra-compact (`[LANJUTAN SESI]` with sender identity/role + reply text) because native conversation context already lives inside the warm `agy` process.
+4. **Pre-Purge Micro-Summary (`buildCompactSummaryPrompt`):** When a session hits sliding TTL, outbound WhatsApp tools are disabled on its bridge token (`disabled: true`), a 20s micro-summary prompt captures ≤350 characters (`Topik:` + `Ringkasan:`), and the summary is stored in SQLite `session_overviews`.
 
 ---
 
-## 6. Git & Meta-Coding Policy
+## 3. 24/7 Bot-Owned `agy` History Hygiene (`src/agent-daemon/history-cleaner.js`)
 
-When Worker `agy` patches `whatsapp/`:
-1. Work on an isolated `agent/<topic>` branch (never commit directly to `main`/`master`).
-2. Stage only explicitly modified files (never `git add -A` or `git add .`).
-3. Verify syntax with `npm run check` (`node --check`).
-4. Never push directly to `main` or restart live services without explicit Owner approval.
+To guarantee WhatsApp traffic never pollutes the Owner's personal `agy` conversations:
+1. Every `conversation_id` spawned by the bot is recorded in SQLite `bot_agy_sessions`.
+2. On session expiry (under `AGY_HISTORY_MODE=auto`) or manual flush (`!flush` / `npm run flush`), `AgyHistoryCleaner` deletes ONLY bot-recorded IDs across:
+   - `~/.gemini/antigravity-cli/brain/<conversationId>`
+   - `~/.gemini/antigravity-cli/conversations/<conversationId>*`
+   - `~/.gemini/antigravity-cli/annotations/<conversationId>*`
+3. A 15-minute background sweep runs continuously inside `agent-daemon` even while paused due to WhatsApp logout. Personal `agy` chats (never in `bot_agy_sessions`) are untouched.
+
+---
+
+## 4. WhatsApp MCP Server v2.0.0 Tool Specifications (`src/mcp/wa-mcp-server.js`)
+
+Every tool forwards `Authorization: Bearer ${AGY_SESSION_TOKEN}` to `http://127.0.0.1:${INTERNAL_BRIDGE_PORT}`:
+
+| # | Tool | Bridge Endpoint | Parameters (`zod`) | Purpose |
+| :-: | :--- | :--- | :--- | :--- |
+| 1 | **`wa_status`** | `GET /status` | None | Gateway state, adaptive `bot_mode`, active parallel sessions, pool, and DB stats. |
+| 2 | **`wa_send_message`** | `POST /send-message` | `to`, `text`, `quoteMessageId?`, `mentions?` | Send text (auto-chunked >3,800 chars) with quotes and `@phone`/`@lid` mentions. |
+| 3 | **`wa_send_media`** | `POST /send-media` | `to`, `filePath`, `caption?`, `mimetype?`, `fileName?`, `asDocument?`, `ptt?`, `quoteMessageId?` | Send images, videos, Opus voice notes (`ptt: true`), or uncompressed documents (`asDocument: true`). |
+| 4 | **`wa_send_sticker`** | `POST /send-sticker` | `to`, `filePath`, `quoteMessageId?` | Send WebP or async-convert image/video via `ffmpeg` to 512x512 WebP sticker. |
+| 5 | **`wa_edit_message`** | `POST /edit-message` | `to`, `messageId`, `text`, `mentions?` | Edit a previously sent bot text message in place. |
+| 6 | **`wa_delete_message`** | `POST /delete-message` | `to`, `messageId` | Revoke/delete a previously sent bot message. |
+| 7 | **`wa_send_poll`** | `POST /send-poll` | `to`, `name`, `values` (2–12), `selectableCount?` | Send native WhatsApp poll. |
+| 8 | **`wa_set_presence`** | `POST /set-presence` | `to`, `presence` (`composing`\|`recording`\|`paused`), `ttlMs?` | Update typing/recording indicator (ref-counted by `turnId`). |
+| 9 | **`wa_react`** | `POST /send-reaction` | `to`, `messageId`, `emoji` | React with emoji (or `""` to clear). |
+| 10 | **`wa_group_info`** | `POST /group-info` | `groupJid` | Group subject, description, admins, and participant PN + LID list. |
+| 11 | **`wa_check_number`** | `POST /check-number` | `phone`, `includeProfile?` | Validate WhatsApp registration (`sock.onWhatsApp`) + optional bio, avatar presence, and business profile. |
+| 12 | **`wa_chat_context`** | `POST /chat-context` | `chatJid?`, `aroundMessageId?`, `beforeMessageId?`, `before?`, `after?`, `limit?` | Pull-based chat history recall around a quoted message or paginated backward (chat-locked in sandboxed mode). |
+| 13 | **`wa_search_messages`** | `POST /search-messages` | `chatJid?`, `query?`, `sender?`, `mediaType?`, `sinceTs?`, `limit?` | Fast SQLite FTS5 search with LIKE fallback across the chat. |
+| 14 | **`wa_get_media`** | `POST /get-media` | `messageId` | Lazy-download and return local path + metadata for media from any message in this chat. |
+| 15 | **`wa_session_history`** | `POST /session-history` | `chatJid?`, `limit?` | Retrieve compact overviews of recent past `!agent` sessions in this chat. |

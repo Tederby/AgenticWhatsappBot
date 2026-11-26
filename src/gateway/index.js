@@ -1,0 +1,541 @@
+#!/usr/bin/env node
+/**
+ * AgenticWhatsappBot v2 - Process 1: WhatsApp Baileys v7 Gateway (PM2: wa-gateway)
+ *
+ * Pure WhatsApp transport daemon:
+ * - Manages Baileys v7 socket, SQLite auth store, adaptive bot_mode detection,
+ *   JID/LID mapping, lazy media downloads, async ffmpeg transcoding, and FTS5 message ingestion.
+ * - Exposes authenticated Unix Domain Socket IPC to Process 2 (agent-daemon).
+ * - On DisconnectReason.loggedOut (401): notifies agent-daemon (which pauses without restarting),
+ *   writes logout sentinel, sends out-of-band alert, and exits cleanly with code 42.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline/promises";
+import makeWASocket, { Browsers, fetchLatestBaileysVersion } from "@whiskeysockets/baileys";
+import pino from "pino";
+
+import config, { ensureDirectories, ensureIpcSecret } from "../shared/config.js";
+import { createLogger } from "../shared/logger.js";
+import { BotDatabase } from "../shared/db.js";
+import { IpcServer } from "../shared/ipc-protocol.js";
+import { importFromMultiFileAuth, useSqliteAuthState } from "./auth-store.js";
+import { JidResolver } from "./jid-resolver.js";
+import {
+  cleanupTempMedia,
+  extractQuotedDetails,
+  inspectMessageContent
+} from "./media-store.js";
+import { PresenceManager } from "./presence.js";
+import { createGatewayActions } from "./actions.js";
+import {
+  classifyDisconnect,
+  clearLogoutSentinel,
+  readLogoutSentinel,
+  sendOutOfBandAlert,
+  writeLogoutSentinel
+} from "./logout-guard.js";
+
+const CLI_ARGS = new Set(process.argv.slice(2));
+const PAIR_ONLY = CLI_ARGS.has("--pair-only");
+const IGNORE_SENTINEL = CLI_ARGS.has("--ignore-sentinel");
+
+ensureDirectories(config);
+const logger = createLogger("wa-gateway", { enableFile: !PAIR_ONLY });
+const db = PAIR_ONLY ? null : new BotDatabase(config.botDbPath);
+
+const resolver = new JidResolver({
+  db,
+  ownerJids: config.ownerJids,
+  ownerLids: config.ownerLids,
+  botJids: config.botJids,
+  legacyCachePath: path.join(config.logsDir, "lid-cache.json")
+});
+
+// Bounded anti-self-loop & recent message cache
+const sentMessageIds = new Set();
+const sentMessageIdsQueue = [];
+function recordSentMessageId(id) {
+  if (!id || sentMessageIds.has(id)) return;
+  sentMessageIds.add(id);
+  sentMessageIdsQueue.push(id);
+  if (sentMessageIdsQueue.length > 1500) {
+    const oldest = sentMessageIdsQueue.shift();
+    if (oldest) sentMessageIds.delete(oldest);
+  }
+}
+
+const messageStore = new Map();
+const messageStoreQueue = [];
+function recordMessage(id, msg) {
+  if (!id || !msg) return;
+  if (!messageStore.has(id)) {
+    messageStoreQueue.push(id);
+    if (messageStoreQueue.length > 600) {
+      const oldest = messageStoreQueue.shift();
+      if (oldest) messageStore.delete(oldest);
+    }
+  }
+  messageStore.set(id, msg);
+}
+
+let sock = null;
+let ipcServer = null;
+let authStoreHandle = null;
+let gatewayState = "starting"; // starting | connecting | connected | disconnected | logged_out
+let effectiveBotMode = config.botMode === "auto" ? "dedicated" : config.botMode;
+let botJid = null;
+let botLid = null;
+let reconnectAttempts = 0;
+let badSessionStreak = 0;
+let isShuttingDown = false;
+let pairingCodeRequested = false;
+const startedAt = Date.now();
+
+const presenceManager = new PresenceManager((jid, presence) => {
+  if (sock) return sock.sendPresenceUpdate(presence, jid);
+});
+
+function getGatewaySnapshot() {
+  return {
+    state: gatewayState,
+    configuredBotMode: config.botMode,
+    effectiveBotMode,
+    botJid,
+    botLid,
+    uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000)
+  };
+}
+
+function broadcastState(extra = {}) {
+  ipcServer?.broadcastEvent("gateway.state", { ...getGatewaySnapshot(), ...extra });
+}
+
+async function getPairingPhoneNumber() {
+  let phone = (config.pairingPhoneNumber || "").replace(/\D/g, "");
+  if (!phone && process.stdin.isTTY) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const answer = await rl.question(
+        "\nMasukkan nomor WhatsApp dengan kode negara (contoh 6281234567890): "
+      );
+      phone = answer.replace(/\D/g, "");
+    } finally {
+      rl.close();
+    }
+  }
+  return phone;
+}
+
+async function startIpcIfNeeded() {
+  if (PAIR_ONLY || ipcServer) return;
+  const secret = ensureIpcSecret(config);
+  const handleRpc = createGatewayActions({
+    getSock: () => sock,
+    getState: getGatewaySnapshot,
+    db,
+    resolver,
+    presenceManager,
+    config,
+    messageStore,
+    recordSentMessageId,
+    recordMessage,
+    logger
+  });
+
+  ipcServer = new IpcServer({
+    socketPath: config.ipcSocketPath,
+    secret,
+    onRpc: handleRpc,
+    logger
+  });
+
+  ipcServer.on("client_connected", (client) => {
+    logger.info("[wa-gateway] agent-daemon connected to IPC");
+    ipcServer.sendToClient(client, "gateway.state", getGatewaySnapshot());
+  });
+
+  ipcServer.on("client_disconnected", () => {
+    logger.warn("[wa-gateway] agent-daemon disconnected from IPC");
+  });
+
+  await ipcServer.start();
+}
+
+async function startSocket() {
+  if (isShuttingDown) return;
+  pairingCodeRequested = false;
+
+  // Startup logout sentinel check
+  if (!PAIR_ONLY && !IGNORE_SENTINEL) {
+    const sentinel = readLogoutSentinel(config.sentinelPath);
+    if (sentinel) {
+      gatewayState = "logged_out";
+      broadcastState({ reason: sentinel.reason, statusCode: sentinel.statusCode });
+      logger.error(
+        { sentinel },
+        "[wa-gateway] Startup blocked by logout sentinel. Run 'npm run relogin' to recover."
+      );
+      setTimeout(async () => {
+        await shutdownCleanly(42);
+      }, 250);
+      return;
+    }
+  }
+
+  // One-time automatic migration from legacy auth_info/ -> data/wa-auth.db (non-destructive)
+  if (!PAIR_ONLY && fs.existsSync(path.join(config.legacyAuthDir, "creds.json"))) {
+    try {
+      const migrated = importFromMultiFileAuth(config.legacyAuthDir, config.authDbPath);
+      if (migrated.imported) {
+        logger.info(
+          { keysImported: migrated.keysImported },
+          "[wa-gateway] Migrated legacy auth_info/ into SQLite auth store (data/wa-auth.db)"
+        );
+      }
+    } catch (err) {
+      logger.warn({ err }, "[wa-gateway] Legacy auth_info migration skipped");
+    }
+  }
+
+  gatewayState = "connecting";
+  broadcastState();
+
+  if (authStoreHandle) {
+    authStoreHandle.close();
+  }
+  authStoreHandle = await useSqliteAuthState(config.authDbPath);
+  const { state, saveCreds } = authStoreHandle;
+
+  const { version } = await fetchLatestBaileysVersion().catch(() => ({
+    version: [2, 3000, 1015901307]
+  }));
+
+  sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: "silent" }),
+    printQRInTerminal: false,
+    browser: Browsers.ubuntu("Chrome"),
+    markOnlineOnConnect: false
+  });
+
+  resolver.attachSocketEvents(sock);
+  sock.ev.on("creds.update", saveCreds);
+
+  // Pairing code flow when unregistered
+  if (!state.creds?.registered) {
+    setTimeout(async () => {
+      if (!pairingCodeRequested && sock && !state.creds?.registered && !isShuttingDown) {
+        pairingCodeRequested = true;
+        const phoneNumber = await getPairingPhoneNumber();
+        if (!phoneNumber) {
+          logger.error(
+            "[wa-gateway] PAIRING_PHONE_NUMBER not configured in .env and no TTY available."
+          );
+          return;
+        }
+        try {
+          console.log(`\nMeminta Pairing Code untuk +${phoneNumber}...`);
+          const code = await sock.requestPairingCode(phoneNumber);
+          const formatted = code?.match(/.{1,4}/g)?.join("-") || code;
+          console.log("\n=======================================================");
+          console.log(`  WhatsApp Pairing Code : ${formatted}`);
+          console.log("  Buka WhatsApp -> Perangkat Tertaut -> Tautkan dgn nomor");
+          console.log("=======================================================\n");
+          ipcServer?.broadcastEvent("gateway.pairing_code", { code: formatted, phoneNumber });
+        } catch (err) {
+          logger.error({ err }, "[wa-gateway] Failed requesting pairing code");
+        }
+      }
+    }, 2200);
+  }
+
+  sock.ev.on("connection.update", async (update) => {
+    const { connection, lastDisconnect } = update;
+
+    if (connection === "open") {
+      reconnectAttempts = 0;
+      badSessionStreak = 0;
+      clearLogoutSentinel(config.sentinelPath);
+
+      if (sock?.user) {
+        resolver.registerBotUser(sock.user);
+        botJid = sock.user.id || null;
+        botLid = sock.user.lid || null;
+      }
+
+      effectiveBotMode = resolver.resolveAdaptiveBotMode(config.botMode, sock?.user);
+      gatewayState = "connected";
+
+      logger.info(
+        {
+          configuredMode: config.botMode,
+          effectiveBotMode,
+          botJid,
+          botLid
+        },
+        "[wa-gateway] Connected to WhatsApp"
+      );
+
+      broadcastState();
+
+      if (PAIR_ONLY) {
+        console.log("\n[wa-gateway] Pairing berhasil! Menyimpan kredensial ke SQLite...");
+        isShuttingDown = true;
+        await saveCreds();
+        setTimeout(async () => {
+          await shutdownCleanly(0);
+        }, 2000);
+      }
+      return;
+    }
+
+    if (connection === "close") {
+      presenceManager.clearAll();
+      if (isShuttingDown) return;
+
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      let classification = classifyDisconnect(statusCode);
+
+      if (classification.badSession) {
+        badSessionStreak++;
+        if (badSessionStreak >= 3) {
+          classification = {
+            fatal: true,
+            needsRelogin: true,
+            restartRequired: false,
+            badSession: true,
+            reason: "bad_session_repeated",
+            exitCode: 42,
+            summary: "Repeated badSession (500) errors (3 consecutive). Run 'npm run relogin'."
+          };
+        }
+      } else {
+        badSessionStreak = 0;
+      }
+
+      logger.warn(
+        { statusCode, reason: classification.reason, fatal: classification.fatal },
+        "[wa-gateway] Connection closed"
+      );
+
+      if (classification.fatal) {
+        gatewayState = "logged_out";
+        const sentinelData = writeLogoutSentinel(
+          {
+            statusCode: statusCode || 401,
+            reason: classification.reason,
+            needsRelogin: classification.needsRelogin,
+            botMode: effectiveBotMode,
+            botJid,
+            summary: classification.summary
+          },
+          config.sentinelPath
+        );
+
+        broadcastState({
+          reason: classification.reason,
+          statusCode: statusCode || 401,
+          needsRelogin: classification.needsRelogin
+        });
+
+        try {
+          await sendOutOfBandAlert(sentinelData || { statusCode, ...classification });
+        } catch {}
+
+        setTimeout(async () => {
+          await shutdownCleanly(42);
+        }, 250);
+        return;
+      }
+
+      if (classification.restartRequired) {
+        gatewayState = "connecting";
+        broadcastState({ reason: "restart_required" });
+        setImmediate(startSocket);
+        return;
+      }
+
+      gatewayState = "disconnected";
+      broadcastState({ reason: classification.reason, statusCode });
+
+      reconnectAttempts++;
+      const delayMs = Math.min(2000 * Math.pow(1.5, reconnectAttempts - 1), 30000);
+      logger.info({ attempt: reconnectAttempts, delayMs }, "[wa-gateway] Scheduling reconnect");
+      setTimeout(startSocket, delayMs);
+    }
+  });
+
+  if (PAIR_ONLY) return;
+
+  // Inbound message ingestion -> SQLite FTS5 + IPC broadcast (NO eager media download!)
+  sock.ev.on("messages.upsert", async (m) => {
+    if (!Array.isArray(m.messages)) return;
+    if (m.type !== "notify" && m.type !== "append") return;
+
+    for (const msg of m.messages) {
+      try {
+        if (!msg.message) continue;
+        const msgId = msg.key?.id;
+        const remoteJid = msg.key?.remoteJid;
+        if (!remoteJid || remoteJid === "status@broadcast") continue;
+
+        // Ignore replay older than 2 minutes
+        const msgTime = Number(msg.messageTimestamp) * 1000 || 0;
+        if (msgTime > 0 && Date.now() - msgTime > 120000) continue;
+
+        // Anti-self-loop: drop bot's own outbound echoes
+        if (msgId && sentMessageIds.has(msgId)) continue;
+
+        if (msgId) recordMessage(msgId, msg);
+        resolver.learnFromMessage(msg);
+
+        const isGroup = remoteJid.endsWith("@g.us");
+        const fromMe = Boolean(msg.key?.fromMe);
+
+        // In dedicated mode, drop echoes from the bot's own number
+        if (effectiveBotMode === "dedicated" && fromMe) continue;
+
+        const senderRaw = isGroup
+          ? fromMe
+            ? sock?.user?.id || msg.key?.participant || remoteJid
+            : msg.key?.participant || remoteJid
+          : fromMe
+          ? sock?.user?.id || remoteJid
+          : remoteJid;
+
+        const senderResolved = await resolver.resolve(sock, senderRaw);
+        const chatResolved = await resolver.resolve(sock, remoteJid);
+
+        const isOwner =
+          effectiveBotMode === "self"
+            ? fromMe || resolver.isOwner(senderResolved)
+            : !fromMe && resolver.isOwner(senderResolved);
+
+        const inspected = inspectMessageContent(msg.message);
+        if (inspected.ignored) continue;
+
+        const { text, contextInfo, media } = inspected;
+        if (!text.trim() && !media) continue;
+
+        const mentionedJids = contextInfo?.mentionedJid || [];
+        const isBotMentioned =
+          mentionedJids.length > 0
+            ? await resolver.isBotDirectlyMentioned(sock, mentionedJids, effectiveBotMode)
+            : false;
+
+        const quoted = extractQuotedDetails(contextInfo);
+        const chatJid = chatResolved.normalized || remoteJid;
+        const senderJid = senderResolved.pn || senderResolved.normalized || senderRaw;
+        const timestamp = msgTime || Date.now();
+
+        // Store in SQLite (indexed by FTS5 immediately)
+        db?.insertMessage({
+          id: msgId,
+          chatJid,
+          chatAlt: chatResolved.lid || chatResolved.pn,
+          senderJid,
+          senderLid: senderResolved.lid,
+          senderName: msg.pushName || null,
+          fromMe,
+          isGroup,
+          text,
+          quotedId: quoted?.id || null,
+          quotedSender: quoted?.senderJid || null,
+          quotedText: quoted?.text || null,
+          mediaType: media?.mediaType || null,
+          mediaMimetype: media?.mimetype || null,
+          mediaPath: null,
+          mediaFilename: media?.fileName || null,
+          mediaSize: media?.sizeBytes || null,
+          rawKey: msg.key,
+          rawMsg: msg.message,
+          timestamp
+        });
+
+        // Also cache synthetic quoted message if it carried media not in DB yet
+        if (quoted?.id && quoted.hasMedia && contextInfo?.quotedMessage && !messageStore.has(quoted.id)) {
+          recordMessage(quoted.id, {
+            key: {
+              remoteJid,
+              id: quoted.id,
+              participant: contextInfo.participant || undefined,
+              fromMe: false
+            },
+            message: contextInfo.quotedMessage
+          });
+        }
+
+        ipcServer?.broadcastEvent("message.received", {
+          id: msgId,
+          key: msg.key,
+          chatJid,
+          chatAlt: chatResolved.lid || chatResolved.pn,
+          senderJid,
+          senderLid: senderResolved.lid,
+          senderName: msg.pushName || null,
+          fromMe,
+          isOwner,
+          isGroup,
+          isBotMentioned,
+          mentionedJids,
+          effectiveBotMode,
+          text,
+          quoted,
+          media,
+          timestamp
+        });
+      } catch (err) {
+        logger.error({ err }, "[wa-gateway] Error processing incoming message");
+      }
+    }
+  });
+}
+
+async function shutdownCleanly(exitCode = 0) {
+  if (isShuttingDown && exitCode === 0) return;
+  isShuttingDown = true;
+  presenceManager.clearAll();
+  try {
+    sock?.end();
+  } catch {}
+  try {
+    await ipcServer?.close();
+  } catch {}
+  try {
+    authStoreHandle?.close();
+  } catch {}
+  try {
+    db?.close();
+  } catch {}
+  process.exit(exitCode);
+}
+
+process.on("SIGINT", () => shutdownCleanly(0));
+process.on("SIGTERM", () => shutdownCleanly(0));
+
+if (!PAIR_ONLY) {
+  cleanupTempMedia({
+    tempMediaDir: config.tempMediaDir,
+    ttlHours: config.tempMediaTtlHours,
+    maxMb: config.tempMediaMaxMb
+  });
+  const gcTimer = setInterval(() => {
+    cleanupTempMedia({
+      tempMediaDir: config.tempMediaDir,
+      ttlHours: config.tempMediaTtlHours,
+      maxMb: config.tempMediaMaxMb
+    });
+  }, 60 * 60 * 1000);
+  if (gcTimer.unref) gcTimer.unref();
+}
+
+(async () => {
+  await startIpcIfNeeded();
+  await startSocket();
+})().catch((err) => {
+  logger.fatal({ err }, "[wa-gateway] Fatal startup error");
+  process.exit(1);
+});

@@ -1,0 +1,476 @@
+#!/usr/bin/env node
+/**
+ * AgenticWhatsappBot v2 - Process 2: Agent Daemon (PM2: agent-daemon, 24/7)
+ *
+ * Completely decoupled from Baileys socket handshake:
+ * - Connects to wa-gateway via resilient auto-reconnecting Unix Socket IPC.
+ * - Pauses cleanly when wa-gateway is LOGGED_OUT / offline (NO restart needed!).
+ * - Keeps running TTL session expiration, compact overview capture, and 24/7 agy history cleanup.
+ * - Routes multi-prefix commands (! / .), parallel !agent sessions, and reply-to-AI continuations.
+ */
+
+import { spawnSync } from "node:child_process";
+import config, {
+  MODEL_SHORTCUTS,
+  ensureDirectories,
+  ensureIpcSecret
+} from "../shared/config.js";
+import { createLogger } from "../shared/logger.js";
+import { BotDatabase } from "../shared/db.js";
+import { IpcClient } from "../shared/ipc-protocol.js";
+import { AgyHistoryCleaner } from "./history-cleaner.js";
+import { BridgeServer } from "./bridge-server.js";
+import { AgyProcessPool } from "./agy-pool.js";
+import { SessionManager } from "./session-manager.js";
+import { routeIncomingMessage } from "./router.js";
+
+ensureDirectories(config);
+const logger = createLogger("agent-daemon");
+const db = new BotDatabase(config.botDbPath);
+const startedAt = Date.now();
+
+// Mark any previously active DB sessions from an earlier daemon run as expired_unnotified
+const recovered = db.expireOrphanedActiveSessions();
+if (recovered > 0) {
+  logger.info({ count: recovered }, "[agent-daemon] Marked orphaned sessions from prior run as expired_unnotified");
+}
+
+const historyCleaner = new AgyHistoryCleaner({ db, config, logger });
+
+let gatewaySnapshot = {
+  state: "disconnected",
+  configuredBotMode: config.botMode,
+  effectiveBotMode: config.botMode === "auto" ? "unknown" : config.botMode,
+  botJid: null,
+  botLid: null
+};
+
+const ipcSecret = ensureIpcSecret(config);
+const ipcClient = new IpcClient({
+  socketPath: config.ipcSocketPath,
+  secret: ipcSecret,
+  logger
+});
+
+async function gatewayCall(method, params = {}, timeoutMs = 25000) {
+  return ipcClient.call(method, params, timeoutMs);
+}
+
+function getDaemonStatus() {
+  const dbStats = db.getStats();
+  return {
+    daemon: {
+      status: sessionManager.isPaused() ? "PAUSED_WAITING_GATEWAY" : "ACTIVE",
+      uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
+      defaultModel: `${config.defaultModel} (${config.defaultEffort})`,
+      sessionTtlSeconds: Math.floor(config.sessionTtlMs / 1000),
+      activeSessions: sessionManager.listRuntimeSessions().length,
+      maxActiveSessions: config.maxActiveSessions,
+      pool: agyPool.getStats(),
+      agyHistoryMode: config.agyHistoryMode,
+      trackedAgySessions: dbStats.trackedAgy
+    },
+    gateway: gatewaySnapshot,
+    database: dbStats
+  };
+}
+
+const bridgeServer = new BridgeServer({
+  config,
+  db,
+  gatewayCall,
+  getDaemonStatus,
+  logger
+});
+
+const agyPool = new AgyProcessPool({
+  config,
+  bridgeServer,
+  historyCleaner,
+  logger
+});
+
+const sessionManager = new SessionManager({
+  config,
+  db,
+  agyPool,
+  bridgeServer,
+  historyCleaner,
+  gatewayCall,
+  logger
+});
+
+// -----------------------------------------------------------------------------
+// Built-in Command Handler
+// -----------------------------------------------------------------------------
+async function handleBuiltinCommand(msg, route) {
+  const { command, args, prefix } = route;
+  const reply = (text) =>
+    gatewayCall("send_message", { to: msg.chatJid, text, quoteMessageId: msg.id }).catch(() => {});
+
+  if (command === "help") {
+    const p = prefix || "!";
+    const lines = [
+      `*🤖 AgenticWhatsappBot v2 — Panduan Singkat*`,
+      `• \`${p}agent <prompt>\` atau \`${p}ai <prompt>\` _(bisa pakai prefix !, ., /)_ — Mulai sesi chat AI baru secara paralel.`,
+      `• *Balas (Reply) pesan AI* — Melanjutkan sesi yang sama selama belum kedaluwarsa (${Math.round(config.sessionTtlMs / 60000)} menit).`,
+      `• \`${p}end\` / \`${p}cancel\` — Menghentikan/menutup sesi aktif milikmu.`
+    ];
+    if (msg.isOwner) {
+      lines.push(``);
+      lines.push(`*🔧 Perintah Khusus Owner:*`);
+      lines.push(`• \`${p}admin <prompt>\` atau \`${p}agent --elevated <prompt>\` — Sesi elevated di grup (Owner-only 🔒).`);
+      lines.push(`• \`${p}model [nama|low|medium|high|reset|list]\` — Atur model khusus untuk chat ini.`);
+      lines.push(`• \`${p}mute\` / \`${p}unmute\` — Nonaktifkan/aktifkan respons bot di chat ini.`);
+      lines.push(`• \`${p}blockuser <nomor/@tag>\` / \`${p}unblockuser\` — Blokir/buka user tertentu.`);
+      lines.push(`• \`${p}access [open|whitelist|allow|disallow]\` — Atur mode akses global.`);
+      lines.push(`• \`${p}status\` / \`${p}sessions\` — Cek status gateway, sesi aktif, dan pool.`);
+      lines.push(`• \`${p}flush\` — Bersihkan paksa sesi agy idle milik bot.`);
+    }
+    await reply(lines.join("\n"));
+    return;
+  }
+
+  if (command === "end" || command === "cancel") {
+    let targetSessionId = args.trim() || null;
+    if (!targetSessionId && msg.quoted?.id) {
+      const bound = db.findSessionByBotMessageId(msg.quoted.id);
+      if (bound) targetSessionId = bound.sessionId;
+    }
+    const ended = await sessionManager.cancelOrEndSession({
+      sessionId: targetSessionId,
+      senderJid: msg.senderJid,
+      chatJid: msg.chatJid,
+      isOwner: msg.isOwner
+    });
+    await reply(
+      ended > 0
+        ? `🛑 *${ended} sesi aktif berhasil ditutup & dibersihkan.*`
+        : `ℹ️ Tidak ada sesi aktif milikmu yang sedang berjalan di chat ini.`
+    );
+    return;
+  }
+
+  if (command === "status" || command === "sessions") {
+    const st = getDaemonStatus();
+    const chatCfg = db.getChatSettings(msg.chatJid);
+    const activeModel = chatCfg.model || config.defaultModel;
+    const activeEffort = chatCfg.effort || config.defaultEffort;
+    const accessMode = db.getSystemSetting("access_mode", "open");
+    const sessions = sessionManager.listRuntimeSessions();
+
+    const lines = [
+      `*📊 Status AgenticWhatsappBot v2*`,
+      `• *Daemon:* ${st.daemon.status} (uptime ${Math.floor(st.daemon.uptimeSeconds / 60)}m)`,
+      `• *Gateway:* ${st.gateway.state} | Mode: *${st.gateway.effectiveBotMode}* (config: ${st.gateway.configuredBotMode})`,
+      `• *Model Chat Ini:* \`${activeModel}\` (${activeEffort})${chatCfg.model ? " _(override)_" : " _(default)_"}`,
+      `• *Akses Global:* ${accessMode} | Chat Muted: ${chatCfg.muted ? "Ya" : "Tidak"}`,
+      `• *Standby Pool:* Sandboxed=${st.daemon.pool.sandboxedStandbyReady ? "🔥 Ready" : "idle"} | Elevated=${st.daemon.pool.elevatedStandbyReady ? "🔥 Ready" : "idle"}`,
+      `• *Sesi Paralel:* ${sessions.length}/${config.maxActiveSessions} aktif | TTL: ${Math.round(config.sessionTtlMs / 60000)}m`,
+      `• *Agy History:* mode=${config.agyHistoryMode} | tracked=${st.daemon.trackedAgySessions} | msg indexed=${st.database.messages}`
+    ];
+
+    if (sessions.length > 0) {
+      lines.push(``);
+      lines.push(`*🧵 Sesi Aktif:*`);
+      for (const s of sessions) {
+        const badge = s.isElevated ? "🔒" : "📦";
+        const stateIcon = s.running ? "⚙️" : "💤";
+        lines.push(
+          `• ${badge}${stateIcon} \`${s.sessionId}\` — *${s.initiatorName}* (${s.model}, ${s.turnCount} turn, idle ${s.idleSeconds}s)`
+        );
+      }
+    }
+    await reply(lines.join("\n"));
+    return;
+  }
+
+  if (command === "model") {
+    const parts = args.split(/\s+/).filter(Boolean);
+    const sub = (parts[0] || "").toLowerCase();
+
+    if (!sub) {
+      const chatCfg = db.getChatSettings(msg.chatJid);
+      const curModel = chatCfg.model || config.defaultModel;
+      const curEffort = chatCfg.effort || config.defaultEffort;
+      await reply(
+        `🧠 *Model Aktif untuk Chat Ini*\n• Model: \`${curModel}\`\n• Effort: \`${curEffort}\` ${chatCfg.model ? "_(khusus chat ini)_" : "_(mengikuti default global)_"}\n\nGunakan:\n• \`${prefix}model low\` / \`medium\` / \`high\`\n• \`${prefix}model <nama-model> [low|medium|high]\`\n• \`${prefix}model reset\`\n• \`${prefix}model list\``
+      );
+      return;
+    }
+
+    if (sub === "list") {
+      try {
+        const res = spawnSync(config.agyBin, ["models"], { encoding: "utf-8", timeout: 10000 });
+        const out = (res.stdout || res.stderr || "").trim();
+        await reply(
+          out
+            ? `*📋 Daftar Model Tersedia (\`agy models\`):*\n\`\`\`\n${out.slice(0, 3000)}\n\`\`\``
+            : `ℹ️ Gagal membaca daftar model. Shortcut tersedia: \`low\`, \`medium\`, \`high\`.`
+        );
+      } catch (err) {
+        await reply(`❌ Gagal menjalankan \`agy models\`: ${err.message}`);
+      }
+      return;
+    }
+
+    if (sub === "reset" || sub === "default") {
+      db.upsertChatSettings(msg.chatJid, { model: null, effort: null });
+      await reply(
+        `🔄 Model untuk chat ini dikembalikan ke default global: \`${config.defaultModel}\` (${config.defaultEffort}).`
+      );
+      return;
+    }
+
+    if (MODEL_SHORTCUTS[sub]) {
+      const preset = MODEL_SHORTCUTS[sub];
+      db.upsertChatSettings(msg.chatJid, { model: preset.model, effort: preset.effort });
+      await reply(
+        `✅ Model khusus chat ini diubah ke \`${preset.model}\` (effort: \`${preset.effort}\`).\n_Berlaku untuk sesi \`!agent\` baru berikutnya di chat ini._`
+      );
+      return;
+    }
+
+    const customModel = parts[0];
+    const customEffortRaw = (parts[1] || "").toLowerCase();
+    const validEfforts = ["low", "medium", "high", "xhigh", "max"];
+    const customEffort = validEfforts.includes(customEffortRaw) ? customEffortRaw : config.defaultEffort;
+
+    db.upsertChatSettings(msg.chatJid, { model: customModel, effort: customEffort });
+    await reply(
+      `✅ Model khusus chat ini diubah ke \`${customModel}\` (effort: \`${customEffort}\`).\n_Berlaku untuk sesi \`!agent\` baru berikutnya di chat ini._`
+    );
+    return;
+  }
+
+  if (command === "mute" || command === "block") {
+    const target = args.trim() || msg.chatJid;
+    db.upsertChatSettings(target, { muted: true });
+    await reply(
+      `🔇 *Chat ini sekarang diblokir/mute.* Agent tidak akan merespons di sini sampai kamu mengetik \`${prefix}unmute\`.`
+    );
+    return;
+  }
+
+  if (command === "unmute" || command === "unblock") {
+    const target = args.trim() || msg.chatJid;
+    db.upsertChatSettings(target, { muted: false });
+    await reply(`🔊 *Chat ini diaktifkan kembali.* Agent siap merespons.`);
+    return;
+  }
+
+  if (command === "blockuser" || command === "unblockuser") {
+    const targetRaw =
+      (msg.mentionedJids && msg.mentionedJids[0]) ||
+      msg.quoted?.senderJid ||
+      args.trim();
+    if (!targetRaw) {
+      await reply(`ℹ️ Sebutkan target dengan @mention, reply pesan user, atau tulis nomor/JID.`);
+      return;
+    }
+    const normalized = targetRaw.includes("@")
+      ? targetRaw.toLowerCase()
+      : `${targetRaw.replace(/\D/g, "")}@s.whatsapp.net`;
+
+    if (command === "blockuser") {
+      db.blockUser(normalized, `Blocked by owner via ${prefix}blockuser`);
+      await reply(`🚫 User \`${normalized}\` telah diblokir secara global.`);
+    } else {
+      const ok = db.unblockUser(normalized);
+      await reply(ok ? `✅ Blokir untuk \`${normalized}\` telah dicabut.` : `ℹ️ User \`${normalized}\` tidak ada di daftar blokir.`);
+    }
+    return;
+  }
+
+  if (command === "access") {
+    const sub = args.trim().toLowerCase();
+    if (sub === "open" || sub === "whitelist") {
+      db.setSystemSetting("access_mode", sub);
+      await reply(`🔐 Mode akses global diubah ke *${sub}*.`);
+      return;
+    }
+    if (sub === "allow") {
+      db.upsertChatSettings(msg.chatJid, { allowed: true, muted: false });
+      await reply(`✅ Chat ini ditambahkan ke whitelist.`);
+      return;
+    }
+    if (sub === "disallow") {
+      db.upsertChatSettings(msg.chatJid, { allowed: false });
+      await reply(`🚫 Chat ini dihapus dari whitelist.`);
+      return;
+    }
+    const mode = db.getSystemSetting("access_mode", "open");
+    await reply(
+      `🔐 *Mode Akses Saat Ini:* \`${mode}\`\nGunakan: \`${prefix}access open\`, \`${prefix}access whitelist\`, \`${prefix}access allow\`, atau \`${prefix}access disallow\`.`
+    );
+    return;
+  }
+
+  if (command === "flush") {
+    const disposedStandby = agyPool.disposeStandby();
+    await new Promise((r) => setTimeout(r, 400));
+    const activeIds = sessionManager.getActiveConversationIds();
+    const stats = historyCleaner.flushAll({ excludeConversationIds: activeIds });
+    if (!sessionManager.isPaused()) agyPool.prewarm("both");
+
+    await reply(
+      `🧹 *Agy History Flush Selesai!*\n• Standby ditutup: ${disposedStandby}\n• Sesi bot dihapus: ${stats.flushedSessions} (${stats.removedArtifacts} artefak)\n• Sesi aktif dilewati: ${stats.skippedActive}\n• Sisa tercatat: ${stats.remainingTracked}\n_Chat agy pribadimu tidak disentuh._`
+    );
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Gateway Event Listeners (Decoupled Lifecycle!)
+// -----------------------------------------------------------------------------
+ipcClient.on("connected", () => {
+  logger.info("[agent-daemon] Connected to wa-gateway IPC");
+});
+
+ipcClient.on("disconnected", () => {
+  gatewaySnapshot = { ...gatewaySnapshot, state: "disconnected" };
+  sessionManager.setPaused(true, "ipc_disconnected");
+});
+
+ipcClient.on("event", async (eventName, payload) => {
+  if (eventName === "gateway.state") {
+    gatewaySnapshot = { ...gatewaySnapshot, ...(payload || {}) };
+    if (gatewaySnapshot.state === "connected") {
+      sessionManager.setPaused(false, "gateway_connected");
+    } else if (gatewaySnapshot.state === "logged_out") {
+      logger.warn(
+        { reason: payload?.reason, statusCode: payload?.statusCode },
+        "[agent-daemon] wa-gateway LOGGED_OUT — pausing agent gracefully (daemon stays alive 24/7; run 'npm run relogin')"
+      );
+      sessionManager.setPaused(true, "gateway_logged_out");
+    } else {
+      sessionManager.setPaused(true, `gateway_${gatewaySnapshot.state}`);
+    }
+    return;
+  }
+
+  if (eventName === "message.received") {
+    if (sessionManager.isPaused()) return;
+    const msg = payload;
+    if (!msg?.chatJid) return;
+
+    const route = routeIncomingMessage(msg, { config, db });
+
+    if (route.action === "ignore") return;
+
+    if (route.action === "command") {
+      await handleBuiltinCommand(msg, route);
+      return;
+    }
+
+    if (route.action === "reject_owner_only") {
+      gatewayCall("send_reaction", {
+        to: msg.chatJid,
+        messageId: msg.id,
+        key: msg.key,
+        emoji: "🔒"
+      }).catch(() => {});
+      return;
+    }
+
+    if (route.action === "expired_once") {
+      // One-shot ❌ reaction (router already atomically unbound all listeners for this session!)
+      logger.info(
+        { sessionId: route.session?.sessionId, chatJid: msg.chatJid },
+        "[agent-daemon] Expired session replied once -> sending 1x ❌ and listener unbound"
+      );
+      gatewayCall("send_reaction", {
+        to: msg.chatJid,
+        messageId: msg.id,
+        key: msg.key,
+        emoji: "❌"
+      }).catch(() => {});
+      return;
+    }
+
+    if (route.action === "start_session") {
+      const waitSec = sessionManager.checkCooldown(msg.senderJid, msg.isOwner);
+      if (waitSec > 0) {
+        gatewayCall("send_reaction", {
+          to: msg.chatJid,
+          messageId: msg.id,
+          key: msg.key,
+          emoji: "⏱️"
+        }).catch(() => {});
+        return;
+      }
+
+      await sessionManager.startNewSession(msg, {
+        promptText: route.promptText,
+        isElevated: route.isElevated,
+        ownerOnly: route.ownerOnly
+      });
+      return;
+    }
+
+    if (route.action === "continue_session") {
+      await sessionManager.continueSession(route.session.sessionId, msg, {
+        promptText: route.promptText
+      });
+    }
+  }
+});
+
+// -----------------------------------------------------------------------------
+// 24/7 Background Reaper (Runs Continuously Even While Paused on WA Logout!)
+// -----------------------------------------------------------------------------
+const maintenanceInterval = setInterval(() => {
+  try {
+    const gcCount = db.gcExpiredSessions(config.expiredRetentionMs);
+    const activeIds = sessionManager.getActiveConversationIds();
+    const pruned =
+      config.cleanupAgyHistory && config.agyHistoryMode === "auto"
+        ? historyCleaner.pruneExpired({ excludeConversationIds: activeIds })
+        : { prunedCount: 0 };
+    const staleDirs = historyCleaner.cleanupStaleSessionDirs(sessionManager.getActiveSandboxDirs());
+
+    if (gcCount > 0 || pruned.prunedCount > 0 || staleDirs > 0) {
+      logger.info(
+        { gcExpired: gcCount, prunedAgy: pruned.prunedCount, staleSandboxDirs: staleDirs },
+        "[agent-daemon] 24/7 hygiene sweep completed"
+      );
+    }
+  } catch (err) {
+    logger.warn({ err }, "[agent-daemon] Hygiene sweep warning");
+  }
+}, 15 * 60 * 1000);
+if (maintenanceInterval.unref) maintenanceInterval.unref();
+
+// -----------------------------------------------------------------------------
+// Graceful Shutdown & Boot
+// -----------------------------------------------------------------------------
+async function shutdown(signal) {
+  logger.info({ signal }, "[agent-daemon] Shutting down cleanly...");
+  clearInterval(maintenanceInterval);
+  ipcClient.close();
+  await sessionManager.shutdownAll();
+  await bridgeServer.close();
+  db.close();
+  process.exit(0);
+}
+
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+
+(async () => {
+  // Startup cleanup of stale sandbox/sessions dirs left over from previous crash
+  historyCleaner.cleanupStaleSessionDirs([]);
+  await bridgeServer.start();
+  ipcClient.start();
+  logger.info(
+    {
+      bridgePort: config.internalBridgePort,
+      ipcSocket: config.ipcSocketPath,
+      defaultModel: config.defaultModel,
+      sessionTtlMs: config.sessionTtlMs
+    },
+    "[agent-daemon] Started 24/7 (waiting for wa-gateway connection)"
+  );
+})().catch((err) => {
+  logger.fatal({ err }, "[agent-daemon] Fatal startup error");
+  process.exit(1);
+});

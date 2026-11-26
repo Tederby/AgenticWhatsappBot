@@ -1,0 +1,598 @@
+import crypto from "node:crypto";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+export function parseStreamJsonLine(line) {
+  if (!line || typeof line !== "string") return null;
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+export function formatStreamInputUserMessage(prompt) {
+  return (
+    JSON.stringify({
+      event: "user",
+      message: {
+        role: "user",
+        content: String(prompt ?? "")
+      }
+    }) + "\n"
+  );
+}
+
+export function describeStepProgress(stepUpdate) {
+  if (!stepUpdate || typeof stepUpdate !== "object") return null;
+  const stepType = String(stepUpdate.step_type || "").toLowerCase();
+  const toolName = String(
+    stepUpdate.tool_name || stepUpdate.tool || stepUpdate.name || stepUpdate.tool_call?.name || ""
+  ).toLowerCase();
+
+  if (stepType === "user_input") return null;
+
+  if (toolName) {
+    if (toolName.includes("wa_search_messages") || toolName.includes("wa_chat_context")) {
+      return { phase: "recall", toolName, label: "🔎 *Menarik konteks obrolan...*" };
+    }
+    if (toolName.includes("wa_check_number")) {
+      return { phase: "check_number", toolName, label: "📱 *Memeriksa nomor di WhatsApp...*" };
+    }
+    if (toolName.includes("wa_send_media") || toolName.includes("wa_send_sticker")) {
+      return { phase: "dispatch_media", toolName, label: "📤 *Mengirim media ke WhatsApp...*" };
+    }
+    if (toolName.includes("wa_get_media")) {
+      return { phase: "download_media", toolName, label: "📥 *Mengunduh & memeriksa media...*" };
+    }
+    if (toolName.includes("wa_")) {
+      return { phase: "whatsapp_tool", toolName, label: "💬 *Berinteraksi dengan WhatsApp...*" };
+    }
+    if (toolName.includes("search_web") || toolName.includes("url") || toolName.includes("browser")) {
+      return { phase: "research", toolName, label: "🌐 *Mencari informasi di internet...*" };
+    }
+    if (toolName.includes("run_command") || toolName.includes("shell") || toolName.includes("bash")) {
+      return { phase: "command", toolName, label: "⚙️ *Menjalankan perintah di sandbox...*" };
+    }
+    if (toolName.includes("write") || toolName.includes("edit") || toolName.includes("replace")) {
+      return { phase: "write", toolName, label: "📝 *Menyusun file & dokumen...*" };
+    }
+    if (toolName.includes("read") || toolName.includes("view") || toolName.includes("grep") || toolName.includes("find")) {
+      return { phase: "inspect", toolName, label: "🔍 *Membaca & menganalisis file...*" };
+    }
+    return { phase: "tool", toolName, label: `🔧 *Menggunakan tool ${toolName}...*` };
+  }
+
+  if (stepType.includes("think") || stepType.includes("reason")) {
+    return { phase: "thinking", toolName: null, label: "🧠 *Sedang berpikir...*" };
+  }
+  if (stepType.includes("tool") || stepType.includes("command") || stepType.includes("call")) {
+    return { phase: "tool", toolName: stepType, label: "⚙️ *Memproses tugas di sandbox...*" };
+  }
+  if (stepType === "agent_response" && stepUpdate.state === "ACTIVE") {
+    return { phase: "responding", toolName: null, label: "✍️ *Menyusun jawaban...*" };
+  }
+  return null;
+}
+
+/**
+ * Persistent warm `agy` process speaking `--input-format stream-json --output-format stream-json`.
+ * Each process gets its own unique `processToken` (bound to bridge-server upon claim)
+ * and isolated sandbox working directory when sandboxed.
+ */
+export class WarmAgyProcess {
+  constructor({
+    agyBin = "agy",
+    project = "whatsapp-bot",
+    model,
+    effort,
+    cwd,
+    sandbox = true,
+    processToken,
+    bridgePort,
+    onConversationInit = null,
+    onDisposed = null
+  }) {
+    this.agyBin = process.platform === "win32" && !agyBin.endsWith(".cmd") ? `${agyBin}.cmd` : agyBin;
+    this.project = project;
+    this.model = model;
+    this.effort = effort;
+    this.cwd = cwd;
+    this.sandbox = sandbox;
+    this.processToken = processToken;
+    this.bridgePort = bridgePort;
+    this.onConversationInit = onConversationInit;
+    this.onDisposed = onDisposed;
+
+    this.child = null;
+    this.conversationId = null;
+    this.ready = false;
+    this.closed = false;
+    this.busy = false;
+    this.turnsCompleted = 0;
+    this.spawnedAt = Date.now();
+    this.lastUsedAt = Date.now();
+
+    this._lineBuffer = "";
+    this._stderrBuffer = "";
+    this._readyPromise = null;
+    this._resolveReady = null;
+    this._rejectReady = null;
+    this._activeTurn = null;
+
+    this._start();
+  }
+
+  _start() {
+    if (this.cwd && !fs.existsSync(this.cwd)) {
+      fs.mkdirSync(this.cwd, { recursive: true });
+    }
+
+    const args = [];
+    if (this.project) args.push("--project", this.project);
+    if (this.model) args.push("--model", this.model);
+    if (this.effort) args.push("--effort", this.effort);
+    if (this.sandbox) args.push("--sandbox");
+    args.push("--dangerously-skip-permissions");
+    args.push("--input-format", "stream-json", "--output-format", "stream-json");
+
+    const env = {
+      ...process.env,
+      INTERNAL_BRIDGE_PORT: String(this.bridgePort),
+      AGY_SESSION_TOKEN: this.processToken,
+      AGY_ROLE: "session"
+    };
+
+    this._readyPromise = new Promise((resolve, reject) => {
+      this._resolveReady = resolve;
+      this._rejectReady = reject;
+    });
+
+    const bootTimer = setTimeout(() => {
+      if (!this.ready && !this.closed) {
+        this._rejectReady?.(new Error("Warm agy process timed out waiting for init event"));
+        this.dispose();
+      }
+    }, 40000);
+    if (bootTimer.unref) bootTimer.unref();
+
+    try {
+      this.child = spawn(this.agyBin, args, {
+        cwd: this.cwd,
+        env,
+        shell: process.platform === "win32",
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+    } catch (err) {
+      clearTimeout(bootTimer);
+      this.closed = true;
+      this._rejectReady?.(err);
+      return;
+    }
+
+    this.child.stdout?.on("data", (chunk) => {
+      this._lineBuffer += chunk.toString("utf-8");
+      let idx;
+      while ((idx = this._lineBuffer.indexOf("\n")) !== -1) {
+        const line = this._lineBuffer.slice(0, idx);
+        this._lineBuffer = this._lineBuffer.slice(idx + 1);
+        this._handleLine(line, bootTimer);
+      }
+    });
+
+    this.child.stderr?.on("data", (chunk) => {
+      this._stderrBuffer += chunk.toString("utf-8");
+      if (this._stderrBuffer.length > 8000) {
+        this._stderrBuffer = this._stderrBuffer.slice(-4000);
+      }
+    });
+
+    this.child.on("error", (err) => {
+      clearTimeout(bootTimer);
+      this._handleTermination(1, `Process error: ${err.message}`);
+    });
+
+    this.child.on("close", (code) => {
+      clearTimeout(bootTimer);
+      this._handleTermination(code ?? 1, this._stderrBuffer.trim() || `Exited with code ${code}`);
+    });
+  }
+
+  _handleLine(line, bootTimer) {
+    const parsed = parseStreamJsonLine(line);
+    if (!parsed) return;
+
+    if (parsed.event === "init") {
+      this.conversationId = parsed.conversation_id || parsed.init?.conversation_id || this.conversationId;
+      if (this.conversationId) {
+        try {
+          this.onConversationInit?.(this.conversationId, this);
+        } catch {}
+      }
+      if (!this.ready) {
+        this.ready = true;
+        clearTimeout(bootTimer);
+        this._resolveReady?.(this.conversationId);
+      }
+      return;
+    }
+
+    const turn = this._activeTurn;
+    if (!turn) return;
+
+    if (!turn.firstEventAt) turn.firstEventAt = Date.now();
+
+    if (parsed.event === "step_update" && parsed.step_update) {
+      const su = parsed.step_update;
+      if (su.conversation_id) this.conversationId = su.conversation_id;
+      if (typeof su.text_delta === "string" && su.step_type === "agent_response") {
+        turn.accumulatedText += su.text_delta;
+      }
+      if (typeof turn.onProgress === "function") {
+        const progress = describeStepProgress(su);
+        if (progress) {
+          try {
+            turn.onProgress(progress);
+          } catch {}
+        }
+      }
+      return;
+    }
+
+    if (parsed.event === "result" && parsed.result) {
+      const res = parsed.result;
+      if (res.conversation_id) this.conversationId = res.conversation_id;
+      const ok = String(res.status || "").toUpperCase() === "SUCCESS";
+      const responseText =
+        typeof res.response === "string" && res.response.length > 0
+          ? res.response
+          : turn.accumulatedText;
+
+      this._finishTurn({
+        ok,
+        code: ok ? 0 : 1,
+        stdout: responseText,
+        stderr: res.error || this._stderrBuffer,
+        conversationId: this.conversationId,
+        aborted: false,
+        timedOut: false,
+        metrics: {
+          waitReadyMs: turn.readyAt - turn.startedAt,
+          firstEventMs: turn.firstEventAt ? turn.firstEventAt - turn.sentAt : null,
+          totalMs: Date.now() - turn.startedAt,
+          modelDurationSec: typeof res.duration_seconds === "number" ? res.duration_seconds : null,
+          usage: res.usage || null
+        }
+      });
+    }
+  }
+
+  _finishTurn(result) {
+    const turn = this._activeTurn;
+    if (!turn) return;
+    this._activeTurn = null;
+    this.busy = false;
+    this.lastUsedAt = Date.now();
+    if (result.ok) this.turnsCompleted++;
+    if (turn.timeoutTimer) clearTimeout(turn.timeoutTimer);
+    if (turn.abortListener && turn.signal) {
+      turn.signal.removeEventListener("abort", turn.abortListener);
+    }
+    turn.resolve(result);
+  }
+
+  _handleTermination(code, reason) {
+    this.closed = true;
+    this.ready = false;
+    this.busy = false;
+    if (this._rejectReady) {
+      this._rejectReady(new Error(reason || "Warm agy process exited before init"));
+      this._rejectReady = null;
+    }
+    if (this._activeTurn) {
+      this._finishTurn({
+        ok: false,
+        code,
+        stdout: this._activeTurn.accumulatedText || "",
+        stderr: reason,
+        conversationId: this.conversationId,
+        aborted: this._activeTurn.aborted,
+        timedOut: this._activeTurn.timedOut
+      });
+    }
+  }
+
+  async waitUntilReady() {
+    if (this.closed) throw new Error("Warm agy process is closed");
+    if (this.ready) return this.conversationId;
+    return this._readyPromise;
+  }
+
+  async sendTurn(prompt, { timeoutMs = 180000, signal = null, onProgress = null } = {}) {
+    if (this.closed) throw new Error("Warm agy process is closed");
+    if (this.busy) throw new Error("Warm agy process is already busy");
+
+    this.busy = true;
+    const startedAt = Date.now();
+
+    try {
+      await this.waitUntilReady();
+    } catch (err) {
+      this.busy = false;
+      throw err;
+    }
+
+    if (signal?.aborted) {
+      this.busy = false;
+      return {
+        ok: false,
+        code: 1,
+        stdout: "",
+        stderr: "Aborted before start",
+        conversationId: this.conversationId,
+        aborted: true,
+        timedOut: false
+      };
+    }
+
+    const readyAt = Date.now();
+    const sentAt = Date.now();
+
+    return new Promise((resolve) => {
+      const turn = {
+        startedAt,
+        readyAt,
+        sentAt,
+        firstEventAt: null,
+        accumulatedText: "",
+        onProgress,
+        signal,
+        abortListener: null,
+        timeoutTimer: null,
+        aborted: false,
+        timedOut: false,
+        resolve
+      };
+      this._activeTurn = turn;
+
+      if (signal) {
+        turn.abortListener = () => {
+          turn.aborted = true;
+          this.dispose();
+        };
+        signal.addEventListener("abort", turn.abortListener, { once: true });
+      }
+
+      if (timeoutMs > 0) {
+        turn.timeoutTimer = setTimeout(() => {
+          turn.timedOut = true;
+          this.dispose();
+        }, timeoutMs);
+        if (turn.timeoutTimer.unref) turn.timeoutTimer.unref();
+      }
+
+      try {
+        this.child.stdin.write(formatStreamInputUserMessage(prompt));
+      } catch (err) {
+        this._finishTurn({
+          ok: false,
+          code: 1,
+          stdout: "",
+          stderr: `Failed writing to agy stdin: ${err.message}`,
+          conversationId: this.conversationId,
+          aborted: false,
+          timedOut: false
+        });
+        this.dispose();
+      }
+    });
+  }
+
+  dispose() {
+    if (this.closed) return;
+    this.closed = true;
+    this.ready = false;
+    const convId = this.conversationId;
+    try {
+      this.child?.stdin?.end();
+    } catch {}
+    try {
+      this.child?.kill("SIGTERM");
+      const killTimer = setTimeout(() => {
+        try {
+          this.child?.kill("SIGKILL");
+        } catch {}
+        try {
+          this.onDisposed?.(convId, this);
+        } catch {}
+      }, 1500);
+      if (killTimer.unref) killTimer.unref();
+    } catch {}
+  }
+}
+
+/**
+ * Manages pre-warmed standby `agy` processes (1 sandboxed + 1 elevated for default model)
+ * so new `!agent` sessions start with near-zero cold-start latency while preserving
+ * strict per-session sandbox directories and per-session Bearer bridge tokens.
+ */
+export class AgyProcessPool {
+  constructor({ config, bridgeServer, historyCleaner, logger = console }) {
+    this.config = config;
+    this.bridgeServer = bridgeServer;
+    this.historyCleaner = historyCleaner;
+    this.logger = logger;
+
+    this.standby = {
+      sandboxed: null,
+      elevated: null
+    };
+    this._replenishing = {
+      sandboxed: false,
+      elevated: false
+    };
+  }
+
+  _spawnProcess({ isElevated, model, effort, sandboxDir }) {
+    const processToken = crypto.randomBytes(24).toString("hex");
+    // Register token unbound until claimed by a real session
+    this.bridgeServer.registerToken(processToken, { bound: false });
+
+    const cwd = isElevated ? this.config.rootDir : sandboxDir;
+    const proc = new WarmAgyProcess({
+      agyBin: this.config.agyBin,
+      project: isElevated ? "whatsapp-bot-owner" : "whatsapp-bot",
+      model,
+      effort,
+      cwd,
+      sandbox: !isElevated,
+      processToken,
+      bridgePort: this.config.internalBridgePort,
+      onConversationInit: (convId) => {
+        this.historyCleaner.registerConversation(convId, {
+          role: isElevated ? "elevated" : "sandboxed"
+        });
+      },
+      onDisposed: (convId) => {
+        this.bridgeServer.revokeToken(processToken);
+        if (convId && this.config.cleanupAgyHistory && this.config.agyHistoryMode === "auto") {
+          this.historyCleaner.deleteConversationArtifacts(convId);
+        }
+      }
+    });
+    proc.sandboxDir = sandboxDir;
+    return proc;
+  }
+
+  prewarm(profile = "both") {
+    if (profile === "both" || profile === "sandboxed") {
+      this._prewarmProfile("sandboxed");
+    }
+    if (profile === "both" || profile === "elevated") {
+      this._prewarmProfile("elevated");
+    }
+  }
+
+  _prewarmProfile(profile) {
+    const enabled = profile === "elevated" ? this.config.prewarmOwner : this.config.prewarmSandboxed;
+    if (!enabled) return;
+    if (this.standby[profile] && !this.standby[profile].closed) return;
+    if (this._replenishing[profile]) return;
+
+    this._replenishing[profile] = true;
+    const isElevated = profile === "elevated";
+    const sandboxDir = path.join(
+      this.config.sessionsDir,
+      `sb_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`
+    );
+    fs.mkdirSync(sandboxDir, { recursive: true });
+
+    try {
+      const candidate = this._spawnProcess({
+        isElevated,
+        model: this.config.defaultModel,
+        effort: this.config.defaultEffort,
+        sandboxDir
+      });
+      this.standby[profile] = candidate;
+      candidate
+        .waitUntilReady()
+        .then(() => {
+          this.logger.info?.(
+            { profile, model: this.config.defaultModel },
+            "[agy-pool] Standby warm agy process ready"
+          );
+        })
+        .catch((err) => {
+          this.logger.warn?.({ profile, err: err.message }, "[agy-pool] Standby prewarm failed");
+          if (this.standby[profile] === candidate) {
+            this.standby[profile] = null;
+          }
+          this.historyCleaner.cleanupSandboxDir(sandboxDir);
+        })
+        .finally(() => {
+          this._replenishing[profile] = false;
+        });
+    } catch {
+      this._replenishing[profile] = false;
+      this.historyCleaner.cleanupSandboxDir(sandboxDir);
+    }
+  }
+
+  /**
+   * Claims a pre-warmed standby process if profile + (model, effort) match,
+   * otherwise spawns a fresh warm process tailored to this session's model & sandbox dir.
+   */
+  claim({ sessionId, chatJid, isOwner, isElevated, model, effort }) {
+    const profile = isElevated ? "elevated" : "sandboxed";
+    const desiredModel = model || this.config.defaultModel;
+    const desiredEffort = effort || this.config.defaultEffort;
+
+    let proc = null;
+    const candidate = this.standby[profile];
+    const matchesDefault =
+      desiredModel === this.config.defaultModel && desiredEffort === this.config.defaultEffort;
+
+    if (matchesDefault && candidate && !candidate.closed && !candidate.busy) {
+      proc = candidate;
+      this.standby[profile] = null;
+      setImmediate(() => this._prewarmProfile(profile));
+    } else {
+      const sandboxDir = path.join(this.config.sessionsDir, sessionId);
+      fs.mkdirSync(sandboxDir, { recursive: true });
+      proc = this._spawnProcess({
+        isElevated,
+        model: desiredModel,
+        effort: desiredEffort,
+        sandboxDir
+      });
+    }
+
+    // Bind processToken strictly to this session's security scope
+    this.bridgeServer.bindToken(proc.processToken, {
+      sessionId,
+      chatJid,
+      isOwner: Boolean(isOwner),
+      isElevated: Boolean(isElevated),
+      sandboxDir: proc.sandboxDir
+    });
+
+    return proc;
+  }
+
+  disposeStandby() {
+    let count = 0;
+    for (const profile of ["sandboxed", "elevated"]) {
+      const proc = this.standby[profile];
+      if (proc) {
+        const dir = proc.sandboxDir;
+        this.standby[profile] = null;
+        proc.dispose();
+        if (dir) this.historyCleaner.cleanupSandboxDir(dir);
+        count++;
+      }
+    }
+    return count;
+  }
+
+  getStandbyConversationIds() {
+    const ids = [];
+    for (const profile of ["sandboxed", "elevated"]) {
+      const proc = this.standby[profile];
+      if (proc?.conversationId && !proc.closed) ids.push(proc.conversationId);
+    }
+    return ids;
+  }
+
+  getStats() {
+    return {
+      sandboxedStandbyReady: Boolean(this.standby.sandboxed?.ready && !this.standby.sandboxed?.closed),
+      elevatedStandbyReady: Boolean(this.standby.elevated?.ready && !this.standby.elevated?.closed)
+    };
+  }
+}
+
+export default AgyProcessPool;
