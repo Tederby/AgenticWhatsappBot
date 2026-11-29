@@ -478,7 +478,10 @@ export function createGatewayActions({
         if (uniqueMentions.length > 0) editPayload.mentions = uniqueMentions;
 
         const edited = await sock.sendMessage(to || targetKey.remoteJid, editPayload);
-        if (edited?.key?.id) recordSentMessageId(edited.key.id);
+        if (edited?.key?.id) {
+          recordSentMessageId(edited.key.id);
+          recordMessage(edited.key.id, edited);
+        }
 
         if (db && targetKey.id) {
           const updated = db.updateMessageText(targetKey.id, text);
@@ -502,7 +505,11 @@ export function createGatewayActions({
         const targetKey = resolveTargetKey(to, messageId, key, true);
         if (!targetKey) throw new Error("Cannot resolve message key to delete");
 
-        await sock.sendMessage(to || targetKey.remoteJid, { delete: targetKey });
+        const deleted = await sock.sendMessage(to || targetKey.remoteJid, { delete: targetKey });
+        if (deleted?.key?.id) {
+          recordSentMessageId(deleted.key.id);
+          recordMessage(deleted.key.id, deleted);
+        }
         db?.deleteMessageById(targetKey.id);
         return { ok: true, messageId: targetKey.id };
       }

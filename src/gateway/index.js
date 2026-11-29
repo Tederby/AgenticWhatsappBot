@@ -53,7 +53,7 @@ const resolver = new JidResolver({
   legacyCachePath: path.join(config.logsDir, "lid-cache.json")
 });
 
-// Bounded anti-self-loop & recent message cache
+// Bounded anti-self-loop, inbound dedupe & recent message cache
 const sentMessageIds = new Set();
 const sentMessageIdsQueue = [];
 function recordSentMessageId(id) {
@@ -66,13 +66,25 @@ function recordSentMessageId(id) {
   }
 }
 
+const processedInboundIds = new Set();
+const processedInboundIdsQueue = [];
+function recordProcessedInboundId(id) {
+  if (!id || processedInboundIds.has(id)) return;
+  processedInboundIds.add(id);
+  processedInboundIdsQueue.push(id);
+  if (processedInboundIdsQueue.length > 2000) {
+    const oldest = processedInboundIdsQueue.shift();
+    if (oldest) processedInboundIds.delete(oldest);
+  }
+}
+
 const messageStore = new Map();
 const messageStoreQueue = [];
 function recordMessage(id, msg) {
   if (!id || !msg) return;
   if (!messageStore.has(id)) {
     messageStoreQueue.push(id);
-    if (messageStoreQueue.length > 600) {
+    if (messageStoreQueue.length > 1200) {
       const oldest = messageStoreQueue.shift();
       if (oldest) messageStore.delete(oldest);
     }
@@ -396,6 +408,12 @@ async function startSocket() {
 
         // Anti-self-loop: drop bot's own outbound echoes
         if (msgId && sentMessageIds.has(msgId)) continue;
+
+        // Inbound deduplication: prevent duplicate trigger on reconnect/retry/append replay
+        if (msgId) {
+          if (processedInboundIds.has(msgId) || db?.getMessageById(msgId)) continue;
+          recordProcessedInboundId(msgId);
+        }
 
         if (msgId) recordMessage(msgId, msg);
         resolver.learnFromMessage(msg);

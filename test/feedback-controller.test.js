@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BotDatabase } from "../src/shared/db.js";
 import { PresenceManager } from "../src/gateway/presence.js";
-import { splitLongMessage } from "../src/gateway/actions.js";
+import { createGatewayActions, splitLongMessage } from "../src/gateway/actions.js";
 import {
   NORMAL_SESSION_FOOTER,
   TurnFeedbackController
@@ -98,6 +98,71 @@ test("TurnFeedbackController edits thinking bubble on text-only output & DELETES
   const deleteCall = calls2.find((c) => c.method === "delete_message");
   assert.ok(deleteCall, "Must DELETE temporary thinking bubble when media was sent");
   assert.equal(db.findSessionByBotMessageId("media_msg_99")?.sessionId, "ses_fb");
+
+  db.close();
+});
+
+test("createGatewayActions caches edit_message and delete_message protocol packets for Signal retries", async () => {
+  const db = new BotDatabase(":memory:");
+  const messageStore = new Map();
+  const sentIds = new Set();
+  let seq = 1;
+
+  const fakeSock = {
+    user: { id: "628111111111@s.whatsapp.net" },
+    sendMessage: async (to, content) => {
+      const id = `PROTO_${seq++}`;
+      return {
+        key: { remoteJid: to, fromMe: true, id },
+        message: content.edit
+          ? { protocolMessage: { type: 14, key: content.edit, editedMessage: { conversation: content.text } } }
+          : content.delete
+          ? { protocolMessage: { type: 0, key: content.delete } }
+          : { conversation: content.text }
+      };
+    }
+  };
+
+  const handleRpc = createGatewayActions({
+    getSock: () => fakeSock,
+    getState: () => ({ state: "connected" }),
+    db,
+    resolver: null,
+    presenceManager: { acquire() {}, release() {} },
+    config: { rootDir: "/tmp" },
+    messageStore,
+    recordSentMessageId: (id) => sentIds.add(id),
+    recordMessage: (id, msg) => messageStore.set(id, msg)
+  });
+
+  // 1. Send ephemeral thinking bubble (PROTO_1)
+  const bubble = await handleRpc("send_message", {
+    to: "g1@g.us",
+    text: "🧠 *Sedang berpikir...*",
+    ephemeral: true
+  });
+  assert.equal(bubble.messageId, "PROTO_1");
+  assert.ok(messageStore.has("PROTO_1"));
+
+  // 2. Edit bubble -> produces PROTO_2 protocolMessage which MUST be cached for getMessage retry
+  const editRes = await handleRpc("edit_message", {
+    to: "g1@g.us",
+    messageId: "PROTO_1",
+    text: "Jawaban final",
+    promoteToIndexed: true
+  });
+  assert.equal(editRes.ok, true);
+  assert.ok(sentIds.has("PROTO_2"), "edit protocolMessage id must be recorded in sentIds");
+  assert.ok(messageStore.has("PROTO_2"), "edit protocolMessage must be cached in messageStore for Signal retries");
+
+  // 3. Delete bubble -> produces PROTO_3 protocolMessage which MUST also be cached
+  const delRes = await handleRpc("delete_message", {
+    to: "g1@g.us",
+    messageId: "PROTO_1"
+  });
+  assert.equal(delRes.ok, true);
+  assert.ok(sentIds.has("PROTO_3"), "delete protocolMessage id must be recorded in sentIds");
+  assert.ok(messageStore.has("PROTO_3"), "delete protocolMessage must be cached in messageStore for Signal retries");
 
   db.close();
 });
