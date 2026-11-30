@@ -5,7 +5,7 @@ import {
   generateWAMessageContent,
   generateWAMessageFromContent
 } from "@whiskeysockets/baileys";
-import { normalizeJid } from "./jid-resolver.js";
+import { extractDigits, normalizeJid } from "./jid-resolver.js";
 import {
   convertToStickerWebpAsync,
   convertToVoiceNoteOpusAsync,
@@ -69,14 +69,41 @@ export function evaluateGroupRoles(metadata, { senderIds = [], botIds = [] } = {
   };
 }
 
-function normalizeTargetJid(raw) {
+function resolveBareIdentifier(digits, resolver = null) {
+  if (!digits) return null;
+  const pnCandidate = `${digits}@s.whatsapp.net`;
+  const lidCandidate = `${digits}@lid`;
+
+  if (resolver) {
+    const isKnownLid =
+      resolver.lidToPn?.has(lidCandidate) ||
+      resolver.ownerLids?.has(lidCandidate) ||
+      resolver.botLids?.has(lidCandidate);
+    if (isKnownLid) return lidCandidate;
+
+    const isKnownPn =
+      resolver.pnToLid?.has(pnCandidate) ||
+      resolver.ownerPns?.has(pnCandidate) ||
+      resolver.botPns?.has(pnCandidate);
+    if (isKnownPn) return pnCandidate;
+  }
+
+  // Fallback when unknown to resolver:
+  // Indonesian 14-digit mobile numbers (628 + 11 digits) are PNs, not LIDs.
+  if (digits.length >= 14 && !/^628\d{11,12}$/.test(digits)) {
+    return lidCandidate;
+  }
+  return pnCandidate;
+}
+
+function normalizeTargetJid(raw, resolver = null) {
   if (!raw || typeof raw !== "string") return null;
   let clean = raw.trim().replace(/^@/, "");
   if (!clean) return null;
   if (!clean.includes("@")) {
     const digits = clean.replace(/\D/g, "");
     if (!digits) return null;
-    clean = digits.length >= 14 ? `${digits}@lid` : `${digits}@s.whatsapp.net`;
+    clean = resolveBareIdentifier(digits, resolver);
   }
   return normalizeJid(clean) || clean;
 }
@@ -139,29 +166,49 @@ export function splitLongMessage(text, maxLen = 3800) {
 
 /**
  * Resolves @phone / @lid mentions from message text and an explicit mentions array.
+ * Explicit full JIDs in `mentions` ALWAYS take precedence over regex guessing so
+ * 14-digit phone numbers (e.g. 62881010345744@s.whatsapp.net) and 12-13 digit LIDs
+ * never get corrupted with duplicate/conflicting JID domains.
  */
-export function resolveMentionsList(text = "", mentions = []) {
-  const extracted = [];
-  const tagRegex = /@(\d{7,16})/g;
-  let match;
-  while ((match = tagRegex.exec(text)) !== null) {
-    const idNumber = match[1];
-    extracted.push(idNumber.length >= 14 ? `${idNumber}@lid` : `${idNumber}@s.whatsapp.net`);
+export function resolveMentionsList(text = "", mentions = [], resolver = null) {
+  const resolved = [];
+  const seenJids = new Set();
+  const resolvedBareDigits = new Set();
+
+  const addResolved = (jid) => {
+    if (!jid || !jid.includes("@")) return;
+    const norm = normalizeJid(jid) || jid;
+    const bare = extractDigits(norm);
+    if (bare) resolvedBareDigits.add(bare);
+    if (!seenJids.has(norm)) {
+      seenJids.add(norm);
+      resolved.push(norm);
+    }
+  };
+
+  // 1. Honor explicit mentions first (preserving exact @s.whatsapp.net vs @lid domain)
+  for (const m of Array.isArray(mentions) ? mentions : []) {
+    if (!m || typeof m !== "string") continue;
+    const clean = m.trim().replace(/^@/, "");
+    if (!clean) continue;
+    if (clean.includes("@")) {
+      addResolved(clean);
+    } else {
+      const digits = clean.replace(/\D/g, "");
+      if (digits) addResolved(resolveBareIdentifier(digits, resolver));
+    }
   }
 
-  const combined = [...(Array.isArray(mentions) ? mentions : []), ...extracted];
-  const resolved = [];
-  for (const m of combined) {
-    if (!m || typeof m !== "string") continue;
-    let clean = m.trim().replace(/^@/, "");
-    if (!clean.includes("@")) {
-      const digits = clean.replace(/\D/g, "");
-      if (digits.length >= 14) clean = `${digits}@lid`;
-      else if (digits.length > 0) clean = `${digits}@s.whatsapp.net`;
-    }
-    if (clean.includes("@")) resolved.push(clean);
+  // 2. Extract remaining @digits tokens from text only if not already explicitly resolved
+  const tagRegex = /@(\d{7,16})/g;
+  let match;
+  while ((match = tagRegex.exec(String(text || ""))) !== null) {
+    const idNumber = match[1];
+    if (resolvedBareDigits.has(idNumber)) continue;
+    addResolved(resolveBareIdentifier(idNumber, resolver));
   }
-  return [...new Set(resolved)];
+
+  return resolved;
 }
 
 /**
@@ -298,7 +345,14 @@ export function createGatewayActions({
             const quoted = resolveMessageForQuote(quoteMessageId);
             if (quoted) options.quoted = quoted;
           }
-          const uniqueMentions = resolveMentionsList(chunkText, i === 0 ? mentions : []);
+          const chunkExplicitMentions =
+            i === 0
+              ? mentions
+              : (Array.isArray(mentions) ? mentions : []).filter((m) => {
+                  const bare = extractDigits(String(m || ""));
+                  return bare && chunkText.includes(`@${bare}`);
+                });
+          const uniqueMentions = resolveMentionsList(chunkText, chunkExplicitMentions, resolver);
           const content = { text: chunkText };
           if (uniqueMentions.length > 0) content.mentions = uniqueMentions;
 
@@ -473,7 +527,7 @@ export function createGatewayActions({
         const targetKey = resolveTargetKey(to, messageId, key, true);
         if (!targetKey) throw new Error("Cannot resolve message key to edit");
 
-        const uniqueMentions = resolveMentionsList(text, mentions);
+        const uniqueMentions = resolveMentionsList(text, mentions, resolver);
         const editPayload = { text, edit: targetKey };
         if (uniqueMentions.length > 0) editPayload.mentions = uniqueMentions;
 
@@ -580,13 +634,18 @@ export function createGatewayActions({
         if (!groupJid) throw new Error("Missing required field: groupJid");
 
         const metadata = await sock.groupMetadata(groupJid);
+        groupMetadataCache.set(groupJid, { metadata, fetchedAt: Date.now() });
         const participants = [];
         for (const p of metadata.participants || []) {
-          const resolved = await resolver.resolve(sock, p.id);
+          if (resolver) {
+            if (p.id && p.phoneNumber) resolver.learnPair(p.id, p.phoneNumber);
+            if (p.id && p.lid) resolver.learnPair(p.id, p.lid);
+          }
+          const resolved = resolver ? await resolver.resolve(sock, p.id) : null;
           participants.push({
             id: p.id,
-            pn: resolved.pn,
-            lid: resolved.lid,
+            pn: resolved?.pn || p.phoneNumber || null,
+            lid: resolved?.lid || p.lid || null,
             admin: p.admin || null
           });
         }
@@ -730,6 +789,10 @@ export function createGatewayActions({
         // Also enrich participants with resolved PN/LID so LID-only participant lists still match PN senders
         const enrichedParticipants = [];
         for (const p of metadata.participants || []) {
+          if (resolver) {
+            if (p.id && p.phoneNumber) resolver.learnPair(p.id, p.phoneNumber);
+            if (p.id && p.lid) resolver.learnPair(p.id, p.lid);
+          }
           const r = resolver ? await resolver.resolve(sock, p.id) : null;
           enrichedParticipants.push({
             ...p,
@@ -871,7 +934,7 @@ export function createGatewayActions({
         const sock = requireSock();
         const { target, highRes = true } = params;
         if (!target) throw new Error("Missing required field: target");
-        const jid = normalizeTargetJid(target);
+        const jid = normalizeTargetJid(target, resolver);
         if (!jid) throw new Error(`Invalid target JID/phone: '${target}'`);
 
         let url;
@@ -960,7 +1023,7 @@ export function createGatewayActions({
           throw new Error("Missing required fields: text or filePath");
         }
 
-        const uniqueMentions = resolveMentionsList(text || "", mentions);
+        const uniqueMentions = resolveMentionsList(text || "", mentions, resolver);
         let innerContent;
         let mediaKind = "text";
 
@@ -1050,7 +1113,7 @@ export function createGatewayActions({
 
         if (["add", "remove", "promote", "demote"].includes(action)) {
           const targets = (Array.isArray(participants) ? participants : [participants])
-            .map((p) => normalizeTargetJid(p))
+            .map((p) => normalizeTargetJid(p, resolver))
             .filter(Boolean);
           if (targets.length === 0) {
             throw new Error(`Action '${action}' requires at least one participant phone/JID`);
@@ -1114,7 +1177,11 @@ export function createGatewayActions({
           if (!messageId) throw new Error("Missing required field: messageId");
           const targetKey = resolveTargetKey(groupJid, messageId, null, false);
           if (!targetKey) throw new Error(`Cannot resolve message key for '${messageId}'`);
-          await sock.sendMessage(groupJid, { delete: targetKey });
+          const deleted = await sock.sendMessage(groupJid, { delete: targetKey });
+          if (deleted?.key?.id) {
+            recordSentMessageId(deleted.key.id);
+            recordMessage(deleted.key.id, deleted);
+          }
           db?.deleteMessageById(targetKey.id);
           return { ok: true, action, groupJid, messageId: targetKey.id };
         }
@@ -1138,7 +1205,7 @@ export function createGatewayActions({
 
         if (action === "approve_join_requests" || action === "reject_join_requests") {
           const targets = (Array.isArray(participants) ? participants : [participants])
-            .map((p) => normalizeTargetJid(p))
+            .map((p) => normalizeTargetJid(p, resolver))
             .filter(Boolean);
           if (targets.length === 0) {
             throw new Error(`Action '${action}' requires at least one participant phone/JID`);

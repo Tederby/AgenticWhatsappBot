@@ -132,6 +132,9 @@ async function handleBuiltinCommand(msg, route) {
       `• *Balas (Reply) pesan AI* — Melanjutkan sesi yang sama selama belum kedaluwarsa (${Math.round(config.sessionTtlMs / 60000)} menit).`,
       `• \`${p}memory\` — Lihat daftar memori aktif khusus chat ini.`,
       `• \`${p}schedules\` — Lihat daftar pengingat terjadwal aktif di chat ini.`,
+      ...(msg.isGroup
+        ? [`• \`${p}trigger [welcome|goodbye|status|reset]\` — Atur pesan otomatis masuk/keluar grup _(Admin Grup / Owner)_.`]
+        : []),
       `• \`${p}end\` / \`${p}cancel\` — Menghentikan/menutup sesi aktif milikmu.`
     ];
     if (msg.isOwner) {
@@ -140,7 +143,6 @@ async function handleBuiltinCommand(msg, route) {
       lines.push(`• \`${p}admin <prompt>\` atau \`${p}agent --elevated <prompt>\` — Sesi elevated di grup (Owner-only 🔒).`);
       lines.push(`• \`${p}model [nama|low|medium|high|reset|list]\` — Atur model khusus untuk chat ini.`);
       lines.push(`• \`${p}groupstatus [members|admins|off]\` — Atur siapa yang boleh up Story Grup di chat ini.`);
-      lines.push(`• \`${p}trigger [welcome|goodbye|status|reset]\` — Atur pesan otomatis saat member masuk/keluar grup.`);
       lines.push(`• \`${p}memory del <key|id>\` / \`${p}memory clear\` — Hapus/bersihkan memori chat ini.`);
       lines.push(`• \`${p}mute\` / \`${p}unmute\` — Nonaktifkan/aktifkan respons bot di chat ini.`);
       lines.push(`• \`${p}blockuser <nomor/@tag>\` / \`${p}unblockuser\` — Blokir/buka user tertentu.`);

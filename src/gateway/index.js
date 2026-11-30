@@ -21,7 +21,7 @@ import { createLogger } from "../shared/logger.js";
 import { BotDatabase } from "../shared/db.js";
 import { IpcServer } from "../shared/ipc-protocol.js";
 import { importFromMultiFileAuth, useSqliteAuthState } from "./auth-store.js";
-import { JidResolver } from "./jid-resolver.js";
+import { JidResolver, isLid, isPn, normalizeJid } from "./jid-resolver.js";
 import {
   cleanupTempMedia,
   extractQuotedDetails,
@@ -409,13 +409,6 @@ async function startSocket() {
         // Anti-self-loop: drop bot's own outbound echoes
         if (msgId && sentMessageIds.has(msgId)) continue;
 
-        // Inbound deduplication: prevent duplicate trigger on reconnect/retry/append replay
-        if (msgId) {
-          if (processedInboundIds.has(msgId) || db?.getMessageById(msgId)) continue;
-          recordProcessedInboundId(msgId);
-        }
-
-        if (msgId) recordMessage(msgId, msg);
         resolver.learnFromMessage(msg);
 
         const isGroup = remoteJid.endsWith("@g.us");
@@ -423,6 +416,22 @@ async function startSocket() {
 
         // In dedicated mode, drop echoes from the bot's own number
         if (effectiveBotMode === "dedicated" && fromMe) continue;
+
+        // Inspect content BEFORE marking inbound dedup so ignored key-dist/protocol packets
+        // never poison processedInboundIds if a real decrypted retry arrives with the same msgId
+        const inspected = inspectMessageContent(msg.message);
+        if (inspected.ignored) continue;
+
+        const { text, contextInfo, media } = inspected;
+        if (!text.trim() && !media) continue;
+
+        // Inbound deduplication: prevent duplicate trigger on reconnect/retry/append replay
+        if (msgId) {
+          if (processedInboundIds.has(msgId) || db?.getMessageById(msgId)) continue;
+          recordProcessedInboundId(msgId);
+        }
+
+        if (msgId) recordMessage(msgId, msg);
 
         const senderRaw = isGroup
           ? fromMe
@@ -439,12 +448,6 @@ async function startSocket() {
           effectiveBotMode === "self"
             ? fromMe || resolver.isOwner(senderResolved)
             : !fromMe && resolver.isOwner(senderResolved);
-
-        const inspected = inspectMessageContent(msg.message);
-        if (inspected.ignored) continue;
-
-        const { text, contextInfo, media } = inspected;
-        if (!text.trim() && !media) continue;
 
         const mentionedJids = contextInfo?.mentionedJid || [];
         const isBotMentioned =
@@ -528,31 +531,56 @@ async function startSocket() {
         return;
       }
 
+      if (event.author && event.authorPn) {
+        resolver.learnPair(event.author, event.authorPn);
+      }
+
       const participants = [];
       for (const rawParticipant of event.participants) {
-        const rawJid =
-          typeof rawParticipant === "string"
-            ? rawParticipant
-            : rawParticipant?.phoneNumber || rawParticipant?.id || rawParticipant?.jid || "";
-        if (!rawJid) continue;
-        const resolved = await resolver.resolve(sock, rawJid).catch(() => null);
+        const isObj = rawParticipant && typeof rawParticipant === "object";
+        const pId = isObj ? rawParticipant.id || rawParticipant.jid || "" : String(rawParticipant || "");
+        const pPhone = isObj ? rawParticipant.phoneNumber || "" : "";
+        const pLid = isObj ? rawParticipant.lid || "" : "";
+
+        if (pId && pPhone) resolver.learnPair(pId, pPhone);
+        if (pId && pLid) resolver.learnPair(pId, pLid);
+        if (pPhone && pLid) resolver.learnPair(pPhone, pLid);
+
+        const primaryRaw = pPhone || pId || pLid;
+        if (!primaryRaw) continue;
+
+        const resolved = await resolver.resolve(sock, primaryRaw).catch(() => null);
+        const normPn =
+          resolved?.pn || (isPn(pPhone) ? normalizeJid(pPhone) : isPn(pId) ? normalizeJid(pId) : null);
+        const normLid =
+          resolved?.lid || (isLid(pLid) ? normalizeJid(pLid) : isLid(pId) ? normalizeJid(pId) : null);
+
+        // Use PN when the group event explicitly exposes it (or is PN-addressed);
+        // keep LID in LID-only privacy/community events so hidden PNs are never leaked.
+        const eventExposedPn = isPn(pPhone) || isPn(pId);
+        const preferredJid = eventExposedPn
+          ? normPn || normalizeJid(primaryRaw) || primaryRaw
+          : normLid || normPn || normalizeJid(primaryRaw) || primaryRaw;
+
         participants.push({
-          jid: resolved?.preferred || rawJid,
-          pn: resolved?.pn || null,
-          lid: resolved?.lid || (typeof rawParticipant === "object" ? rawParticipant?.lid || null : null)
+          jid: preferredJid,
+          pn: normPn,
+          lid: normLid
         });
       }
 
       if (participants.length === 0) return;
 
-      const authorResolved = event.author
-        ? await resolver.resolve(sock, event.author).catch(() => null)
+      const authorRaw = event.authorPn || event.author || null;
+      const authorResolved = authorRaw
+        ? await resolver.resolve(sock, authorRaw).catch(() => null)
         : null;
 
       ipcServer?.broadcastEvent("group.participants_update", {
         groupJid,
         action,
-        author: authorResolved?.preferred || event.author || null,
+        author:
+          authorResolved?.pn || authorResolved?.normalized || normalizeJid(authorRaw) || authorRaw,
         participants,
         timestamp: Date.now()
       });

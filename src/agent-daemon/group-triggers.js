@@ -1,10 +1,20 @@
 export const DEFAULT_WELCOME_TEMPLATE = "Selamat datang {mention} di *{group}*! 👋";
 export const DEFAULT_GOODBYE_TEMPLATE = "Sampai jumpa {mention}, semoga sukses selalu! 👋";
 
+function stripDeviceFromJid(jid) {
+  const raw = String(jid || "").trim();
+  if (!raw) return "";
+  const atIdx = raw.indexOf("@");
+  if (atIdx < 0) return raw;
+  const userPart = raw.slice(0, atIdx).split(":")[0];
+  const domain = raw.slice(atIdx + 1).toLowerCase();
+  return userPart && domain ? `${userPart}@${domain}` : raw;
+}
+
 function normalizeParticipantJid(participant) {
   if (!participant) return "";
-  if (typeof participant === "string") return participant.trim();
-  return String(participant.jid || participant.pn || participant.lid || "").trim();
+  if (typeof participant === "string") return stripDeviceFromJid(participant);
+  return stripDeviceFromJid(participant.jid || participant.pn || participant.lid || "");
 }
 
 function jidBareNumber(jid) {
@@ -28,24 +38,28 @@ export function renderGroupTriggerMessage({
 }) {
   const mentions = [];
   const seen = new Set();
+  const seenBare = new Set();
   const mentionTokens = [];
 
   for (const p of participants) {
     const jid = normalizeParticipantJid(p);
     if (!jid || seen.has(jid)) continue;
-    seen.add(jid);
-    mentions.push(jid);
     const bare = jidBareNumber(jid);
+    if (bare && seenBare.has(bare)) continue;
+    seen.add(jid);
+    if (bare) seenBare.add(bare);
+    mentions.push(jid);
     if (bare) mentionTokens.push(`@${bare}`);
   }
 
   const mentionStr = mentionTokens.join(" ");
   const actionLabel = action === "add" ? "masuk" : action === "remove" ? "keluar" : String(action);
+  const safeGroupName = groupName || "grup ini";
 
   const text = String(template || "")
-    .replace(/\{(mention|user)\}/gi, mentionStr)
-    .replace(/\{group\}/gi, groupName || "grup ini")
-    .replace(/\{action\}/gi, actionLabel)
+    .replace(/\{(mention|user)\}/gi, () => mentionStr)
+    .replace(/\{group\}/gi, () => safeGroupName)
+    .replace(/\{action\}/gi, () => actionLabel)
     .replace(/[ \t]{2,}/g, " ")
     .trim();
 
@@ -85,10 +99,7 @@ export async function handleGroupParticipantsUpdate(
 
   const botIds = getBotIdentities();
   const rawParticipants = Array.isArray(event?.participants) ? event.participants : [];
-  const participants =
-    action === "remove"
-      ? rawParticipants.filter((p) => !isBotParticipant(p, botIds))
-      : rawParticipants;
+  const participants = rawParticipants.filter((p) => !isBotParticipant(p, botIds));
 
   if (participants.length === 0) {
     return { dispatched: false, reason: "no_eligible_participants" };
@@ -101,8 +112,9 @@ export async function handleGroupParticipantsUpdate(
   let groupName = "grup ini";
   if (/\{group\}/i.test(template)) {
     try {
-      const info = await gatewayCall("group_info", { chatJid: groupJid });
-      if (info?.subject) groupName = info.subject;
+      const info = await gatewayCall("group_info", { groupJid });
+      const subject = info?.data?.subject || info?.subject;
+      if (subject) groupName = subject;
     } catch {
       // Fallback to default groupName if metadata fetch fails
     }
@@ -133,13 +145,30 @@ export async function handleGroupParticipantsUpdate(
 async function isSenderGroupAdmin(msg, gatewayCall) {
   if (msg.isOwner) return true;
   try {
-    const info = await gatewayCall("group_info", { chatJid: msg.chatJid });
+    const roleRes = await gatewayCall("group_roles", {
+      groupJid: msg.chatJid,
+      senderJid: msg.senderJid,
+      senderLid: msg.senderLid
+    });
+    if (roleRes?.data && typeof roleRes.data.senderIsGroupAdmin === "boolean") {
+      return roleRes.data.senderIsGroupAdmin;
+    }
+  } catch {
+    // Fallback to group_info lookup below
+  }
+
+  try {
+    const info = await gatewayCall("group_info", { groupJid: msg.chatJid });
     const senderBare = new Set(
       [msg.senderJid, msg.senderLid].map((j) => jidBareNumber(j).toLowerCase()).filter(Boolean)
     );
-    const participants = Array.isArray(info?.participants) ? info.participants : [];
+    const participants = Array.isArray(info?.data?.participants)
+      ? info.data.participants
+      : Array.isArray(info?.participants)
+      ? info.participants
+      : [];
     return participants.some((p) => {
-      const pBare = [p.id, p.jid, p.phoneNumber, p.lid]
+      const pBare = [p.id, p.jid, p.pn, p.phoneNumber, p.lid]
         .map((j) => jidBareNumber(j).toLowerCase())
         .filter(Boolean);
       const matches = pBare.some((b) => senderBare.has(b));
@@ -177,6 +206,9 @@ function formatTriggerStatus(trigger, prefix) {
  * Handles !trigger / .trigger / /trigger built-in command in groups.
  */
 export async function handleTriggerCommand({ args, prefix, msg, db, gatewayCall, reply }) {
+  if (!msg.isOwner && db?.isUserBlocked?.([msg.senderJid, msg.senderLid])) {
+    return;
+  }
   if (!msg.isGroup) {
     await reply(`ℹ️ Perintah \`${prefix}trigger\` hanya bisa digunakan di dalam grup.`);
     return;
