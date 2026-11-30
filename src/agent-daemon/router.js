@@ -44,7 +44,8 @@ const BUILTIN_COMMANDS = new Set([
   "flush",
   "memory",
   "groupstatus",
-  "schedules"
+  "schedules",
+  "trigger"
 ]);
 
 /**

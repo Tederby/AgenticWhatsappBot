@@ -24,6 +24,10 @@ import { AgyProcessPool } from "./agy-pool.js";
 import { SessionManager } from "./session-manager.js";
 import { MessageScheduler } from "./scheduler.js";
 import { routeIncomingMessage } from "./router.js";
+import {
+  handleGroupParticipantsUpdate,
+  handleTriggerCommand
+} from "./group-triggers.js";
 
 ensureDirectories(config);
 const logger = createLogger("agent-daemon");
@@ -136,6 +140,7 @@ async function handleBuiltinCommand(msg, route) {
       lines.push(`• \`${p}admin <prompt>\` atau \`${p}agent --elevated <prompt>\` — Sesi elevated di grup (Owner-only 🔒).`);
       lines.push(`• \`${p}model [nama|low|medium|high|reset|list]\` — Atur model khusus untuk chat ini.`);
       lines.push(`• \`${p}groupstatus [members|admins|off]\` — Atur siapa yang boleh up Story Grup di chat ini.`);
+      lines.push(`• \`${p}trigger [welcome|goodbye|status|reset]\` — Atur pesan otomatis saat member masuk/keluar grup.`);
       lines.push(`• \`${p}memory del <key|id>\` / \`${p}memory clear\` — Hapus/bersihkan memori chat ini.`);
       lines.push(`• \`${p}mute\` / \`${p}unmute\` — Nonaktifkan/aktifkan respons bot di chat ini.`);
       lines.push(`• \`${p}blockuser <nomor/@tag>\` / \`${p}unblockuser\` — Blokir/buka user tertentu.`);
@@ -448,6 +453,11 @@ async function handleBuiltinCommand(msg, route) {
     return;
   }
 
+  if (command === "trigger") {
+    await handleTriggerCommand({ args, prefix, msg, db, gatewayCall, reply });
+    return;
+  }
+
   if (command === "flush") {
     const disposedStandby = agyPool.disposeStandby();
     await new Promise((r) => setTimeout(r, 400));
@@ -555,6 +565,17 @@ ipcClient.on("event", async (eventName, payload) => {
         promptText: route.promptText
       });
     }
+    return;
+  }
+
+  if (eventName === "group.participants_update") {
+    if (sessionManager.isPaused()) return;
+    await handleGroupParticipantsUpdate(payload, {
+      db,
+      gatewayCall,
+      getBotIdentities: () => [gatewaySnapshot.botJid, gatewaySnapshot.botLid].filter(Boolean),
+      logger
+    });
   }
 });
 

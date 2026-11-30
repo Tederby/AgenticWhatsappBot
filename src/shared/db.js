@@ -249,6 +249,16 @@ export class BotDatabase {
         updated_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS group_triggers (
+        chat_jid TEXT PRIMARY KEY,
+        welcome_enabled INTEGER NOT NULL DEFAULT 0,
+        welcome_template TEXT NOT NULL DEFAULT '',
+        goodbye_enabled INTEGER NOT NULL DEFAULT 0,
+        goodbye_template TEXT NOT NULL DEFAULT '',
+        updated_by TEXT,
+        updated_at INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS bot_agy_sessions (
         conversation_id TEXT PRIMARY KEY,
         role TEXT NOT NULL DEFAULT 'session',
@@ -1299,6 +1309,72 @@ export class BotDatabase {
          WHERE id = ?`
       )
       .run(String(errorMessage || "Unknown error").slice(0, 300), String(id));
+  }
+
+  getGroupTrigger(chatJid) {
+    if (!chatJid) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM group_triggers WHERE chat_jid = ? LIMIT 1`)
+      .get(String(chatJid).toLowerCase());
+    if (!row) return null;
+    return {
+      chatJid: row.chat_jid,
+      welcomeEnabled: Boolean(row.welcome_enabled),
+      welcomeTemplate: row.welcome_template || "",
+      goodbyeEnabled: Boolean(row.goodbye_enabled),
+      goodbyeTemplate: row.goodbye_template || "",
+      updatedBy: row.updated_by || null,
+      updatedAt: row.updated_at
+    };
+  }
+
+  setGroupTrigger(
+    chatJid,
+    { welcomeEnabled, welcomeTemplate, goodbyeEnabled, goodbyeTemplate, updatedBy = null } = {}
+  ) {
+    const normalizedJid = String(chatJid).toLowerCase();
+    const existing = this.getGroupTrigger(normalizedJid);
+    const nextWelcomeEnabled =
+      welcomeEnabled !== undefined ? (welcomeEnabled ? 1 : 0) : existing?.welcomeEnabled ? 1 : 0;
+    const nextWelcomeTemplate =
+      welcomeTemplate !== undefined ? String(welcomeTemplate) : existing?.welcomeTemplate || "";
+    const nextGoodbyeEnabled =
+      goodbyeEnabled !== undefined ? (goodbyeEnabled ? 1 : 0) : existing?.goodbyeEnabled ? 1 : 0;
+    const nextGoodbyeTemplate =
+      goodbyeTemplate !== undefined ? String(goodbyeTemplate) : existing?.goodbyeTemplate || "";
+    const now = Date.now();
+
+    this.db
+      .prepare(
+        `INSERT INTO group_triggers (
+           chat_jid, welcome_enabled, welcome_template, goodbye_enabled, goodbye_template, updated_by, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(chat_jid) DO UPDATE SET
+           welcome_enabled = excluded.welcome_enabled,
+           welcome_template = excluded.welcome_template,
+           goodbye_enabled = excluded.goodbye_enabled,
+           goodbye_template = excluded.goodbye_template,
+           updated_by = excluded.updated_by,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        normalizedJid,
+        nextWelcomeEnabled,
+        nextWelcomeTemplate,
+        nextGoodbyeEnabled,
+        nextGoodbyeTemplate,
+        updatedBy ? String(updatedBy) : null,
+        now
+      );
+
+    return this.getGroupTrigger(normalizedJid);
+  }
+
+  deleteGroupTrigger(chatJid) {
+    const res = this.db
+      .prepare(`DELETE FROM group_triggers WHERE chat_jid = ?`)
+      .run(String(chatJid).toLowerCase());
+    return Number(res.changes || 0) > 0;
   }
 
   blockUser(userJid, reason = null) {

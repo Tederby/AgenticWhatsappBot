@@ -518,6 +518,48 @@ async function startSocket() {
       }
     }
   });
+
+  // Group participant join/leave/promote/demote events -> IPC broadcast
+  sock.ev.on("group-participants.update", async (event) => {
+    try {
+      const groupJid = event?.id;
+      const action = event?.action;
+      if (!groupJid || !action || !Array.isArray(event?.participants) || event.participants.length === 0) {
+        return;
+      }
+
+      const participants = [];
+      for (const rawParticipant of event.participants) {
+        const rawJid =
+          typeof rawParticipant === "string"
+            ? rawParticipant
+            : rawParticipant?.phoneNumber || rawParticipant?.id || rawParticipant?.jid || "";
+        if (!rawJid) continue;
+        const resolved = await resolver.resolve(sock, rawJid).catch(() => null);
+        participants.push({
+          jid: resolved?.preferred || rawJid,
+          pn: resolved?.pn || null,
+          lid: resolved?.lid || (typeof rawParticipant === "object" ? rawParticipant?.lid || null : null)
+        });
+      }
+
+      if (participants.length === 0) return;
+
+      const authorResolved = event.author
+        ? await resolver.resolve(sock, event.author).catch(() => null)
+        : null;
+
+      ipcServer?.broadcastEvent("group.participants_update", {
+        groupJid,
+        action,
+        author: authorResolved?.preferred || event.author || null,
+        participants,
+        timestamp: Date.now()
+      });
+    } catch (err) {
+      logger.error({ err }, "[wa-gateway] Error processing group-participants.update");
+    }
+  });
 }
 
 async function shutdownCleanly(exitCode = 0) {
