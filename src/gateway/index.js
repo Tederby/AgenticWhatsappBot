@@ -13,7 +13,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline/promises";
-import makeWASocket, { Browsers, fetchLatestBaileysVersion } from "@whiskeysockets/baileys";
+import makeWASocket, {
+  Browsers,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion
+} from "@whiskeysockets/baileys";
 import pino from "pino";
 
 import config, { ensureDirectories, ensureIpcSecret } from "../shared/config.js";
@@ -220,9 +224,30 @@ async function startSocket() {
   authStoreHandle = await useSqliteAuthState(config.authDbPath);
   const { state, saveCreds } = authStoreHandle;
 
-  const { version } = await fetchLatestBaileysVersion().catch(() => ({
-    version: [2, 3000, 1015901307]
+  const waWebResult = await fetchLatestWaWebVersion().catch((err) => ({
+    isLatest: false,
+    error: err
   }));
+  let version = waWebResult?.isLatest ? waWebResult.version : null;
+  let versionSource = waWebResult?.isLatest ? "wa-web" : null;
+
+  if (!version) {
+    const baileysResult = await fetchLatestBaileysVersion().catch((err) => ({
+      isLatest: false,
+      error: err
+    }));
+    if (baileysResult?.version) {
+      version = baileysResult.version;
+      versionSource = baileysResult.isLatest ? "baileys-github" : "baileys-default";
+    }
+  }
+
+  if (!version) {
+    version = [2, 3000, 1056633114];
+    versionSource = "hardcoded-fallback";
+  }
+
+  logger.info({ version, versionSource }, "[wa-gateway] Using WhatsApp Web version");
 
   sock = makeWASocket({
     version,
