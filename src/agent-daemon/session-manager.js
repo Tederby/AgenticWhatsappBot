@@ -8,6 +8,7 @@ import {
 } from "./prompt-builder.js";
 import { buildTurnMemoryContext } from "./memory-engine.js";
 import { TurnFeedbackController } from "./feedback-controller.js";
+import { resolveChatModel } from "../shared/config.js";
 
 /**
  * Copies lazy-downloaded media into the session's own isolated `inbox/` folder
@@ -127,8 +128,7 @@ export class SessionManager {
     }
 
     const chatSettings = this.db.getChatSettings(msg.chatJid);
-    const model = chatSettings.model || this.config.defaultModel;
-    const effort = chatSettings.effort || this.config.defaultEffort;
+    const { model, effort } = resolveChatModel(chatSettings, this.config);
 
     const sessionId = `ses_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
     const proc = this.agyPool.claim({

@@ -38,6 +38,73 @@ function parseIntSafe(val, defaultValue, min = 0) {
   return n;
 }
 
+export const VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const MODEL_EFFORT_SUFFIX_RE = /^(.*)-(low|medium|high|xhigh|max)$/i;
+
+/**
+ * Normalizes a (model, effort) pair so `agy` never receives conflicting
+ * `--model <name-with-effort-suffix> --effort <different-effort>` arguments.
+ *
+ * - Models whose ID already encodes an effort suffix (e.g. `gemini-4-neon-high`)
+ *   omit `--effort` (`effort: null`) by default.
+ * - If `preferExplicitEffort` is true and the caller explicitly passed a DIFFERENT
+ *   effort alongside a suffixed model (e.g. `!model gemini-4-neon-high low`), the
+ *   embedded suffix is stripped to the base model (`gemini-4-neon`) with `effort: "low"`.
+ */
+export function normalizeModelSelection(model, effort = null, { preferExplicitEffort = false } = {}) {
+  const cleanModel = typeof model === "string" ? model.trim() : "";
+  const rawEffort = typeof effort === "string" ? effort.trim().toLowerCase() : "";
+  const cleanEffort = VALID_EFFORTS.includes(rawEffort) ? rawEffort : null;
+
+  if (!cleanModel) {
+    return { model: null, effort: cleanEffort };
+  }
+
+  const suffixMatch = cleanModel.match(MODEL_EFFORT_SUFFIX_RE);
+  if (suffixMatch) {
+    const baseModel = suffixMatch[1];
+    const embeddedEffort = suffixMatch[2].toLowerCase();
+    if (preferExplicitEffort && cleanEffort && cleanEffort !== embeddedEffort && baseModel) {
+      return { model: baseModel, effort: cleanEffort };
+    }
+    return { model: cleanModel, effort: null };
+  }
+
+  return { model: cleanModel, effort: cleanEffort };
+}
+
+/**
+ * Parses `!model <name> [effort]` arguments without injecting a fallback effort.
+ */
+export function parseModelCommandArgs(parts = []) {
+  const rawModel = String(parts[0] || "").trim();
+  const rawEffort = String(parts[1] || "").trim().toLowerCase();
+  const explicitEffort = VALID_EFFORTS.includes(rawEffort) ? rawEffort : null;
+  return normalizeModelSelection(rawModel, explicitEffort, {
+    preferExplicitEffort: Boolean(explicitEffort)
+  });
+}
+
+/**
+ * Resolves the effective (model, effort) for a chat without leaking global defaultEffort
+ * onto per-chat model overrides.
+ */
+export function resolveChatModel(chatSettings, cfg = config) {
+  const hasOverride = Boolean(chatSettings?.model && String(chatSettings.model).trim());
+  if (hasOverride) {
+    const normalized = normalizeModelSelection(chatSettings.model, chatSettings.effort ?? null);
+    return { ...normalized, isOverride: true };
+  }
+  const normalized = normalizeModelSelection(cfg.defaultModel, cfg.defaultEffort ?? null);
+  return { ...normalized, isOverride: false };
+}
+
+export function formatModelLabel(model, effort = null) {
+  const normalized = normalizeModelSelection(model, effort);
+  if (!normalized.model) return "(unset)";
+  return normalized.effort ? `${normalized.model} (effort: ${normalized.effort})` : normalized.model;
+}
+
 const ConfigSchema = z.object({
   botMode: z.enum(["auto", "self", "dedicated"]),
   ownerJids: z.array(z.string()),
@@ -54,7 +121,7 @@ const ConfigSchema = z.object({
 
   agyBin: z.string().min(1),
   defaultModel: z.string().min(1),
-  defaultEffort: z.enum(["low", "medium", "high", "xhigh", "max"]),
+  defaultEffort: z.enum(["low", "medium", "high", "xhigh", "max"]).nullable(),
   sessionTtlMs: z.number().int().min(10000),
   expiredRetentionMs: z.number().int().min(60000),
   turnTimeoutMs: z.number().int().min(10000),
@@ -116,12 +183,18 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
   const rawMode = (env.BOT_MODE || "auto").trim().toLowerCase();
   const botMode = ["auto", "self", "dedicated"].includes(rawMode) ? rawMode : "auto";
 
-  const rawEffort = (env.DEFAULT_EFFORT || env.WORKER_EFFORT || env.AGY_EFFORT || "medium")
+  const rawDefaultModel = (
+    env.DEFAULT_MODEL ||
+    env.WORKER_MODEL ||
+    env.AGY_MODEL ||
+    "gemini-4-hydrogen-medium"
+  ).trim();
+  const rawEffort = (env.DEFAULT_EFFORT || env.WORKER_EFFORT || env.AGY_EFFORT || "")
     .trim()
     .toLowerCase();
-  const defaultEffort = ["low", "medium", "high", "xhigh", "max"].includes(rawEffort)
-    ? rawEffort
-    : "medium";
+  const normalizedDefault = normalizeModelSelection(rawDefaultModel, rawEffort || null);
+  const defaultModel = normalizedDefault.model || "gemini-4-hydrogen-medium";
+  const defaultEffort = normalizedDefault.effort;
 
   const rawHistoryMode = (env.AGY_HISTORY_MODE || "auto").trim().toLowerCase();
   const agyHistoryMode = rawHistoryMode === "manual" ? "manual" : "auto";
@@ -153,12 +226,7 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
     pairingPhoneNumber: pairingDigits || null,
 
     agyBin: (env.AGY_BIN || "agy").trim(),
-    defaultModel: (
-      env.DEFAULT_MODEL ||
-      env.WORKER_MODEL ||
-      env.AGY_MODEL ||
-      "gemini-4-hydrogen-medium"
-    ).trim(),
+    defaultModel,
     defaultEffort,
 
     sessionTtlMs: parseIntSafe(env.SESSION_TTL_MS || env.IDLE_PURGE_MS, 600000, 10000),
@@ -271,9 +339,9 @@ export function ensureIpcSecret(cfg = config, env = process.env) {
 }
 
 export const MODEL_SHORTCUTS = {
-  low: { model: "gemini-4-hydrogen-low", effort: "low" },
-  medium: { model: "gemini-4-hydrogen-medium", effort: "medium" },
-  high: { model: "gemini-4-hydrogen-high", effort: "high" }
+  low: { model: "gemini-4-hydrogen-low", effort: null },
+  medium: { model: "gemini-4-hydrogen-medium", effort: null },
+  high: { model: "gemini-4-hydrogen-high", effort: null }
 };
 
 export const config = loadConfig();

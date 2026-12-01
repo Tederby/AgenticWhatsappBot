@@ -13,7 +13,10 @@ import { spawnSync } from "node:child_process";
 import config, {
   MODEL_SHORTCUTS,
   ensureDirectories,
-  ensureIpcSecret
+  ensureIpcSecret,
+  formatModelLabel,
+  parseModelCommandArgs,
+  resolveChatModel
 } from "../shared/config.js";
 import { createLogger } from "../shared/logger.js";
 import { BotDatabase } from "../shared/db.js";
@@ -67,7 +70,7 @@ function getDaemonStatus() {
     daemon: {
       status: sessionManager.isPaused() ? "PAUSED_WAITING_GATEWAY" : "ACTIVE",
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
-      defaultModel: `${config.defaultModel} (${config.defaultEffort})`,
+      defaultModel: formatModelLabel(config.defaultModel, config.defaultEffort),
       sessionTtlSeconds: Math.floor(config.sessionTtlMs / 1000),
       activeSessions: sessionManager.listRuntimeSessions().length,
       maxActiveSessions: config.maxActiveSessions,
@@ -177,8 +180,7 @@ async function handleBuiltinCommand(msg, route) {
   if (command === "status" || command === "sessions") {
     const st = getDaemonStatus();
     const chatCfg = db.getChatSettings(msg.chatJid);
-    const activeModel = chatCfg.model || config.defaultModel;
-    const activeEffort = chatCfg.effort || config.defaultEffort;
+    const active = resolveChatModel(chatCfg, config);
     const accessMode = db.getSystemSetting("access_mode", "open");
     const sessions = sessionManager.listRuntimeSessions();
 
@@ -186,7 +188,7 @@ async function handleBuiltinCommand(msg, route) {
       `*📊 Status AgenticWhatsappBot v2*`,
       `• *Daemon:* ${st.daemon.status} (uptime ${Math.floor(st.daemon.uptimeSeconds / 60)}m)`,
       `• *Gateway:* ${st.gateway.state} | Mode: *${st.gateway.effectiveBotMode}* (config: ${st.gateway.configuredBotMode})`,
-      `• *Model Chat Ini:* \`${activeModel}\` (${activeEffort})${chatCfg.model ? " _(override)_" : " _(default)_"}`,
+      `• *Model Chat Ini:* \`${active.model}\`${active.effort ? ` (effort: \`${active.effort}\`)` : ""}${active.isOverride ? " _(override)_" : " _(default)_"}`,
       `• *Akses Global:* ${accessMode} | Chat Muted: ${chatCfg.muted ? "Ya" : "Tidak"} | Story Grup: ${chatCfg.groupStatusPolicy || config.defaultGroupStatusPolicy}`,
       `• *Standby Pool:* Sandboxed=${st.daemon.pool.sandboxedStandbyReady ? "🔥 Ready" : "idle"} | Elevated=${st.daemon.pool.elevatedStandbyReady ? "🔥 Ready" : "idle"}`,
       `• *Sesi Paralel:* ${sessions.length}/${config.maxActiveSessions} aktif | TTL: ${Math.round(config.sessionTtlMs / 60000)}m`,
@@ -215,10 +217,10 @@ async function handleBuiltinCommand(msg, route) {
 
     if (!sub) {
       const chatCfg = db.getChatSettings(msg.chatJid);
-      const curModel = chatCfg.model || config.defaultModel;
-      const curEffort = chatCfg.effort || config.defaultEffort;
+      const active = resolveChatModel(chatCfg, config);
+      const effortLine = active.effort ? `\n• Effort: \`${active.effort}\`` : "";
       await reply(
-        `🧠 *Model Aktif untuk Chat Ini*\n• Model: \`${curModel}\`\n• Effort: \`${curEffort}\` ${chatCfg.model ? "_(khusus chat ini)_" : "_(mengikuti default global)_"}\n\nGunakan:\n• \`${prefix}model low\` / \`medium\` / \`high\`\n• \`${prefix}model <nama-model> [low|medium|high]\`\n• \`${prefix}model reset\`\n• \`${prefix}model list\``
+        `🧠 *Model Aktif untuk Chat Ini*\n• Model: \`${active.model}\`${effortLine}\n• Sumber: ${active.isOverride ? "_(khusus chat ini)_" : "_(mengikuti default global)_"}\n\nGunakan:\n• \`${prefix}model low\` / \`medium\` / \`high\`\n• \`${prefix}model <nama-model>\` _(opsional untuk base model: \`<base-model> <low|medium|high|xhigh|max>\`)_\n• \`${prefix}model reset\`\n• \`${prefix}model list\``
       );
       return;
     }
@@ -240,8 +242,9 @@ async function handleBuiltinCommand(msg, route) {
 
     if (sub === "reset" || sub === "default") {
       db.upsertChatSettings(msg.chatJid, { model: null, effort: null });
+      const def = resolveChatModel(null, config);
       await reply(
-        `🔄 Model untuk chat ini dikembalikan ke default global: \`${config.defaultModel}\` (${config.defaultEffort}).`
+        `🔄 Model untuk chat ini dikembalikan ke default global: \`${def.model}\`${def.effort ? ` (effort: \`${def.effort}\`)` : ""}.`
       );
       return;
     }
@@ -250,19 +253,15 @@ async function handleBuiltinCommand(msg, route) {
       const preset = MODEL_SHORTCUTS[sub];
       db.upsertChatSettings(msg.chatJid, { model: preset.model, effort: preset.effort });
       await reply(
-        `✅ Model khusus chat ini diubah ke \`${preset.model}\` (effort: \`${preset.effort}\`).\n_Berlaku untuk sesi \`!agent\` baru berikutnya di chat ini._`
+        `✅ Model khusus chat ini diubah ke \`${preset.model}\`${preset.effort ? ` (effort: \`${preset.effort}\`)` : ""}.\n_Berlaku untuk sesi \`!agent\` baru berikutnya di chat ini._`
       );
       return;
     }
 
-    const customModel = parts[0];
-    const customEffortRaw = (parts[1] || "").toLowerCase();
-    const validEfforts = ["low", "medium", "high", "xhigh", "max"];
-    const customEffort = validEfforts.includes(customEffortRaw) ? customEffortRaw : config.defaultEffort;
-
-    db.upsertChatSettings(msg.chatJid, { model: customModel, effort: customEffort });
+    const parsed = parseModelCommandArgs(parts);
+    db.upsertChatSettings(msg.chatJid, { model: parsed.model, effort: parsed.effort });
     await reply(
-      `✅ Model khusus chat ini diubah ke \`${customModel}\` (effort: \`${customEffort}\`).\n_Berlaku untuk sesi \`!agent\` baru berikutnya di chat ini._`
+      `✅ Model khusus chat ini diubah ke \`${parsed.model}\`${parsed.effort ? ` (effort: \`${parsed.effort}\`)` : ""}.\n_Berlaku untuk sesi \`!agent\` baru berikutnya di chat ini._`
     );
     return;
   }

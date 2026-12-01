@@ -7,7 +7,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import config, { ensureIpcSecret } from "../shared/config.js";
+import config, { ensureIpcSecret, formatModelLabel } from "../shared/config.js";
 import { BotDatabase } from "../shared/db.js";
 import { IpcClient } from "../shared/ipc-protocol.js";
 import { readLogoutSentinel } from "../gateway/logout-guard.js";
@@ -86,7 +86,7 @@ async function main() {
   console.log("=======================================================");
   console.log(`Node Runtime     : ${process.version}`);
   console.log(`Configured Mode  : ${config.botMode}`);
-  console.log(`Default Model    : ${config.defaultModel} (${config.defaultEffort})`);
+  console.log(`Default Model    : ${formatModelLabel(config.defaultModel, config.defaultEffort)}`);
   console.log(`Prefixes         : ${config.commandPrefixes.join(" ")} | Triggers: ${config.aiTriggerWords.join(", ")}`);
   console.log(`Session TTL      : ${Math.round(config.sessionTtlMs / 1000)}s | Max Parallel: ${config.maxActiveSessions}`);
   console.log(`Agy History Mode : ${config.agyHistoryMode} (cleanup=${config.cleanupAgyHistory})`);

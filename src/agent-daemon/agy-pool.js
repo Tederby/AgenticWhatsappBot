@@ -2,6 +2,38 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { normalizeModelSelection } from "../shared/config.js";
+
+export function buildAgySpawnArgs({
+  project = null,
+  model = null,
+  effort = null,
+  sandbox = true,
+  useOsSandbox = true,
+  sandboxRoMode = "broad",
+  sandboxReadonlyPaths = []
+} = {}) {
+  const args = [];
+  const { model: effectiveModel, effort: effectiveEffort } = normalizeModelSelection(model, effort);
+  if (project) args.push("--project", project);
+  if (effectiveModel) args.push("--model", effectiveModel);
+  if (effectiveEffort) args.push("--effort", effectiveEffort);
+  if (sandbox && useOsSandbox) args.push("--sandbox");
+  if (sandbox) {
+    // Allow broad read-only file access outside session sandbox while PreToolUse hook enforces Strict Denylist + Sandbox-Only Writes
+    args.push("--settings", JSON.stringify({ allowNonWorkspaceAccess: true }));
+    if (sandboxRoMode === "curated") {
+      for (const dir of sandboxReadonlyPaths) {
+        if (dir && fs.existsSync(dir)) {
+          args.push("--add-dir", dir);
+        }
+      }
+    }
+  }
+  args.push("--dangerously-skip-permissions");
+  args.push("--input-format", "stream-json", "--output-format", "stream-json");
+  return args;
+}
 
 export function parseStreamJsonLine(line) {
   if (!line || typeof line !== "string") return null;
@@ -111,8 +143,9 @@ export class WarmAgyProcess {
   }) {
     this.agyBin = process.platform === "win32" && !agyBin.endsWith(".cmd") ? `${agyBin}.cmd` : agyBin;
     this.project = project;
-    this.model = model;
-    this.effort = effort;
+    const normalized = normalizeModelSelection(model, effort ?? null);
+    this.model = normalized.model;
+    this.effort = normalized.effort;
     this.cwd = cwd;
     this.sandbox = sandbox;
     this.useOsSandbox = useOsSandbox;
@@ -148,24 +181,15 @@ export class WarmAgyProcess {
       fs.mkdirSync(this.cwd, { recursive: true });
     }
 
-    const args = [];
-    if (this.project) args.push("--project", this.project);
-    if (this.model) args.push("--model", this.model);
-    if (this.effort) args.push("--effort", this.effort);
-    if (this.sandbox && this.useOsSandbox) args.push("--sandbox");
-    if (this.sandbox) {
-      // Allow broad read-only file access outside session sandbox while PreToolUse hook enforces Strict Denylist + Sandbox-Only Writes
-      args.push("--settings", JSON.stringify({ allowNonWorkspaceAccess: true }));
-      if (this.sandboxRoMode === "curated") {
-        for (const dir of this.sandboxReadonlyPaths) {
-          if (dir && fs.existsSync(dir)) {
-            args.push("--add-dir", dir);
-          }
-        }
-      }
-    }
-    args.push("--dangerously-skip-permissions");
-    args.push("--input-format", "stream-json", "--output-format", "stream-json");
+    const args = buildAgySpawnArgs({
+      project: this.project,
+      model: this.model,
+      effort: this.effort,
+      sandbox: this.sandbox,
+      useOsSandbox: this.useOsSandbox,
+      sandboxRoMode: this.sandboxRoMode,
+      sandboxReadonlyPaths: this.sandboxReadonlyPaths
+    });
 
     const env = {
       ...process.env,
@@ -528,10 +552,11 @@ export class AgyProcessPool {
     fs.mkdirSync(sandboxDir, { recursive: true });
 
     try {
+      const defaultSel = normalizeModelSelection(this.config.defaultModel, this.config.defaultEffort ?? null);
       const candidate = this._spawnProcess({
         isElevated,
-        model: this.config.defaultModel,
-        effort: this.config.defaultEffort,
+        model: defaultSel.model,
+        effort: defaultSel.effort,
         sandboxDir
       });
       this.standby[profile] = candidate;
@@ -539,7 +564,7 @@ export class AgyProcessPool {
         .waitUntilReady()
         .then(() => {
           this.logger.info?.(
-            { profile, model: this.config.defaultModel },
+            { profile, model: defaultSel.model, effort: defaultSel.effort },
             "[agy-pool] Standby warm agy process ready"
           );
         })
@@ -565,13 +590,15 @@ export class AgyProcessPool {
    */
   claim({ sessionId, chatJid, isOwner, isElevated, model, effort }) {
     const profile = isElevated ? "elevated" : "sandboxed";
-    const desiredModel = model || this.config.defaultModel;
-    const desiredEffort = effort || this.config.defaultEffort;
+    const defaultSel = normalizeModelSelection(this.config.defaultModel, this.config.defaultEffort ?? null);
+    const desiredSel = model
+      ? normalizeModelSelection(model, effort ?? null)
+      : defaultSel;
 
     let proc = null;
     const candidate = this.standby[profile];
     const matchesDefault =
-      desiredModel === this.config.defaultModel && desiredEffort === this.config.defaultEffort;
+      desiredSel.model === defaultSel.model && desiredSel.effort === defaultSel.effort;
 
     if (matchesDefault && candidate && !candidate.closed && !candidate.busy) {
       proc = candidate;
@@ -582,8 +609,8 @@ export class AgyProcessPool {
       fs.mkdirSync(sandboxDir, { recursive: true });
       proc = this._spawnProcess({
         isElevated,
-        model: desiredModel,
-        effort: desiredEffort,
+        model: desiredSel.model,
+        effort: desiredSel.effort,
         sandboxDir
       });
     }
