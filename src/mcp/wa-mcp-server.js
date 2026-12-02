@@ -118,7 +118,7 @@ server.tool(
     quoteMessageId: z.string().optional().describe("Optional message ID to quote")
   },
   async (params) => {
-    const res = await callBridge("/send-media", "POST", params, 40000);
+    const res = await callBridge("/send-media", "POST", params, 60000);
     return mcpResult(res, "Failed to send WhatsApp media");
   }
 );
@@ -136,7 +136,7 @@ server.tool(
     emojis: z.array(z.string()).optional().describe("Optional list of 1-5 emoji categories for the sticker")
   },
   async (params) => {
-    const res = await callBridge("/send-sticker", "POST", params, 35000);
+    const res = await callBridge("/send-sticker", "POST", params, 60000);
     return mcpResult(res, "Failed to send WhatsApp sticker");
   }
 );
@@ -288,7 +288,7 @@ server.tool(
     messageId: z.string().describe("Message ID containing the media to download/inspect")
   },
   async (params) => {
-    const res = await callBridge("/get-media", "POST", params, 40000);
+    const res = await callBridge("/get-media", "POST", params, 60000);
     return mcpResult(res, "Failed to download/inspect media");
   }
 );
@@ -433,7 +433,7 @@ server.tool(
     mentions: z.array(z.string()).optional().describe("Optional participant JIDs/LIDs to mention")
   },
   async (params) => {
-    const res = await callBridge("/send-group-status", "POST", params, 40000);
+    const res = await callBridge("/send-group-status", "POST", params, 60000);
     return mcpResult(res, "Failed to post group status story");
   }
 );

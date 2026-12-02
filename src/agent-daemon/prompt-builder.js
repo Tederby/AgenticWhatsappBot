@@ -145,14 +145,14 @@ export function buildInitialSessionPrompt({
     );
   }
   lines.push(
-    `6. Pengiriman Jawaban: Kamu bisa langsung menjawab sebagai respons teks biasa (orchestrator akan mengirimkannya rapi ke chat), atau kirim file/pesan via MCP tools. JANGAN tulis footer "> Balas chat ini..." secara manual karena sistem akan menambahkannya otomatis pada pesan akhir.`
+    `6. Pengiriman Jawaban & File (Agentic-First): Kamu bukan sekadar chatbot teks — kamu punya akses penuh ke tools (shell, Python/Node, FFmpeg, riset internet, pembuat dokumen/gambar/grafik/audio/stiker) dan 30 MCP tools WhatsApp. Jika user meminta dokumen (PDF/DOCX/XLSX/kode), gambar, chart, audio/VN, video, atau stiker: LANGSUNG buat filenya di dalam ${session.sandboxDir} lalu kirim ke chat memakai wa_send_media / wa_send_sticker! Untuk jawaban teks biasa cukup balas langsung (orchestrator akan mengirimkannya rapi). JANGAN tulis footer "> Balas chat ini..." secara manual karena sistem akan menambahkannya otomatis pada pesan akhir.`
   );
   lines.push(
     `7. Formatting WhatsApp: Gunakan Bahasa Indonesia yang natural dan sintaks WhatsApp (*bold*, _italic_, \`\`\`code\`\`\`). Hindari heading Markdown ### atau tabel lebar.`
   );
   if (!session.isElevated) {
     lines.push(
-      `8. Mode Broad Read-Only + Sandbox-Write: Kamu boleh membaca file/informasi non-rahasia secara read-only di luar sandbox, tetapi seluruh pembuatan/edit file & skrip WAJIB berada di dalam ${session.sandboxDir}. Akses ke .env, data/, auth_info/, .ssh, .gemini, sesi grup lain, atau mutasi di luar sandbox diblokir otomatis oleh security hook.`
+      `8. Mode Sandboxed (Full Agentic Workspace + Security Hook): Kamu BEBAS menjalankan skrip, mengunduh media internet, memproses file, dan mengirim hasil via wa_send_media/wa_send_sticker selama file disimpan di dalam direktori kerjamu (${session.sandboxDir}, path relatif seperti "hasil.pdf" juga otomatis mengarah ke sana). Jangan pernah ragu membuat & mengirim file di mode ini. Batas keamanan (diblokir otomatis oleh security hook): tidak boleh mengakses .env, data/, auth_info/, .ssh, .gemini, layanan localhost, sesi grup lain, atau memodifikasi file di luar ${session.sandboxDir}.`
     );
   }
 

@@ -272,6 +272,7 @@ export class SessionManager {
     const timeoutMs = runtime.isElevated
       ? this.config.turnTimeoutMs
       : this.config.sandboxedTurnTimeoutMs;
+    const inactivityTimeoutMs = this.config.turnInactivityTimeoutMs ?? 300000;
 
     const feedback = new TurnFeedbackController({
       gatewayCall: this.gatewayCall,
@@ -283,7 +284,8 @@ export class SessionManager {
       sessionId: runtime.sessionId,
       turnId,
       isElevated: runtime.isElevated,
-      timeoutMs
+      timeoutMs,
+      inactivityTimeoutMs
     });
 
     this.bridgeServer.setTokenFeedback(runtime.proc.processToken, feedback);
@@ -400,6 +402,7 @@ export class SessionManager {
 
       const result = await runtime.proc.sendTurn(prompt, {
         timeoutMs,
+        inactivityTimeoutMs,
         signal: abortController.signal,
         onProgress: (progress) => feedback.onProgress(progress)
       });
@@ -416,6 +419,7 @@ export class SessionManager {
         stdout: result?.stdout || "",
         aborted: Boolean(result?.aborted),
         timedOut: Boolean(result?.timedOut),
+        timeoutReason: result?.timeoutReason || null,
         errorMessage: !result?.ok ? result?.stderr : null
       });
     } catch (err) {
@@ -437,9 +441,34 @@ export class SessionManager {
     }
   }
 
+  getEffectiveSessionTtlMs() {
+    const raw = this.db?.getSystemSetting?.("session_ttl_ms", null);
+    if (raw !== null && raw !== undefined && String(raw).trim() !== "") {
+      const parsed = Number.parseInt(String(raw), 10);
+      if (Number.isFinite(parsed) && (parsed === 0 || parsed >= 10000)) {
+        return parsed;
+      }
+    }
+    return this.config.sessionTtlMs ?? 600000;
+  }
+
+  refreshAllTtlTimers() {
+    for (const runtime of this.sessions.values()) {
+      this._resetTtlTimer(runtime);
+    }
+  }
+
   _resetTtlTimer(runtime) {
-    if (runtime.ttlTimer) clearTimeout(runtime.ttlTimer);
+    if (runtime.ttlTimer) {
+      clearTimeout(runtime.ttlTimer);
+      runtime.ttlTimer = null;
+    }
     if (runtime.closing) return;
+    const ttlMs = this.getEffectiveSessionTtlMs();
+    if (!ttlMs || ttlMs <= 0) {
+      // TTL disabled: session persists until evicted via LRU (maxActiveSessions) or !end
+      return;
+    }
     runtime.ttlTimer = setTimeout(() => {
       if (runtime.running) {
         // Never expire mid-turn; re-check after current turn finishes
@@ -447,7 +476,7 @@ export class SessionManager {
         return;
       }
       this.expireSession(runtime.sessionId, { reason: "ttl_idle" }).catch(() => {});
-    }, this.config.sessionTtlMs);
+    }, ttlMs);
     if (runtime.ttlTimer.unref) runtime.ttlTimer.unref();
   }
 

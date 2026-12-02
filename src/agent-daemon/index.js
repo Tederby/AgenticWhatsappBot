@@ -14,7 +14,9 @@ import config, {
   MODEL_SHORTCUTS,
   ensureDirectories,
   ensureIpcSecret,
+  formatDurationLabel,
   formatModelLabel,
+  parseDurationMs,
   parseModelCommandArgs,
   resolveChatModel
 } from "../shared/config.js";
@@ -66,12 +68,15 @@ async function gatewayCall(method, params = {}, timeoutMs = 25000) {
 
 function getDaemonStatus() {
   const dbStats = db.getStats();
+  const effectiveTtlMs = sessionManager ? sessionManager.getEffectiveSessionTtlMs() : config.sessionTtlMs;
   return {
     daemon: {
       status: sessionManager.isPaused() ? "PAUSED_WAITING_GATEWAY" : "ACTIVE",
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
       defaultModel: formatModelLabel(config.defaultModel, config.defaultEffort),
-      sessionTtlSeconds: Math.floor(config.sessionTtlMs / 1000),
+      sessionTtlMs: effectiveTtlMs,
+      sessionTtlSeconds: Math.floor(effectiveTtlMs / 1000),
+      sessionTtlLabel: formatDurationLabel(effectiveTtlMs),
       activeSessions: sessionManager.listRuntimeSessions().length,
       maxActiveSessions: config.maxActiveSessions,
       pool: agyPool.getStats(),
@@ -129,10 +134,15 @@ async function handleBuiltinCommand(msg, route) {
 
   if (command === "help") {
     const p = prefix || "!";
+    const effectiveTtlMs = sessionManager.getEffectiveSessionTtlMs();
+    const ttlHint =
+      effectiveTtlMs > 0
+        ? `selama belum kedaluwarsa (${formatDurationLabel(effectiveTtlMs)})`
+        : `selama sesi belum tergeser oleh sesi baru (LRU maks ${config.maxActiveSessions} sesi aktif)`;
     const lines = [
       `*🤖 AgenticWhatsappBot v2 — Panduan Singkat*`,
       `• \`${p}agent <prompt>\` atau \`${p}ai <prompt>\` _(bisa pakai prefix !, ., /)_ — Mulai sesi chat AI baru secara paralel.`,
-      `• *Balas (Reply) pesan AI* — Melanjutkan sesi yang sama selama belum kedaluwarsa (${Math.round(config.sessionTtlMs / 60000)} menit).`,
+      `• *Balas (Reply) pesan AI* — Melanjutkan sesi yang sama ${ttlHint}.`,
       `• \`${p}memory\` — Lihat daftar memori aktif khusus chat ini.`,
       `• \`${p}schedules\` — Lihat daftar pengingat terjadwal aktif di chat ini.`,
       ...(msg.isGroup
@@ -145,6 +155,7 @@ async function handleBuiltinCommand(msg, route) {
       lines.push(`*🔧 Perintah Khusus Owner:*`);
       lines.push(`• \`${p}admin <prompt>\` atau \`${p}agent --elevated <prompt>\` — Sesi elevated di grup (Owner-only 🔒).`);
       lines.push(`• \`${p}model [nama|low|medium|high|reset|list]\` — Atur model khusus untuk chat ini.`);
+      lines.push(`• \`${p}ttl [off|<durasi>|reset]\` — Atur TTL idle sesi secara live (mis. \`off\`, \`30m\`, \`2h\`).`);
       lines.push(`• \`${p}groupstatus [members|admins|off]\` — Atur siapa yang boleh up Story Grup di chat ini.`);
       lines.push(`• \`${p}memory del <key|id>\` / \`${p}memory clear\` — Hapus/bersihkan memori chat ini.`);
       lines.push(`• \`${p}mute\` / \`${p}unmute\` — Nonaktifkan/aktifkan respons bot di chat ini.`);
@@ -191,7 +202,7 @@ async function handleBuiltinCommand(msg, route) {
       `• *Model Chat Ini:* \`${active.model}\`${active.effort ? ` (effort: \`${active.effort}\`)` : ""}${active.isOverride ? " _(override)_" : " _(default)_"}`,
       `• *Akses Global:* ${accessMode} | Chat Muted: ${chatCfg.muted ? "Ya" : "Tidak"} | Story Grup: ${chatCfg.groupStatusPolicy || config.defaultGroupStatusPolicy}`,
       `• *Standby Pool:* Sandboxed=${st.daemon.pool.sandboxedStandbyReady ? "🔥 Ready" : "idle"} | Elevated=${st.daemon.pool.elevatedStandbyReady ? "🔥 Ready" : "idle"}`,
-      `• *Sesi Paralel:* ${sessions.length}/${config.maxActiveSessions} aktif | TTL: ${Math.round(config.sessionTtlMs / 60000)}m`,
+      `• *Sesi Paralel:* ${sessions.length}/${config.maxActiveSessions} aktif | TTL: ${st.daemon.sessionTtlLabel}`,
       `• *Agy History:* mode=${config.agyHistoryMode} | tracked=${st.daemon.trackedAgySessions} | msg indexed=${st.database.messages}`,
       `• *Memory & Jadwal:* ${st.database.memories} memori tersimpan | ${st.database.pendingSchedules} pengingat aktif`
     ];
@@ -263,6 +274,61 @@ async function handleBuiltinCommand(msg, route) {
     await reply(
       `✅ Model khusus chat ini diubah ke \`${parsed.model}\`${parsed.effort ? ` (effort: \`${parsed.effort}\`)` : ""}.\n_Berlaku untuk sesi \`!agent\` baru berikutnya di chat ini._`
     );
+    return;
+  }
+
+  if (command === "ttl") {
+    const sub = args.trim().toLowerCase();
+    const overrideRaw = db.getSystemSetting("session_ttl_ms", null);
+    const hasOverride = overrideRaw !== null && overrideRaw !== undefined && String(overrideRaw).trim() !== "";
+
+    if (!sub) {
+      const currentMs = sessionManager.getEffectiveSessionTtlMs();
+      const defaultLabel = formatDurationLabel(config.sessionTtlMs);
+      await reply(
+        [
+          `⏱️ *Konfigurasi Session TTL Global*`,
+          `• *Status Aktif:* \`${formatDurationLabel(currentMs)}\` ${hasOverride ? "_(override via WA)_" : "_(default .env)_"}`,
+          `• *Default .env:* \`${defaultLabel}\` | *Slot Maks:* ${config.maxActiveSessions} sesi (eviksi LRU otomatis)`,
+          ``,
+          `Gunakan:`,
+          `• \`${prefix}ttl off\` — Matikan TTL (hanya hapus sesi terlama jika > ${config.maxActiveSessions} sesi aktif)`,
+          `• \`${prefix}ttl 30m\` / \`${prefix}ttl 2h\` / \`${prefix}ttl 1d\` / \`${prefix}ttl 15\` _(menit)_`,
+          `• \`${prefix}ttl reset\` — Kembalikan ke default \`.env\``
+        ].join("\n")
+      );
+      return;
+    }
+
+    if (sub === "reset" || sub === "default") {
+      db.deleteSystemSetting("session_ttl_ms");
+      sessionManager.refreshAllTtlTimers();
+      const effectiveMs = sessionManager.getEffectiveSessionTtlMs();
+      await reply(
+        `🔄 Session TTL dikembalikan ke default \`.env\`: *${formatDurationLabel(effectiveMs)}*.\n_Langsung berlaku untuk semua sesi aktif._`
+      );
+      return;
+    }
+
+    const parsedMs = parseDurationMs(sub);
+    if (parsedMs === null) {
+      await reply(
+        `ℹ️ Format TTL tidak valid. Contoh: \`${prefix}ttl off\`, \`${prefix}ttl 15m\`, \`${prefix}ttl 2h\`, \`${prefix}ttl 1d\`, atau \`${prefix}ttl reset\` (minimal 10 detik, maks 30 hari).`
+      );
+      return;
+    }
+
+    db.setSystemSetting("session_ttl_ms", String(parsedMs));
+    sessionManager.refreshAllTtlTimers();
+    if (parsedMs === 0) {
+      await reply(
+        `✅ *Session TTL dimatikan (\`off\`).*\nSesi chat tidak akan kedaluwarsa karena idle dan hanya akan terhapus otomatis (yang paling lama) jika sesi aktif melebihi *${config.maxActiveSessions} slot* atau ditutup dengan \`${prefix}end\`.`
+      );
+    } else {
+      await reply(
+        `✅ *Session TTL diubah ke ${formatDurationLabel(parsedMs)}.*\n_Langsung berlaku untuk seluruh sesi yang aktif maupun sesi baru._`
+      );
+    }
     return;
   }
 
@@ -586,6 +652,7 @@ ipcClient.on("event", async (eventName, payload) => {
 const maintenanceInterval = setInterval(() => {
   try {
     const gcCount = db.gcExpiredSessions(config.expiredRetentionMs);
+    const prunedRaw = db.pruneOldRawPayloads();
     const activeIds = sessionManager.getActiveConversationIds();
     const pruned =
       config.cleanupAgyHistory && config.agyHistoryMode === "auto"
@@ -593,9 +660,9 @@ const maintenanceInterval = setInterval(() => {
         : { prunedCount: 0 };
     const staleDirs = historyCleaner.cleanupStaleSessionDirs(sessionManager.getActiveSandboxDirs());
 
-    if (gcCount > 0 || pruned.prunedCount > 0 || staleDirs > 0) {
+    if (gcCount > 0 || prunedRaw > 0 || pruned.prunedCount > 0 || staleDirs > 0) {
       logger.info(
-        { gcExpired: gcCount, prunedAgy: pruned.prunedCount, staleSandboxDirs: staleDirs },
+        { gcExpired: gcCount, prunedRawPayloads: prunedRaw, prunedAgy: pruned.prunedCount, staleSandboxDirs: staleDirs },
         "[agent-daemon] 24/7 hygiene sweep completed"
       );
     }

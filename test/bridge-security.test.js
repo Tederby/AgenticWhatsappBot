@@ -91,6 +91,40 @@ test("BridgeServer enforces Bearer tokens, chat isolation, and path traversal bo
     });
     assert.equal(rOwnMedia.status, 200);
 
+    // Symlink inside sandbox pointing outside -> 403
+    const symlinkEscape = path.join(sandboxA, "escape.txt");
+    fs.symlinkSync(path.join(evilDir, "leak.txt"), symlinkEscape);
+    const rSymlinkEscape = await fetch(`${baseUrl}/send-media`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok_groupA", "Content-Type": "application/json" },
+      body: JSON.stringify({ to: "groupA@g.us", filePath: symlinkEscape })
+    });
+    assert.equal(rSymlinkEscape.status, 403);
+
+    // DM @lid <-> @s.whatsapp.net equivalence allows wa_get_media for the same DM chat
+    db.upsertLidPair("999111222@lid", "6281234567890@s.whatsapp.net");
+    db.insertMessage({
+      id: "dm_media_1",
+      chatJid: "999111222@lid",
+      senderName: "Teman",
+      text: "",
+      mediaType: "sticker",
+      timestamp: Date.now()
+    });
+    bridge.bindToken("tok_dm_pn", {
+      sessionId: "ses_dm",
+      chatJid: "6281234567890@s.whatsapp.net",
+      isOwner: false,
+      isElevated: false,
+      sandboxDir: sandboxA
+    });
+    const rDmGetMedia = await fetch(`${baseUrl}/get-media`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok_dm_pn", "Content-Type": "application/json" },
+      body: JSON.stringify({ messageId: "dm_media_1" })
+    });
+    assert.equal(rDmGetMedia.status, 200);
+
     // Search messages even if requesting groupB is forced to groupA!
     const rSearch = await fetch(`${baseUrl}/search-messages`, {
       method: "POST",

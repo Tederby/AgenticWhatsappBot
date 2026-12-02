@@ -199,7 +199,7 @@ function extractPathsFromArgs(args) {
   return found;
 }
 
-function evaluateShellCommand(commandLine, { cwd, botRoot, sandboxDir }) {
+function evaluateShellCommand(commandLine, { cwd, botRoot, sandboxDir, bridgePort = "39173" }) {
   const cmd = String(commandLine || "").trim();
   if (!cmd) return { decision: "allow" };
 
@@ -215,6 +215,22 @@ function evaluateShellCommand(commandLine, { cwd, botRoot, sandboxDir }) {
       decision: "deny",
       reason: "Membaca environment/token proses dilarang pada mode sandboxed."
     };
+  }
+
+  // 1b. Block loopback / internal bridge / cloud metadata SSRF access from shell
+  const safeBridgePort = String(bridgePort || "39173").replace(/\D/g, "") || "39173";
+  const loopbackPatterns = [
+    /(?:https?:\/\/|@|\/\/|\s|^)(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|169\.254\.169\.254)(?:[:/\s'"]|$)/i,
+    new RegExp(`:${safeBridgePort}\\b`),
+    /\bINTERNAL_BRIDGE_PORT\b/
+  ];
+  for (const pat of loopbackPatterns) {
+    if (pat.test(cmd)) {
+      return {
+        decision: "deny",
+        reason: "Akses jaringan ke localhost / layanan internal host diblokir pada mode sandboxed."
+      };
+    }
   }
 
   // 2. Block symlinks (prevents symlink escape to .env / data/)
@@ -413,7 +429,12 @@ export function evaluateToolPolicy(payload, env = process.env) {
   // 3. Shell / Command execution
   if (SHELL_TOOLS.has(toolName)) {
     const commandLine = args.CommandLine || args.command || args.cmd || "";
-    return evaluateShellCommand(commandLine, { cwd, botRoot, sandboxDir });
+    return evaluateShellCommand(commandLine, {
+      cwd,
+      botRoot,
+      sandboxDir,
+      bridgePort: env.INTERNAL_BRIDGE_PORT || "39173"
+    });
   }
 
   // 4. All other tools (e.g. MCP tools enforced server-side by BridgeServer, search_web, etc.)

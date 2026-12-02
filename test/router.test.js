@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { loadConfig } from "../src/shared/config.js";
+import { formatDurationLabel, loadConfig, parseDurationMs } from "../src/shared/config.js";
 import { BotDatabase } from "../src/shared/db.js";
 import { parsePrefixedCommand, routeIncomingMessage } from "../src/agent-daemon/router.js";
 
@@ -237,6 +237,35 @@ test("Reply-to-AI continues active session, blocks non-owner on elevated, and fi
     { config: testConfig, db }
   );
   assert.equal(secondExpired.action, "ignore");
+
+  db.close();
+});
+
+test("!ttl command is owner-only and duration parser handles off/minutes/hours/days", () => {
+  const db = new BotDatabase(":memory:");
+  const nonOwnerTtl = routeIncomingMessage(
+    { id: "t1", chatJid: "g@g.us", senderJid: "user@s.whatsapp.net", isGroup: true, isOwner: false, text: "!ttl off" },
+    { config: testConfig, db }
+  );
+  assert.equal(nonOwnerTtl.action, "ignore");
+
+  const ownerTtl = routeIncomingMessage(
+    { id: "t2", chatJid: "g@g.us", senderJid: "owner@s.whatsapp.net", isGroup: true, isOwner: true, text: "!ttl 30m" },
+    { config: testConfig, db }
+  );
+  assert.equal(ownerTtl.action, "command");
+  assert.equal(ownerTtl.command, "ttl");
+  assert.equal(ownerTtl.args, "30m");
+
+  assert.equal(parseDurationMs("off"), 0);
+  assert.equal(parseDurationMs("0"), 0);
+  assert.equal(parseDurationMs("15"), 15 * 60 * 1000);
+  assert.equal(parseDurationMs("30m"), 30 * 60 * 1000);
+  assert.equal(parseDurationMs("2h"), 2 * 3600 * 1000);
+  assert.equal(parseDurationMs("45s"), 45 * 1000);
+  assert.equal(parseDurationMs("5s"), null); // below 10s minimum
+  assert.equal(formatDurationLabel(0), "off (LRU)");
+  assert.equal(formatDurationLabel(1800000), "30 menit");
 
   db.close();
 });

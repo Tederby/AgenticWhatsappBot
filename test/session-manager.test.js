@@ -265,3 +265,69 @@ test("stageMediaIntoSandbox copies media into session inbox/ for sandboxed agy r
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("SessionManager respects dynamic DB session_ttl_ms=0 (pure LRU, no ttlTimer) and refreshAllTtlTimers()", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ses-ttl-test-"));
+  const cfg = loadConfig({ SESSION_TTL_MS: "10000", THINKING_BUBBLE_DELAY_MS: "5000" }, tmpRoot);
+  fs.mkdirSync(cfg.sessionsDir, { recursive: true });
+  const db = new BotDatabase(":memory:");
+  const cleaner = new AgyHistoryCleaner({ db, config: cfg, agyDataDir: path.join(tmpRoot, "agy") });
+  const gatewayCall = async (method) =>
+    method === "send_message" ? { ok: true, messageId: "m_ttl", messageIds: ["m_ttl"] } : { ok: true };
+  const bridge = new BridgeServer({ config: cfg, db, gatewayCall });
+  const fakePool = {
+    standby: {},
+    prewarm() {},
+    disposeStandby() { return 0; },
+    getStandbyConversationIds() { return []; },
+    getStats() { return { sandboxedStandbyReady: true, elevatedStandbyReady: true }; },
+    claim({ sessionId, chatJid, isOwner, isElevated }) {
+      const token = "tok_ttl";
+      const sandboxDir = path.join(cfg.sessionsDir, sessionId);
+      fs.mkdirSync(sandboxDir, { recursive: true });
+      bridge.registerToken(token, { bound: false });
+      bridge.bindToken(token, { sessionId, chatJid, isOwner, isElevated, sandboxDir });
+      return {
+        processToken: token,
+        sandboxDir,
+        conversationId: "conv_ttl",
+        closed: false,
+        busy: false,
+        async sendTurn() {
+          return { ok: true, stdout: "ok", conversationId: "conv_ttl" };
+        },
+        dispose() { this.closed = true; }
+      };
+    }
+  };
+
+  const mgr = new SessionManager({
+    config: cfg,
+    db,
+    agyPool: fakePool,
+    bridgeServer: bridge,
+    historyCleaner: cleaner,
+    gatewayCall
+  });
+  mgr.setPaused(false, "connected");
+
+  try {
+    const start = await mgr.startNewSession(
+      { id: "u1", chatJid: "g@g.us", senderJid: "a@s.whatsapp.net", isGroup: true, isOwner: true },
+      { promptText: "hi", isElevated: false, ownerOnly: false }
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    const rt = mgr.sessions.get(start.sessionId);
+    assert.ok(rt.ttlTimer, "Default 10s TTL should arm ttlTimer");
+
+    // Disable TTL live via DB system_settings -> refreshAllTtlTimers clears active timer!
+    db.setSystemSetting("session_ttl_ms", "0");
+    assert.equal(mgr.getEffectiveSessionTtlMs(), 0);
+    mgr.refreshAllTtlTimers();
+    assert.equal(rt.ttlTimer, null, "ttlTimer must be cleared when session_ttl_ms=0");
+  } finally {
+    await mgr.shutdownAll();
+    db.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

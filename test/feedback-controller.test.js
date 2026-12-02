@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { BotDatabase } from "../src/shared/db.js";
 import { PresenceManager } from "../src/gateway/presence.js";
@@ -165,4 +168,78 @@ test("createGatewayActions caches edit_message and delete_message protocol packe
   assert.ok(messageStore.has("PROTO_3"), "delete protocolMessage must be cached in messageStore for Signal retries");
 
   db.close();
+});
+
+test("TurnFeedbackController distinguishes inactivity watchdog timeout vs hard cap timeout", async () => {
+  const sent = [];
+  const gatewayCall = async (method, params) => {
+    sent.push({ method, params });
+    return { ok: true, messageId: `m_${sent.length}` };
+  };
+
+  const fbInactivity = new TurnFeedbackController({
+    gatewayCall,
+    db: null,
+    config: { enableLiveStatusBubble: false },
+    chatJid: "g1@g.us",
+    triggerMsgId: "u1",
+    sessionId: "s1",
+    turnId: "t_inact",
+    timeoutMs: 900000,
+    inactivityTimeoutMs: 300000
+  });
+  await fbInactivity.finish({ ok: false, timedOut: true, timeoutReason: "inactivity", errorMessage: "interrupted" });
+  const inactMsg = sent.find((c) => c.method === "send_message");
+  assert.ok(inactMsg.params.text.includes("Tidak Ada Progres"));
+  assert.ok(inactMsg.params.text.includes("300 detik"));
+
+  const sent2 = [];
+  const fbHard = new TurnFeedbackController({
+    gatewayCall: async (method, params) => {
+      sent2.push({ method, params });
+      return { ok: true, messageId: `m_${sent2.length}` };
+    },
+    db: null,
+    config: { enableLiveStatusBubble: false },
+    chatJid: "g1@g.us",
+    triggerMsgId: "u2",
+    sessionId: "s1",
+    turnId: "t_hard",
+    timeoutMs: 1800000,
+    inactivityTimeoutMs: 300000
+  });
+  await fbHard.finish({ ok: false, timedOut: true, timeoutReason: "hard_cap", errorMessage: "interrupted" });
+  const hardMsg = sent2.find((c) => c.method === "send_message");
+  assert.ok(hardMsg.params.text.includes("30 menit"));
+});
+
+test("createGatewayActions rejects empty (0-byte) files on send_media and send_sticker", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "act-guard-"));
+  const emptyFile = path.join(tmpDir, "empty.pdf");
+  fs.writeFileSync(emptyFile, "");
+
+  const handleRpc = createGatewayActions({
+    getSock: () => ({ user: { id: "bot@s.whatsapp.net" }, sendMessage: async () => ({ key: { id: "x" } }) }),
+    getState: () => ({ state: "connected" }),
+    db: null,
+    resolver: null,
+    presenceManager: { acquire() {}, release() {} },
+    config: { rootDir: tmpDir, tempMediaDir: tmpDir },
+    messageStore: new Map(),
+    recordSentMessageId: () => {},
+    recordMessage: () => {}
+  });
+
+  try {
+    await assert.rejects(
+      () => handleRpc("send_media", { to: "g@g.us", filePath: emptyFile }),
+      /empty \(0 bytes\)/i
+    );
+    await assert.rejects(
+      () => handleRpc("send_sticker", { to: "g@g.us", filePath: emptyFile }),
+      /empty \(0 bytes\)/i
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

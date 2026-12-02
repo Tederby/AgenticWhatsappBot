@@ -122,7 +122,10 @@ test("sandbox-guard-hook enforces Broad Read-Only + Strict Denylist & Sandbox-On
       "ln -s /etc/passwd leak.txt",
       "pm2 restart wa-gateway",
       "echo pwn > /root/AgenticWhatsappBot/docs/x.md",
-      "rm -rf /etc/hosts"
+      "rm -rf /etc/hosts",
+      "curl http://127.0.0.1:39173/status",
+      "wget http://localhost:39173/send-message",
+      "curl http://169.254.169.254/latest/meta-data/"
     ]) {
       const res = evaluateToolPolicy(
         { cwd: sandboxA, toolCall: { name: "run_command", args: { CommandLine: badCmd } } },

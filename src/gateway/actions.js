@@ -15,6 +15,9 @@ import {
 } from "./media-store.js";
 
 const MAX_GROUP_STATUS_MEDIA_BYTES = 16 * 1024 * 1024; // 16 MB practical WhatsApp status media cap
+const MAX_MEDIA_UPLOAD_BYTES = 64 * 1024 * 1024; // 64 MB practical WhatsApp media preview cap
+const MAX_DOCUMENT_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB WhatsApp document upload cap
+const MAX_STICKER_INPUT_BYTES = 32 * 1024 * 1024; // 32 MB safety limit before ffmpeg transcode
 
 /**
  * Pure RBAC evaluator comparing sender & bot identities against WhatsApp groupMetadata.
@@ -393,6 +396,10 @@ export function createGatewayActions({
           : path.resolve(config.rootDir, filePath);
         if (!fs.existsSync(fullPath)) throw new Error(`File not found: ${fullPath}`);
 
+        const stat = fs.statSync(fullPath);
+        if (!stat.isFile()) throw new Error(`Path is not a file: ${fullPath}`);
+        if (stat.size === 0) throw new Error(`File is empty (0 bytes): ${path.basename(fullPath)}`);
+
         const options = {};
         if (quoteMessageId) {
           const quoted = resolveMessageForQuote(quoteMessageId);
@@ -402,6 +409,24 @@ export function createGatewayActions({
         const ext = path.extname(fullPath).toLowerCase();
         const resolvedMime = resolveMimeType(fullPath, explicitMimetype);
         const fileName = explicitFileName || path.basename(fullPath);
+
+        const isMediaPreview =
+          !asDocument &&
+          (ext === ".webp" ||
+            [".jpg", ".jpeg", ".png", ".mp4", ".mov", ".webm", ".mkv", ".mp3", ".ogg", ".opus", ".m4a", ".wav", ".aac", ".flac"].includes(ext) ||
+            resolvedMime.startsWith("image/") ||
+            resolvedMime.startsWith("video/") ||
+            resolvedMime.startsWith("audio/"));
+
+        const maxBytes = isMediaPreview ? MAX_MEDIA_UPLOAD_BYTES : MAX_DOCUMENT_UPLOAD_BYTES;
+        if (stat.size > maxBytes) {
+          const sizeMb = (stat.size / (1024 * 1024)).toFixed(1);
+          const limitMb = Math.round(maxBytes / (1024 * 1024));
+          const hint = isMediaPreview
+            ? "Kompres terlebih dahulu (mis. via ffmpeg) atau kirim dengan asDocument: true jika <= 100 MB."
+            : "Kompres atau pecah file agar ukurannya <= 100 MB.";
+          throw new Error(`File '${fileName}' terlalu besar (${sizeMb} MB, batas ${limitMb} MB). ${hint}`);
+        }
 
         let buffer;
         let mediaPayload;
@@ -477,6 +502,14 @@ export function createGatewayActions({
           ? filePath
           : path.resolve(config.rootDir, filePath);
         if (!fs.existsSync(fullPath)) throw new Error(`File not found: ${fullPath}`);
+
+        const stat = fs.statSync(fullPath);
+        if (!stat.isFile()) throw new Error(`Path is not a file: ${fullPath}`);
+        if (stat.size === 0) throw new Error(`Sticker input file is empty (0 bytes): ${path.basename(fullPath)}`);
+        if (stat.size > MAX_STICKER_INPUT_BYTES) {
+          const sizeMb = (stat.size / (1024 * 1024)).toFixed(1);
+          throw new Error(`Input stiker terlalu besar (${sizeMb} MB, batas 32 MB). Kompres atau potong durasi video terlebih dahulu.`);
+        }
 
         const options = {};
         if (quoteMessageId) {

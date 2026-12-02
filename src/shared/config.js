@@ -38,6 +38,15 @@ function parseIntSafe(val, defaultValue, min = 0) {
   return n;
 }
 
+function parseZeroOrMinIntSafe(val, defaultValue, minPositive = 10000) {
+  if (val === undefined || val === null || val === "") return defaultValue;
+  const n = Number.parseInt(String(val), 10);
+  if (!Number.isFinite(n)) return defaultValue;
+  if (n === 0) return 0;
+  if (n < minPositive) return defaultValue;
+  return n;
+}
+
 export const VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const MODEL_EFFORT_SUFFIX_RE = /^(.*)-(low|medium|high|xhigh|max)$/i;
 
@@ -105,6 +114,59 @@ export function formatModelLabel(model, effort = null) {
   return normalized.effort ? `${normalized.model} (effort: ${normalized.effort})` : normalized.model;
 }
 
+/**
+ * Parses a human-friendly duration string (for `!ttl` command) into milliseconds.
+ * - `0`, `off`, `none`, `disable`, `unlimited`, `inf` -> 0 (disabled / pure LRU)
+ * - `<n>s`, `<n>m`, `<n>h`, `<n>d` -> corresponding ms
+ * - bare positive number `<n>` -> treated as minutes (e.g. `15` -> 15 minutes)
+ * Returns `null` if invalid.
+ */
+export function parseDurationMs(raw, { minPositiveMs = 10000, maxMs = 30 * 24 * 60 * 60 * 1000 } = {}) {
+  if (raw === undefined || raw === null) return null;
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return null;
+  if (["0", "off", "none", "disable", "disabled", "unlimited", "inf", "infinite", "mati"].includes(s)) {
+    return 0;
+  }
+  const m = s.match(/^(\d+(?:\.\d+)?)\s*(ms|s|sec|detik|m|min|menit|h|hr|jam|d|hari)?$/);
+  if (!m) return null;
+  const val = Number.parseFloat(m[1]);
+  if (!Number.isFinite(val) || val < 0) return null;
+  if (val === 0) return 0;
+
+  const unit = m[2] || "m"; // bare number defaults to minutes for WhatsApp ergonomics
+  let mult = 60000;
+  if (unit === "ms") mult = 1;
+  else if (["s", "sec", "detik"].includes(unit)) mult = 1000;
+  else if (["m", "min", "menit"].includes(unit)) mult = 60000;
+  else if (["h", "hr", "jam"].includes(unit)) mult = 3600000;
+  else if (["d", "hari"].includes(unit)) mult = 86400000;
+
+  const ms = Math.round(val * mult);
+  if (ms < minPositiveMs || ms > maxMs) return null;
+  return ms;
+}
+
+export function formatDurationLabel(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return "off (LRU)";
+  if (n % 86400000 === 0) return `${n / 86400000} hari`;
+  if (n % 3600000 === 0) return `${n / 3600000} jam`;
+  if (n % 60000 === 0) return `${n / 60000} menit`;
+  if (n >= 60000) {
+    const mins = Math.floor(n / 60000);
+    const secs = Math.round((n % 60000) / 1000);
+    return secs > 0 ? `${mins}m ${secs}d` : `${mins} menit`;
+  }
+  return `${Math.round(n / 1000)} detik`;
+}
+
+const ZeroOrMinMs = (min) =>
+  z
+    .number()
+    .int()
+    .refine((v) => v === 0 || v >= min, { message: `Must be 0 (disabled) or >= ${min}` });
+
 const ConfigSchema = z.object({
   botMode: z.enum(["auto", "self", "dedicated"]),
   ownerJids: z.array(z.string()),
@@ -122,10 +184,11 @@ const ConfigSchema = z.object({
   agyBin: z.string().min(1),
   defaultModel: z.string().min(1),
   defaultEffort: z.enum(["low", "medium", "high", "xhigh", "max"]).nullable(),
-  sessionTtlMs: z.number().int().min(10000),
+  sessionTtlMs: ZeroOrMinMs(10000),
   expiredRetentionMs: z.number().int().min(60000),
-  turnTimeoutMs: z.number().int().min(10000),
-  sandboxedTurnTimeoutMs: z.number().int().min(10000),
+  turnTimeoutMs: ZeroOrMinMs(10000),
+  sandboxedTurnTimeoutMs: ZeroOrMinMs(10000),
+  turnInactivityTimeoutMs: ZeroOrMinMs(10000),
   maxActiveSessions: z.number().int().min(1).max(20),
   maxSessionQueueSize: z.number().int().min(1).max(20),
   prewarmSandboxed: z.boolean(),
@@ -229,14 +292,15 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
     defaultModel,
     defaultEffort,
 
-    sessionTtlMs: parseIntSafe(env.SESSION_TTL_MS || env.IDLE_PURGE_MS, 600000, 10000),
+    sessionTtlMs: parseZeroOrMinIntSafe(env.SESSION_TTL_MS || env.IDLE_PURGE_MS, 600000, 10000),
     expiredRetentionMs: parseIntSafe(env.EXPIRED_RETENTION_MS, 24 * 60 * 60 * 1000, 60000),
-    turnTimeoutMs: parseIntSafe(env.TURN_TIMEOUT_MS || env.WORKER_TIMEOUT_MS, 300000, 10000),
-    sandboxedTurnTimeoutMs: parseIntSafe(
+    turnTimeoutMs: parseZeroOrMinIntSafe(env.TURN_TIMEOUT_MS || env.WORKER_TIMEOUT_MS, 1800000, 10000),
+    sandboxedTurnTimeoutMs: parseZeroOrMinIntSafe(
       env.SANDBOXED_TURN_TIMEOUT_MS || env.NON_OWNER_WORKER_TIMEOUT_MS,
-      180000,
+      900000,
       10000
     ),
+    turnInactivityTimeoutMs: parseZeroOrMinIntSafe(env.TURN_INACTIVITY_TIMEOUT_MS, 300000, 10000),
     maxActiveSessions: parseIntSafe(env.MAX_ACTIVE_SESSIONS, 5, 1),
     maxSessionQueueSize: parseIntSafe(env.MAX_SESSION_QUEUE_SIZE, 3, 1),
     prewarmSandboxed: parseBool(env.PREWARM_SANDBOXED, true),
@@ -260,7 +324,7 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
     sandboxReadonlyPaths: parseList(env.SANDBOX_READONLY_PATHS, []).map((p) =>
       path.isAbsolute(p) ? p : path.resolve(rootDir, p)
     ),
-    sandboxUseOsSandbox: parseBool(env.SANDBOX_USE_OS_SANDBOX, true),
+    sandboxUseOsSandbox: parseBool(env.SANDBOX_USE_OS_SANDBOX, false),
 
     defaultGroupStatusPolicy: ["members", "admins", "disabled"].includes(
       (env.DEFAULT_GROUP_STATUS_POLICY || "members").trim().toLowerCase()

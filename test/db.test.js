@@ -159,3 +159,46 @@ test("SQLite auth store read/write, legacy import, and overwrite wipe", async ()
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("BotDatabase prunes old raw payloads while preserving FTS5 text, and unifies DM LID/PN recall", () => {
+  const db = new BotDatabase(":memory:");
+  const now = Date.now();
+  const twentyDaysAgo = now - 20 * 24 * 60 * 60 * 1000;
+
+  db.upsertLidPair("777888999@lid", "628777888999@s.whatsapp.net");
+  db.insertMessage({
+    id: "old_lid_1",
+    chatJid: "777888999@lid",
+    senderName: "Kazu",
+    text: "Jadwal latihan push up malam",
+    rawKey: { id: "old_lid_1" },
+    rawMsg: { conversation: "Jadwal latihan push up malam" },
+    timestamp: twentyDaysAgo
+  });
+  db.insertMessage({
+    id: "new_pn_2",
+    chatJid: "628777888999@s.whatsapp.net",
+    senderName: "Kazu",
+    text: "Besok lanjut pull up ya",
+    rawKey: { id: "new_pn_2" },
+    rawMsg: { conversation: "Besok lanjut pull up ya" },
+    timestamp: now
+  });
+
+  // Prune raw payloads older than 14 days
+  const pruned = db.pruneOldRawPayloads(14 * 24 * 60 * 60 * 1000);
+  assert.equal(pruned, 1);
+  assert.equal(db.getMessageById("old_lid_1").rawMsg ?? null, null);
+  assert.ok(db.getMessageById("new_pn_2").rawMsg);
+
+  // Unified DM recall using PN fetches BOTH the LID and PN messages!
+  const ctx = db.getChatContext({ chatJid: "628777888999@s.whatsapp.net", limit: 10 });
+  assert.deepEqual(ctx.map((m) => m.id), ["old_lid_1", "new_pn_2"]);
+
+  // Unified FTS5 search still finds pruned old message text across LID/PN!
+  const hits = db.searchMessages({ chatJid: "628777888999@s.whatsapp.net", query: "push up" });
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].id, "old_lid_1");
+
+  db.close();
+});

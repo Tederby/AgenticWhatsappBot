@@ -191,6 +191,14 @@ export class WarmAgyProcess {
       sandboxReadonlyPaths: this.sandboxReadonlyPaths
     });
 
+    let sandboxTmpDir = null;
+    if (this.sandbox && this.cwd) {
+      sandboxTmpDir = path.join(path.resolve(this.cwd), "tmp");
+      if (!fs.existsSync(sandboxTmpDir)) {
+        fs.mkdirSync(sandboxTmpDir, { recursive: true });
+      }
+    }
+
     const env = {
       ...process.env,
       INTERNAL_BRIDGE_PORT: String(this.bridgePort),
@@ -200,7 +208,8 @@ export class WarmAgyProcess {
       AGY_SANDBOX_DIR: this.sandbox && this.cwd ? path.resolve(this.cwd) : "",
       AGY_BOT_ROOT: this.botRoot ? path.resolve(this.botRoot) : "",
       AGY_RO_MODE: this.sandboxRoMode || "broad",
-      AGY_RO_PATHS: this.sandboxReadonlyPaths.join(",")
+      AGY_RO_PATHS: this.sandboxReadonlyPaths.join(","),
+      ...(sandboxTmpDir ? { TMPDIR: sandboxTmpDir, TEMP: sandboxTmpDir, TMP: sandboxTmpDir } : {})
     };
 
     this._readyPromise = new Promise((resolve, reject) => {
@@ -284,6 +293,7 @@ export class WarmAgyProcess {
 
     if (parsed.event === "step_update" && parsed.step_update) {
       const su = parsed.step_update;
+      this._resetInactivityTimer(turn);
       if (su.conversation_id) this.conversationId = su.conversation_id;
       if (typeof su.text_delta === "string" && su.step_type === "agent_response") {
         turn.accumulatedText += su.text_delta;
@@ -302,7 +312,8 @@ export class WarmAgyProcess {
     if (parsed.event === "result" && parsed.result) {
       const res = parsed.result;
       if (res.conversation_id) this.conversationId = res.conversation_id;
-      const ok = String(res.status || "").toUpperCase() === "SUCCESS";
+      const ok =
+        String(res.status || "").toUpperCase() === "SUCCESS" && !turn.timedOut && !turn.aborted;
       const responseText =
         typeof res.response === "string" && res.response.length > 0
           ? res.response
@@ -314,8 +325,9 @@ export class WarmAgyProcess {
         stdout: responseText,
         stderr: res.error || this._stderrBuffer,
         conversationId: this.conversationId,
-        aborted: false,
-        timedOut: false,
+        aborted: Boolean(turn.aborted),
+        timedOut: Boolean(turn.timedOut),
+        timeoutReason: turn.timeoutReason || null,
         metrics: {
           waitReadyMs: turn.readyAt - turn.startedAt,
           firstEventMs: turn.firstEventAt ? turn.firstEventAt - turn.sentAt : null,
@@ -327,6 +339,18 @@ export class WarmAgyProcess {
     }
   }
 
+  _resetInactivityTimer(turn) {
+    if (!turn || !turn.inactivityTimeoutMs || turn.inactivityTimeoutMs <= 0) return;
+    if (turn.inactivityTimer) clearTimeout(turn.inactivityTimer);
+    turn.inactivityTimer = setTimeout(() => {
+      if (this._activeTurn !== turn) return;
+      turn.timedOut = true;
+      turn.timeoutReason = "inactivity";
+      this.dispose();
+    }, turn.inactivityTimeoutMs);
+    if (turn.inactivityTimer.unref) turn.inactivityTimer.unref();
+  }
+
   _finishTurn(result) {
     const turn = this._activeTurn;
     if (!turn) return;
@@ -335,6 +359,7 @@ export class WarmAgyProcess {
     this.lastUsedAt = Date.now();
     if (result.ok) this.turnsCompleted++;
     if (turn.timeoutTimer) clearTimeout(turn.timeoutTimer);
+    if (turn.inactivityTimer) clearTimeout(turn.inactivityTimer);
     if (turn.abortListener && turn.signal) {
       turn.signal.removeEventListener("abort", turn.abortListener);
     }
@@ -357,7 +382,8 @@ export class WarmAgyProcess {
         stderr: reason,
         conversationId: this.conversationId,
         aborted: this._activeTurn.aborted,
-        timedOut: this._activeTurn.timedOut
+        timedOut: this._activeTurn.timedOut,
+        timeoutReason: this._activeTurn.timeoutReason || null
       });
     }
   }
@@ -368,7 +394,10 @@ export class WarmAgyProcess {
     return this._readyPromise;
   }
 
-  async sendTurn(prompt, { timeoutMs = 180000, signal = null, onProgress = null } = {}) {
+  async sendTurn(
+    prompt,
+    { timeoutMs = 900000, inactivityTimeoutMs = 300000, signal = null, onProgress = null } = {}
+  ) {
     if (this.closed) throw new Error("Warm agy process is closed");
     if (this.busy) throw new Error("Warm agy process is already busy");
 
@@ -391,7 +420,8 @@ export class WarmAgyProcess {
         stderr: "Aborted before start",
         conversationId: this.conversationId,
         aborted: true,
-        timedOut: false
+        timedOut: false,
+        timeoutReason: null
       };
     }
 
@@ -409,8 +439,11 @@ export class WarmAgyProcess {
         signal,
         abortListener: null,
         timeoutTimer: null,
+        inactivityTimer: null,
+        inactivityTimeoutMs: Number(inactivityTimeoutMs) || 0,
         aborted: false,
         timedOut: false,
+        timeoutReason: null,
         resolve
       };
       this._activeTurn = turn;
@@ -425,11 +458,15 @@ export class WarmAgyProcess {
 
       if (timeoutMs > 0) {
         turn.timeoutTimer = setTimeout(() => {
+          if (this._activeTurn !== turn) return;
           turn.timedOut = true;
+          turn.timeoutReason = "hard_cap";
           this.dispose();
         }, timeoutMs);
         if (turn.timeoutTimer.unref) turn.timeoutTimer.unref();
       }
+
+      this._resetInactivityTimer(turn);
 
       try {
         this.child.stdin.write(formatStreamInputUserMessage(prompt));

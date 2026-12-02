@@ -357,6 +357,35 @@ export class BotDatabase {
   }
 
   /**
+   * Prunes heavy Baileys raw protobuf payloads (`raw_msg_json`, `raw_key_json`) on messages
+   * older than `retentionMs` (default 14 days) while preserving 100% of text, metadata, and FTS5 index.
+   */
+  pruneOldRawPayloads(retentionMs = 14 * 24 * 60 * 60 * 1000) {
+    const cutoff = Date.now() - Math.max(60000, Number(retentionMs) || 14 * 24 * 60 * 60 * 1000);
+    const res = this.db
+      .prepare(
+        `UPDATE messages
+         SET raw_msg_json = NULL, raw_key_json = NULL
+         WHERE timestamp < ? AND (raw_msg_json IS NOT NULL OR raw_key_json IS NOT NULL)`
+      )
+      .run(cutoff);
+    return Number(res.changes || 0);
+  }
+
+  _buildChatJidClause(chatJid, column = "chat_jid") {
+    const eq = this.resolveEquivalentChatJids(chatJid);
+    // Preserve original casing + lowercase equivalent JIDs so index lookups match exact stored rows
+    const list = Array.from(new Set([String(chatJid), ...eq].filter(Boolean)));
+    if (list.length <= 1) {
+      return { sql: `${column} = ?`, params: [String(chatJid)] };
+    }
+    return {
+      sql: `${column} IN (${list.map(() => "?").join(",")})`,
+      params: list
+    };
+  }
+
+  /**
    * Pull-based context recall (like git log):
    * - If aroundMessageId is provided: fetches `before` messages before + anchor + `after` messages after.
    * - Else if beforeMessageId is provided: fetches `limit` messages strictly older than beforeMessageId.
@@ -374,31 +403,32 @@ export class BotDatabase {
     const safeLimit = Math.max(1, Math.min(Number(limit) || 10, 50));
     const safeBefore = Math.max(0, Math.min(Number(before) || 5, 30));
     const safeAfter = Math.max(0, Math.min(Number(after) || 2, 20));
+    const chatClause = this._buildChatJidClause(chatJid, "chat_jid");
 
     if (aroundMessageId) {
       const anchor = this.db
-        .prepare(`SELECT * FROM messages WHERE id = ? AND chat_jid = ? LIMIT 1`)
-        .get(String(aroundMessageId), String(chatJid));
+        .prepare(`SELECT * FROM messages WHERE id = ? AND ${chatClause.sql} LIMIT 1`)
+        .get(String(aroundMessageId), ...chatClause.params);
 
       if (anchor) {
         const beforeRows = this.db
           .prepare(
             `SELECT * FROM messages
-             WHERE chat_jid = ? AND (timestamp < ? OR (timestamp = ? AND rowid < ?))
+             WHERE ${chatClause.sql} AND (timestamp < ? OR (timestamp = ? AND rowid < ?))
              ORDER BY timestamp DESC, rowid DESC
              LIMIT ?`
           )
-          .all(String(chatJid), anchor.timestamp, anchor.timestamp, anchor.rowid, safeBefore)
+          .all(...chatClause.params, anchor.timestamp, anchor.timestamp, anchor.rowid, safeBefore)
           .reverse();
 
         const afterRows = this.db
           .prepare(
             `SELECT * FROM messages
-             WHERE chat_jid = ? AND (timestamp > ? OR (timestamp = ? AND rowid > ?))
+             WHERE ${chatClause.sql} AND (timestamp > ? OR (timestamp = ? AND rowid > ?))
              ORDER BY timestamp ASC, rowid ASC
              LIMIT ?`
           )
-          .all(String(chatJid), anchor.timestamp, anchor.timestamp, anchor.rowid, safeAfter);
+          .all(...chatClause.params, anchor.timestamp, anchor.timestamp, anchor.rowid, safeAfter);
 
         return [...beforeRows, anchor, ...afterRows].map((r) => this._formatMessageRow(r, false));
       }
@@ -406,18 +436,18 @@ export class BotDatabase {
 
     if (beforeMessageId) {
       const anchor = this.db
-        .prepare(`SELECT timestamp, rowid FROM messages WHERE id = ? AND chat_jid = ? LIMIT 1`)
-        .get(String(beforeMessageId), String(chatJid));
+        .prepare(`SELECT timestamp, rowid FROM messages WHERE id = ? AND ${chatClause.sql} LIMIT 1`)
+        .get(String(beforeMessageId), ...chatClause.params);
 
       if (anchor) {
         const rows = this.db
           .prepare(
             `SELECT * FROM messages
-             WHERE chat_jid = ? AND (timestamp < ? OR (timestamp = ? AND rowid < ?))
+             WHERE ${chatClause.sql} AND (timestamp < ? OR (timestamp = ? AND rowid < ?))
              ORDER BY timestamp DESC, rowid DESC
              LIMIT ?`
           )
-          .all(String(chatJid), anchor.timestamp, anchor.timestamp, anchor.rowid, safeLimit)
+          .all(...chatClause.params, anchor.timestamp, anchor.timestamp, anchor.rowid, safeLimit)
           .reverse();
         return rows.map((r) => this._formatMessageRow(r, false));
       }
@@ -426,11 +456,11 @@ export class BotDatabase {
     const rows = this.db
       .prepare(
         `SELECT * FROM messages
-         WHERE chat_jid = ?
+         WHERE ${chatClause.sql}
          ORDER BY timestamp DESC, rowid DESC
          LIMIT ?`
       )
-      .all(String(chatJid), safeLimit)
+      .all(...chatClause.params, safeLimit)
       .reverse();
 
     return rows.map((r) => this._formatMessageRow(r, false));
@@ -454,8 +484,9 @@ export class BotDatabase {
     const params = [];
 
     if (chatJid) {
-      conditions.push("m.chat_jid = ?");
-      params.push(String(chatJid));
+      const chatClause = this._buildChatJidClause(chatJid, "m.chat_jid");
+      conditions.push(chatClause.sql);
+      params.push(...chatClause.params);
     }
     if (sender) {
       conditions.push("(LOWER(COALESCE(m.sender_name, '')) LIKE ? OR LOWER(COALESCE(m.sender_jid, '')) LIKE ?)");
@@ -580,6 +611,28 @@ export class BotDatabase {
 
   getAllLidPairs() {
     return this.db.prepare(`SELECT lid, pn FROM lid_map`).all();
+  }
+
+  /**
+   * Returns a lowercase Set of all equivalent chat JIDs for a given JID
+   * using the persisted LID <-> PN table (prevents DM scope false positives).
+   */
+  resolveEquivalentChatJids(chatJid) {
+    const set = new Set();
+    if (!chatJid) return set;
+    const norm = String(chatJid).trim().toLowerCase();
+    if (!norm) return set;
+    set.add(norm);
+    try {
+      const rows = this.db
+        .prepare(`SELECT lid, pn FROM lid_map WHERE lower(lid) = ? OR lower(pn) = ?`)
+        .all(norm, norm);
+      for (const r of rows) {
+        if (r.lid) set.add(String(r.lid).trim().toLowerCase());
+        if (r.pn) set.add(String(r.pn).trim().toLowerCase());
+      }
+    } catch {}
+    return set;
   }
 
   // ---------------------------------------------------------------------------
@@ -1418,6 +1471,11 @@ export class BotDatabase {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
       )
       .run(String(key), String(value), Date.now());
+  }
+
+  deleteSystemSetting(key) {
+    const res = this.db.prepare(`DELETE FROM system_settings WHERE key = ?`).run(String(key));
+    return Number(res.changes || 0) > 0;
   }
 
   // ---------------------------------------------------------------------------

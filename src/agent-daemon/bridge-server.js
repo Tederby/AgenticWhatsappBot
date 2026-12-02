@@ -9,6 +9,7 @@ import {
   validateMemoryContent
 } from "./memory-engine.js";
 import { MessageScheduler } from "./scheduler.js";
+import { isDeniedPath, resolveRealPathSafe } from "./sandbox-guard-hook.js";
 
 /**
  * Checks that `targetPath` strictly resides inside one of the allowed base directories
@@ -126,17 +127,66 @@ export class BridgeServer {
     return null;
   }
 
+  _isSameChat(ctx, rowChatJid, rowChatAlt = null) {
+    if (ctx.isElevated) return true;
+    const ctxChat = String(ctx.chatJid || "").trim().toLowerCase();
+    if (!ctxChat) return false;
+    const candidates = [rowChatJid, rowChatAlt]
+      .map((v) => String(v || "").trim().toLowerCase())
+      .filter(Boolean);
+    if (candidates.length === 0) return false;
+    if (candidates.includes(ctxChat)) return true;
+
+    const eqSet = this.db?.resolveEquivalentChatJids?.(ctxChat);
+    if (eqSet && eqSet.size > 0) {
+      return candidates.some((c) => eqSet.has(c));
+    }
+    return false;
+  }
+
   _resolveAllowedMediaPath(ctx, filePath) {
     const allowedBases = ctx.isElevated
       ? [this.config.sandboxDir, this.config.tempMediaDir]
       : [ctx.sandboxDir, this.config.tempMediaDir];
 
     const baseRoot = ctx.isElevated ? this.config.rootDir : ctx.sandboxDir || this.config.sandboxDir;
-    const candidate = isPathInsideAny(filePath, allowedBases, baseRoot);
-    if (candidate) return candidate;
+    const candidate =
+      isPathInsideAny(filePath, allowedBases, baseRoot) ||
+      isPathInsideAny(filePath, allowedBases, this.config.rootDir);
+    if (!candidate) return null;
 
-    // Also allow relative paths rooted at repo root (e.g. "temp/media/..." or "sandbox/sessions/...")
-    return isPathInsideAny(filePath, allowedBases, this.config.rootDir);
+    // Resolve symlinks and verify realpath still resides strictly within allowed bases & not denied
+    const real = resolveRealPathSafe(candidate, baseRoot);
+    if (!real) return null;
+    const realAllowedBases = allowedBases
+      .filter(Boolean)
+      .map((b) => resolveRealPathSafe(b, this.config.rootDir) || path.resolve(b));
+    const safeReal = isPathInsideAny(real, realAllowedBases, baseRoot);
+    if (!safeReal) return null;
+
+    if (!ctx.isElevated) {
+      const isTempMedia = Boolean(
+        isPathInsideAny(
+          safeReal,
+          [resolveRealPathSafe(this.config.tempMediaDir, this.config.rootDir) || this.config.tempMediaDir],
+          this.config.rootDir
+        )
+      );
+      if (!isTempMedia) {
+        const denied = isDeniedPath(safeReal, {
+          botRoot: this.config.rootDir,
+          sandboxDir: ctx.sandboxDir
+        });
+        if (denied) return null;
+      }
+    }
+
+    return safeReal;
+  }
+
+  _mediaBoundaryError(ctx, label = "Media", filePath = "") {
+    const hintDir = ctx.isElevated ? this.config.sandboxDir : ctx.sandboxDir || this.config.sandboxDir;
+    return `Security Violation: ${label} path '${filePath}' berada di luar batas sandbox sesi. Simpan atau salin file ke '${hintDir}' lalu panggil ulang tool ini.`;
   }
 
   _readJsonBody(req) {
@@ -243,20 +293,24 @@ export class BridgeServer {
         const safePath = this._resolveAllowedMediaPath(ctx, filePath);
         if (!safePath) {
           return this._json(res, 403, {
-            error: "Security Violation: Media path is outside allowed sandbox/ or temp/media/ boundary."
+            error: this._mediaBoundaryError(ctx, "Media", filePath)
           });
         }
 
-        const result = await this.gatewayCall("send_media", {
-          to,
-          filePath: safePath,
-          caption,
-          mimetype,
-          fileName,
-          asDocument,
-          ptt,
-          quoteMessageId
-        });
+        const result = await this.gatewayCall(
+          "send_media",
+          {
+            to,
+            filePath: safePath,
+            caption,
+            mimetype,
+            fileName,
+            asDocument,
+            ptt,
+            quoteMessageId
+          },
+          55000
+        );
         if (result?.messageId) {
           if (ctx.activeFeedback) {
             ctx.activeFeedback.recordOutbound(result.messageId, { kind: "media", text: caption || null });
@@ -276,18 +330,22 @@ export class BridgeServer {
         const safePath = this._resolveAllowedMediaPath(ctx, filePath);
         if (!safePath) {
           return this._json(res, 403, {
-            error: "Security Violation: Sticker path is outside allowed sandbox/ or temp/media/ boundary."
+            error: this._mediaBoundaryError(ctx, "Sticker", filePath)
           });
         }
 
-        const result = await this.gatewayCall("send_sticker", {
-          to,
-          filePath: safePath,
-          quoteMessageId,
-          packName,
-          author,
-          emojis
-        });
+        const result = await this.gatewayCall(
+          "send_sticker",
+          {
+            to,
+            filePath: safePath,
+            quoteMessageId,
+            packName,
+            author,
+            emojis
+          },
+          55000
+        );
         if (result?.messageId) {
           if (ctx.activeFeedback) {
             ctx.activeFeedback.recordOutbound(result.messageId, { kind: "sticker" });
@@ -412,14 +470,14 @@ export class BridgeServer {
         // Enforce chat scope for sandboxed sessions before triggering gateway download
         if (!ctx.isElevated) {
           const msgRow = this.db.getMessageById(messageId);
-          if (msgRow && msgRow.chatJid.toLowerCase() !== String(ctx.chatJid).toLowerCase()) {
+          if (msgRow && !this._isSameChat(ctx, msgRow.chatJid, msgRow.chatAlt)) {
             return this._json(res, 403, {
               error: "Security Violation: Cannot download media from another chat in sandboxed mode."
             });
           }
         }
 
-        const result = await this.gatewayCall("download_media", { messageId });
+        const result = await this.gatewayCall("download_media", { messageId }, 55000);
         if (result?.ok && result.data && ctx.sandboxDir) {
           const srcAbs = result.data.absolutePath
             ? result.data.absolutePath
@@ -554,7 +612,7 @@ export class BridgeServer {
 
         if (!ctx.isElevated) {
           const msgRow = this.db.getMessageById(messageId);
-          if (msgRow && msgRow.chatJid.toLowerCase() !== String(ctx.chatJid).toLowerCase()) {
+          if (msgRow && !this._isSameChat(ctx, msgRow.chatJid, msgRow.chatAlt)) {
             return this._json(res, 403, {
               error: "Security Violation: Cannot forward messages from another chat in sandboxed mode."
             });
@@ -691,20 +749,24 @@ export class BridgeServer {
           safePath = this._resolveAllowedMediaPath(ctx, filePath);
           if (!safePath) {
             return this._json(res, 403, {
-              error: "Security Violation: Group status media path is outside allowed sandbox/ or temp/media/ boundary."
+              error: this._mediaBoundaryError(ctx, "Group status media", filePath)
             });
           }
         }
 
-        const result = await this.gatewayCall("send_group_status", {
-          to,
-          text,
-          filePath: safePath,
-          mimetype,
-          backgroundColor,
-          font,
-          mentions
-        });
+        const result = await this.gatewayCall(
+          "send_group_status",
+          {
+            to,
+            text,
+            filePath: safePath,
+            mimetype,
+            backgroundColor,
+            font,
+            mentions
+          },
+          55000
+        );
         if (result?.ok) {
           this.db?.recordGroupStatusPost({
             chatJid: to,

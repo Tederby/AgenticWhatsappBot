@@ -36,7 +36,8 @@ export class TurnFeedbackController {
     sessionId,
     turnId,
     isElevated = false,
-    timeoutMs = 180000
+    timeoutMs = 900000,
+    inactivityTimeoutMs = 300000
   }) {
     this.gatewayCall = gatewayCall;
     this.db = db;
@@ -48,10 +49,12 @@ export class TurnFeedbackController {
     this.turnId = turnId;
     this.isElevated = Boolean(isElevated);
     this.timeoutMs = timeoutMs;
+    this.inactivityTimeoutMs = inactivityTimeoutMs;
 
     this.statusMsgId = null;
     this.lastStatusText = "";
     this.lastStatusEditAt = 0;
+    this.lastPresenceRefreshAt = 0;
     this.pendingLabel = "🧠 *Sedang berpikir...*";
     this.delayTimer = null;
     this.finished = false;
@@ -78,11 +81,12 @@ export class TurnFeedbackController {
       emoji: "⏳"
     });
 
+    this.lastPresenceRefreshAt = Date.now();
     this._safeCall("set_presence", {
       to: this.chatJid,
       presence: "composing",
       turnId: this.turnId,
-      ttlMs: this.timeoutMs + 15000
+      ttlMs: Math.min(Math.max(this.inactivityTimeoutMs || 300000, 60000), 360000)
     });
 
     if (this.config.enableLiveStatusBubble) {
@@ -99,6 +103,18 @@ export class TurnFeedbackController {
   onProgress(progress) {
     if (this.finished || !progress?.label) return;
     this.pendingLabel = progress.label;
+
+    // Keep typing presence alive on long active turns (>2 min) without spamming gateway
+    const now = Date.now();
+    if (now - this.lastPresenceRefreshAt >= 120000) {
+      this.lastPresenceRefreshAt = now;
+      this._safeCall("set_presence", {
+        to: this.chatJid,
+        presence: "composing",
+        turnId: this.turnId,
+        ttlMs: 300000
+      });
+    }
 
     if (!this.config.enableLiveStatusBubble) return;
 
@@ -181,7 +197,14 @@ export class TurnFeedbackController {
     } catch {}
   }
 
-  async finish({ ok = false, stdout = "", aborted = false, timedOut = false, errorMessage = null } = {}) {
+  async finish({
+    ok = false,
+    stdout = "",
+    aborted = false,
+    timedOut = false,
+    timeoutReason = null,
+    errorMessage = null
+  } = {}) {
     if (this.finished) return;
     this.finished = true;
 
@@ -220,9 +243,16 @@ export class TurnFeedbackController {
     }
 
     if (!ok) {
-      const errText = timedOut
-        ? `⏱️ *Timeout:* Permintaan melebihi batas waktu (${Math.round(this.timeoutMs / 1000)} detik). Coba pecah tugas jadi langkah lebih kecil.`
-        : `❌ *Terjadi kendala saat memproses permintaan.*${errorMessage ? `\n_${String(errorMessage).slice(0, 180)}_` : ""}`;
+      let errText;
+      if (timedOut && timeoutReason === "inactivity") {
+        const stallSec = Math.round((this.inactivityTimeoutMs || 300000) / 1000);
+        errText = `⏱️ *Timeout (Tidak Ada Progres):* Agen tidak menunjukkan aktivitas selama ${stallSec} detik. Silakan coba lagi atau pecah tugas jadi lebih ringkas.`;
+      } else if (timedOut) {
+        const capMin = Math.max(1, Math.round((this.timeoutMs || 900000) / 60000));
+        errText = `⏱️ *Timeout:* Tugas melebihi batas waktu maksimum (${capMin} menit). Coba pecah tugas jadi langkah lebih kecil.`;
+      } else {
+        errText = `❌ *Terjadi kendala saat memproses permintaan.*${errorMessage ? `\n_${String(errorMessage).slice(0, 180)}_` : ""}`;
+      }
 
       if (this.statusMsgId && this.mcpMessages.length === 0) {
         await this.gatewayCall("edit_message", {
