@@ -151,9 +151,16 @@ async function handleBuiltinCommand(msg, route) {
       `• \`${p}end\` / \`${p}cancel\` — Menghentikan/menutup sesi aktif milikmu.`
     ];
     if (msg.isOwner) {
+      const adminCmd = config.adminTriggerWords?.[0] || "admin";
+      const sharedList =
+        config.sharedAdminTriggerWords?.length > 0
+          ? config.sharedAdminTriggerWords
+          : ["eai", "eagent", "sadmin", "sudo"];
+      const sharedCmds = sharedList.map((w) => `\`${p}${w}\``).join(" / ");
       lines.push(``);
       lines.push(`*🔧 Perintah Khusus Owner:*`);
-      lines.push(`• \`${p}admin <prompt>\` atau \`${p}agent --elevated <prompt>\` — Sesi elevated di grup (Owner-only 🔒).`);
+      lines.push(`• \`${p}${adminCmd} <prompt>\` atau \`${p}agent --elevated <prompt>\` — Sesi elevated di mana pun, DM/grup (Owner-only 🔒).`);
+      lines.push(`• ${sharedCmds} \`<prompt>\` — Sesi elevated diinisiasi Owner, tapi semua orang bisa reply (🔓).`);
       lines.push(`• \`${p}model [nama|low|medium|high|reset|list]\` — Atur model khusus untuk chat ini.`);
       lines.push(`• \`${p}ttl [off|<durasi>|reset]\` — Atur TTL idle sesi secara live (mis. \`off\`, \`30m\`, \`2h\`).`);
       lines.push(`• \`${p}groupstatus [members|admins|off]\` — Atur siapa yang boleh up Story Grup di chat ini.`);
@@ -211,7 +218,7 @@ async function handleBuiltinCommand(msg, route) {
       lines.push(``);
       lines.push(`*🧵 Sesi Aktif:*`);
       for (const s of sessions) {
-        const badge = s.isElevated ? "🔒" : "📦";
+        const badge = s.isElevated ? (s.ownerOnly ? "🔒" : "🔓") : "📦";
         const stateIcon = s.running ? "⚙️" : "💤";
         lines.push(
           `• ${badge}${stateIcon} \`${s.sessionId}\` — *${s.initiatorName}* (${s.model}, ${s.turnCount} turn, idle ${s.idleSeconds}s)`

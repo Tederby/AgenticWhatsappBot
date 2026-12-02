@@ -7,8 +7,12 @@ import { BotDatabase } from "../src/shared/db.js";
 import { PresenceManager } from "../src/gateway/presence.js";
 import { createGatewayActions, splitLongMessage } from "../src/gateway/actions.js";
 import {
+  ELEVATED_SESSION_FOOTER,
   NORMAL_SESSION_FOOTER,
-  TurnFeedbackController
+  SHARED_ELEVATED_SESSION_FOOTER,
+  TurnFeedbackController,
+  appendSessionFooter,
+  getSessionFooter
 } from "../src/agent-daemon/feedback-controller.js";
 
 test("PresenceManager ref-counts per turnId so parallel turns never kill each other's typing", () => {
@@ -242,4 +246,34 @@ test("createGatewayActions rejects empty (0-byte) files on send_media and send_s
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("Session footers distinguish sandboxed, owner-only elevated (🔒), and shared elevated (🔓)", async () => {
+  assert.equal(getSessionFooter(false, false), NORMAL_SESSION_FOOTER);
+  assert.equal(getSessionFooter(true, true), ELEVATED_SESSION_FOOTER);
+  assert.equal(getSessionFooter(true), ELEVATED_SESSION_FOOTER);
+  assert.equal(getSessionFooter(true, false), SHARED_ELEVATED_SESSION_FOOTER);
+
+  const once = appendSessionFooter("Halo", true, false);
+  assert.ok(once.includes(SHARED_ELEVATED_SESSION_FOOTER));
+  assert.equal(appendSessionFooter(once, true, false), once);
+
+  const sent = [];
+  const fb = new TurnFeedbackController({
+    gatewayCall: async (method, params) => {
+      sent.push({ method, params });
+      return { ok: true, messageId: `m_${sent.length}` };
+    },
+    db: null,
+    config: { enableLiveStatusBubble: false },
+    chatJid: "g1@g.us",
+    triggerMsgId: "u_shared",
+    sessionId: "ses_shared",
+    turnId: "t_shared",
+    isElevated: true,
+    ownerOnly: false
+  });
+  await fb.finish({ ok: true, stdout: "Sesi terbuka siap!" });
+  const reply = sent.find((c) => c.method === "send_message");
+  assert.ok(reply.params.text.includes(SHARED_ELEVATED_SESSION_FOOTER));
 });

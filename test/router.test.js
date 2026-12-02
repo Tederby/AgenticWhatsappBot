@@ -3,12 +3,14 @@ import test from "node:test";
 import { formatDurationLabel, loadConfig, parseDurationMs } from "../src/shared/config.js";
 import { BotDatabase } from "../src/shared/db.js";
 import { parsePrefixedCommand, routeIncomingMessage } from "../src/agent-daemon/router.js";
+import { buildFollowUpPrompt, buildInitialSessionPrompt } from "../src/agent-daemon/prompt-builder.js";
 
 const testConfig = loadConfig({
   BOT_MODE: "auto",
   COMMAND_PREFIXES: "!,.,/",
   AI_TRIGGER_WORDS: "agent,ai",
   ADMIN_TRIGGER_WORDS: "admin",
+  SHARED_ADMIN_TRIGGER_WORDS: "eai,eagent,sadmin,sudo",
   ALLOW_MENTION_TRIGGER: "false",
   ALLOW_OWNER_DM_DIRECT: "false"
 });
@@ -111,11 +113,11 @@ test("Built-in commands (!model, !mute, !unmute) work before AI triggers & insid
   db.close();
 });
 
-test("Group sessions default to sandboxed; !admin & --elevated lock session to owner_only", () => {
+test("Both DM and Group sessions default to sandboxed; !admin locks owner_only and !eai starts shared elevated session", () => {
   const db = new BotDatabase(":memory:");
   const groupJid = "g2@g.us";
 
-  // Owner normal !agent in group -> sandboxed (so other members can collaborate via reply)
+  // Owner normal !agent in group -> sandboxed
   const rGroup = routeIncomingMessage(
     { id: "m1", chatJid: groupJid, senderJid: "owner@s.whatsapp.net", isGroup: true, isOwner: true, text: "!agent jelaskan docker" },
     { config: testConfig, db }
@@ -124,14 +126,23 @@ test("Group sessions default to sandboxed; !admin & --elevated lock session to o
   assert.equal(rGroup.isElevated, false);
   assert.equal(rGroup.ownerOnly, false);
 
-  // Owner DM -> elevated by default
+  // Owner normal !agent in DM -> ALSO sandboxed (no automatic DM elevation)
   const rDm = routeIncomingMessage(
     { id: "m2", chatJid: "owner@s.whatsapp.net", senderJid: "owner@s.whatsapp.net", isGroup: false, isOwner: true, text: "!agent cek disk" },
     { config: testConfig, db }
   );
   assert.equal(rDm.action, "start_session");
-  assert.equal(rDm.isElevated, true);
-  assert.equal(rDm.ownerOnly, true);
+  assert.equal(rDm.isElevated, false);
+  assert.equal(rDm.ownerOnly, false);
+
+  // Owner !admin in DM -> elevated + owner_only
+  const rAdminDm = routeIncomingMessage(
+    { id: "m2b", chatJid: "owner@s.whatsapp.net", senderJid: "owner@s.whatsapp.net", isGroup: false, isOwner: true, text: "!admin cek disk" },
+    { config: testConfig, db }
+  );
+  assert.equal(rAdminDm.action, "start_session");
+  assert.equal(rAdminDm.isElevated, true);
+  assert.equal(rAdminDm.ownerOnly, true);
 
   // Owner !admin in group -> elevated + owner_only
   const rAdmin = routeIncomingMessage(
@@ -148,6 +159,62 @@ test("Group sessions default to sandboxed; !admin & --elevated lock session to o
     { config: testConfig, db }
   );
   assert.equal(rAdminDenied.action, "reject_owner_only");
+
+  // Owner !eai / .eagent / /sadmin / !sudo -> elevated, ownerOnly=false (everyone can reply)
+  for (const [cmdText, isGroup] of [
+    ["!eai bantu diskusi deploy", true],
+    [".eagent cek project", false],
+    ["/sadmin cek repo", true],
+    ["!sudo bantu debug bareng", true]
+  ]) {
+    const rShared = routeIncomingMessage(
+      {
+        id: `m_shared_${cmdText}`,
+        chatJid: isGroup ? groupJid : "friend@s.whatsapp.net",
+        senderJid: "owner@s.whatsapp.net",
+        isGroup,
+        isOwner: true,
+        text: cmdText
+      },
+      { config: testConfig, db }
+    );
+    assert.equal(rShared.action, "start_session", `Expected start_session for ${cmdText}`);
+    assert.equal(rShared.triggerType, "shared_admin_prefix");
+    assert.equal(rShared.isElevated, true);
+    assert.equal(rShared.ownerOnly, false);
+  }
+
+  // Non-owner attempting any shared elevated alias -> rejected (initiation is strictly owner-only)
+  for (const deniedCmd of ["!eai coba", ".eagent coba", "/sadmin coba", "!sudo coba"]) {
+    const rSharedDenied = routeIncomingMessage(
+      { id: `m_denied_${deniedCmd}`, chatJid: groupJid, senderJid: "user@s.whatsapp.net", isGroup: true, isOwner: false, text: deniedCmd },
+      { config: testConfig, db }
+    );
+    assert.equal(rSharedDenied.action, "reject_owner_only", `Expected reject_owner_only for ${deniedCmd}`);
+    assert.equal(rSharedDenied.reason, "shared_admin_trigger_non_owner");
+  }
+
+  // Even optional allowOwnerDmDirect / allowMentionTrigger in DM must NOT auto-elevate
+  const dmDirectCfg = loadConfig({
+    BOT_MODE: "dedicated",
+    ALLOW_OWNER_DM_DIRECT: "true",
+    ALLOW_MENTION_TRIGGER: "true"
+  });
+  const rDirectDm = routeIncomingMessage(
+    {
+      id: "m7",
+      chatJid: "owner@s.whatsapp.net",
+      senderJid: "owner@s.whatsapp.net",
+      isGroup: false,
+      isOwner: true,
+      effectiveBotMode: "dedicated",
+      text: "halo langsung"
+    },
+    { config: dmDirectCfg, db }
+  );
+  assert.equal(rDirectDm.action, "start_session");
+  assert.equal(rDirectDm.isElevated, false);
+  assert.equal(rDirectDm.ownerOnly, false);
 
   db.close();
 });
@@ -205,6 +272,34 @@ test("Reply-to-AI continues active session, blocks non-owner on elevated, and fi
     { config: testConfig, db }
   );
   assert.equal(blockedReply.action, "reject_owner_only");
+
+  // 2b. Active shared elevated session (!eai) -> non-owner reply IS allowed!
+  db.createSession({
+    sessionId: "ses_elev_shared",
+    chatJid: groupJid,
+    initiatorJid: "owner@s.whatsapp.net",
+    isOwnerInitiator: true,
+    isElevated: true,
+    ownerOnly: false
+  });
+  db.bindBotMessageToSession("bot_msg_shared_elev", "ses_elev_shared", groupJid);
+
+  const sharedReply = routeIncomingMessage(
+    {
+      id: "reply_2b",
+      chatJid: groupJid,
+      senderJid: "userB@s.whatsapp.net",
+      isGroup: true,
+      isOwner: false,
+      text: "Ikut lanjutin diskusi dong",
+      quoted: { id: "bot_msg_shared_elev", text: "Hasil shared elevated" }
+    },
+    { config: testConfig, db }
+  );
+  assert.equal(sharedReply.action, "continue_session");
+  assert.equal(sharedReply.session.sessionId, "ses_elev_shared");
+  assert.equal(sharedReply.session.isElevated, true);
+  assert.equal(sharedReply.session.ownerOnly, false);
 
   // 3. Expire ses_collab -> first reply gets expired_once (❌), second & third replies ignored!
   db.markSessionExpiredUnnotified("ses_collab");
@@ -268,4 +363,59 @@ test("!ttl command is owner-only and duration parser handles off/minutes/hours/d
   assert.equal(formatDurationLabel(1800000), "30 menit");
 
   db.close();
+});
+
+test("Shared elevated session prompts enforce strict Owner-Approval Gate on non-owner follow-ups", () => {
+  const sharedSession = {
+    sessionId: "ses_shared_1",
+    isElevated: true,
+    ownerOnly: false,
+    sandboxDir: "/tmp/sb_shared"
+  };
+
+  const initial = buildInitialSessionPrompt({
+    msg: {
+      id: "m1",
+      chatJid: "g@g.us",
+      senderJid: "owner@s.whatsapp.net",
+      senderName: "Owner",
+      isGroup: true,
+      isOwner: true
+    },
+    promptText: "Bantu diskusi arsitektur",
+    session: sharedSession
+  });
+  assert.ok(initial.includes("Elevated Shared"));
+  assert.ok(initial.includes("Owner-Approval Gate"));
+
+  const nonOwnerFollowUp = buildFollowUpPrompt({
+    msg: {
+      id: "m2",
+      chatJid: "g@g.us",
+      senderJid: "user@s.whatsapp.net",
+      senderName: "Budi",
+      isGroup: true,
+      isOwner: false
+    },
+    promptText: "Tolong tambahkan fitur A sekarang",
+    session: sharedSession
+  });
+  assert.ok(nonOwnerFollowUp.includes("[User]"));
+  assert.ok(nonOwnerFollowUp.includes("GUARD ELEVATED SHARED"));
+  assert.ok(nonOwnerFollowUp.includes("DILARANG mendahului Owner"));
+
+  const ownerFollowUp = buildFollowUpPrompt({
+    msg: {
+      id: "m3",
+      chatJid: "g@g.us",
+      senderJid: "owner@s.whatsapp.net",
+      senderName: "Owner",
+      isGroup: true,
+      isOwner: true
+    },
+    promptText: "Oke setuju, lanjutkan fitur A",
+    session: sharedSession
+  });
+  assert.ok(ownerFollowUp.includes("[Owner Bot]"));
+  assert.ok(!ownerFollowUp.includes("GUARD ELEVATED SHARED"));
 });

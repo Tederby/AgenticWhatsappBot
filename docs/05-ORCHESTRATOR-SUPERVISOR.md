@@ -39,7 +39,8 @@
 | :--- | :--- | :--- |
 | **`!help`** | All Users | Role-aware usage summary. |
 | **`!end`** / **`!cancel`** | All Users | Ends the replied session or sender's active session(s) in the current chat immediately. |
-| **`!admin <prompt>`** / **`!agent --elevated <prompt>`** | Owner | Starts an elevated `owner_only` (`🔒`) session inside a group chat. |
+| **`!admin <prompt>`** / **`!agent --elevated <prompt>`** | Owner | Starts an elevated `owner_only` (`🔒`) session anywhere (DM or group). |
+| **`!eai`** / **`!eagent`** / **`!sadmin`** / **`!sudo <prompt>`** | Owner *(all can reply)* | Starts an elevated shared (`🔓`) session anywhere — Owner-only to initiate, open for anyone to reply. |
 | **`!model [name\|low\|medium\|high\|reset\|list]`** | Owner | Views or overrides model & effort **independently per chat** in SQLite `chat_settings`. |
 | **`!mute`** / **`!block`** & **`!unmute`** / **`!unblock`** | Owner | Disables or re-enables bot responses in the current chat (DM or group). Owner commands still work inside muted chats. |
 | **`!blockuser <@tag\|phone>`** / **`!unblockuser`** | Owner | Globally blocks or unblocks a specific user. |

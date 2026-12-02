@@ -284,6 +284,7 @@ export class SessionManager {
       sessionId: runtime.sessionId,
       turnId,
       isElevated: runtime.isElevated,
+      ownerOnly: runtime.ownerOnly,
       timeoutMs,
       inactivityTimeoutMs
     });
@@ -393,6 +394,7 @@ export class SessionManager {
         prompt = buildFollowUpPrompt({
           msg,
           promptText,
+          session: runtime,
           attachedMedia,
           quotedMedia,
           groupRoles,
@@ -582,6 +584,7 @@ export class SessionManager {
         chatJid: s.chatJid,
         initiatorName: s.initiatorName,
         isElevated: s.isElevated,
+        ownerOnly: s.ownerOnly,
         model: s.model,
         effort: s.effort,
         running: s.running,

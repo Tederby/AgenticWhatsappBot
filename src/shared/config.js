@@ -176,6 +176,7 @@ const ConfigSchema = z.object({
   commandPrefixes: z.array(z.string().min(1)).min(1),
   aiTriggerWords: z.array(z.string().min(1)).min(1),
   adminTriggerWords: z.array(z.string().min(1)).min(1),
+  sharedAdminTriggerWords: z.array(z.string().min(1)).min(1),
   allowMentionTrigger: z.boolean(),
   allowOwnerDmDirect: z.boolean(),
 
@@ -273,6 +274,12 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
   const commandPrefixes = parseList(env.COMMAND_PREFIXES, ["!", ".", "/"]);
   const aiTriggerWords = parseLowerList(env.AI_TRIGGER_WORDS, ["agent", "ai"]);
   const adminTriggerWords = parseLowerList(env.ADMIN_TRIGGER_WORDS, ["admin"]);
+  const sharedAdminTriggerWords = parseLowerList(env.SHARED_ADMIN_TRIGGER_WORDS, [
+    "eai",
+    "eagent",
+    "sadmin",
+    "sudo"
+  ]);
 
   const candidate = {
     botMode,
@@ -283,6 +290,7 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
     commandPrefixes,
     aiTriggerWords,
     adminTriggerWords,
+    sharedAdminTriggerWords,
     allowMentionTrigger: parseBool(env.ALLOW_MENTION_TRIGGER, false),
     allowOwnerDmDirect: parseBool(env.ALLOW_OWNER_DM_DIRECT, false),
 

@@ -33,7 +33,7 @@ Dirancang untuk dua tujuan utama:
   - **Recall & Dasar:** `wa_chat_context` & `wa_search_messages` (mencakup pesan user **dan** jawaban bot di FTS5), `wa_check_number`, `wa_send_media`, `wa_get_media`, `wa_session_history`, `wa_group_info`, `wa_send_poll`, `wa_react`, `wa_edit_message`, `wa_delete_message`, `wa_set_presence`, `wa_send_message`, `wa_status`.
 - **Keamanan Multi-User (`PreToolUse` Guard) & Kontrol Akses Live:**
   - **Grup (Broad Read-Only + Sandbox-Write):** Sesi grup dapat membaca file non-rahasia secara read-only, sementara **seluruh penulisan/edit dibatasi 100% di `sandbox/sessions/<sessionId>`** dan seluruh rahasia (`.env`, `data/`, `.ssh`, `.gemini`, sesi grup lain, `temp/media/`) diblokir deterministik via `.agents/hooks.json` (`PreToolUse` hook).
-  - **Elevated Owner-Only:** Otomatis di DM Owner, atau eksplisit di grup via `!admin <prompt>` / `!agent --elevated <prompt>` (terkunci `owner_only` `🔒` agar Non-Owner tidak bisa reply masuk ke sesi elevated).
+  - **Elevated (Eksplisit di Mana Pun — DM & Grup):** Tidak ada auto-elevated di DM; `!agent`/`!ai` selalu sandboxed. Untuk mode elevated penuh, Owner dapat memakai `!admin <prompt>` / `!agent --elevated <prompt>` (terkunci `owner_only` `🔒`), atau `!eai` / `!eagent` / `!sadmin` / `!sudo <prompt>` (diinisiasi Owner, namun semua peserta chat boleh membalas `🔓`).
   - **Kontrol Live dari WhatsApp (Tanpa Restart):** Open-by-default, dapat diblokir/dibuka per chat dengan `!mute` / `!unmute`, per user dengan `!blockuser`, ubah mode ke whitelist (`!access whitelist`), serta ubah model **independen per chat** lewat `!model` / `/model`.
 - **Compact Overview & History `agy` Bersih 24/7:**
   - Sebelum sesi di-purge karena TTL, agent membuat ringkasan mikro (≤350 karakter) ke SQLite `session_overviews` (di-expose secara *lazy* agar tidak boros token).
@@ -73,6 +73,7 @@ PAIRING_PHONE_NUMBER=628xxxxxxxxxx
 COMMAND_PREFIXES=!,.,/
 AI_TRIGGER_WORDS=agent,ai
 ADMIN_TRIGGER_WORDS=admin
+SHARED_ADMIN_TRIGGER_WORDS=eai,eagent,sadmin,sudo
 
 DEFAULT_MODEL=gemini-4-hydrogen-medium
 DEFAULT_EFFORT=medium
@@ -109,11 +110,12 @@ Semua perintah mendukung prefix `!`, `.`, atau `/` (contoh: `!model`, `/model`, 
 
 | Perintah | Akses | Fungsi |
 | :--- | :--- | :--- |
-| `!agent <prompt>` / `!ai <prompt>` | Semua | Memulai sesi chat AI baru secara paralel (di grup = sandboxed; di DM Owner = elevated). |
+| `!agent <prompt>` / `!ai <prompt>` | Semua | Memulai sesi chat AI baru secara paralel (default sandboxed di DM maupun grup). |
 | *(Reply ke pesan AI)* | Semua *(atau Owner untuk sesi `🔒`)* | Melanjutkan sesi aktif. Jika expired → 1x reaksi `❌` lalu listener dicabut. |
 | `!help` | Semua | Menampilkan panduan penggunaan & daftar perintah sesuai role. |
 | `!end` / `!cancel` | Semua | Menghentikan & menutup sesi aktif milik sendiri (atau sesi yang di-reply). |
-| `!admin <prompt>` / `!agent --elevated` | Owner | Memulai sesi elevated di grup (terkunci `owner_only` `🔒`). |
+| `!admin <prompt>` / `!agent --elevated` | Owner | Memulai sesi elevated di mana pun (DM/grup, terkunci `owner_only` `🔒`). |
+| `!eai` / `!eagent` / `!sadmin` / `!sudo <prompt>` | Owner *(semua bisa reply)* | Memulai sesi elevated yang diinisiasi Owner, namun semua peserta chat boleh membalas (`🔓`). |
 | `!model [nama\|low\|medium\|high\|reset\|list]` | Owner | Melihat/mengubah model AI **khusus untuk chat ini** secara independen. |
 | `!mute` / `!block` & `!unmute` / `!unblock` | Owner | Menonaktifkan / mengaktifkan kembali respons bot di chat ini (grup atau DM). |
 | `!blockuser <@tag\|nomor>` / `!unblockuser` | Owner | Memblokir / membuka blokir user tertentu secara global. |

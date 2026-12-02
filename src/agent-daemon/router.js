@@ -106,9 +106,10 @@ export function routeIncomingMessage(msg, { config, db }) {
     return { action: "ignore", reason: "not_whitelisted" };
   }
 
-  // 3. Explicit AI trigger words (!agent, .agent, /agent, !ai, .ai, /ai, !admin)
+  // 3. Explicit AI trigger words (!agent, .agent, /agent, !ai, .ai, /ai, !admin, !eai/!eagent/!sadmin/!sudo)
   const aiWords = new Set(config.aiTriggerWords || ["agent", "ai"]);
   const adminWords = new Set(config.adminTriggerWords || ["admin"]);
+  const sharedAdminWords = new Set(config.sharedAdminTriggerWords || ["eai", "eagent", "sadmin", "sudo"]);
 
   if (parsed && adminWords.has(parsed.command)) {
     if (!isOwner) {
@@ -123,11 +124,24 @@ export function routeIncomingMessage(msg, { config, db }) {
     };
   }
 
+  if (parsed && sharedAdminWords.has(parsed.command)) {
+    if (!isOwner) {
+      return { action: "reject_owner_only", reason: "shared_admin_trigger_non_owner" };
+    }
+    return {
+      action: "start_session",
+      promptText: parsed.args,
+      triggerType: "shared_admin_prefix",
+      isElevated: true,
+      ownerOnly: false
+    };
+  }
+
   if (parsed && aiWords.has(parsed.command)) {
     let promptText = parsed.args;
     let requestedElevated = false;
 
-    // Allow Owner to explicitly request elevated mode in a group via `--elevated` flag
+    // Allow Owner to explicitly request elevated mode anywhere via `--elevated` flag
     const elevatedFlagMatch = promptText.match(/^--elevated(?:\s+([\s\S]*))?$/i);
     if (elevatedFlagMatch) {
       if (!isOwner) {
@@ -137,9 +151,9 @@ export function routeIncomingMessage(msg, { config, db }) {
       promptText = (elevatedFlagMatch[1] || "").trim();
     }
 
-    // Group sessions default to sandboxed unless Owner explicitly elevates;
-    // Owner 1-on-1 DMs default to elevated.
-    const isElevated = isOwner && (!isGroup || requestedElevated);
+    // All !agent/!ai sessions (both DM and Group) default to sandboxed.
+    // Elevated privilege requires explicit !admin, !eai (shared), or --elevated by Owner.
+    const isElevated = isOwner && requestedElevated;
     const ownerOnly = isElevated;
 
     return {
@@ -186,13 +200,12 @@ export function routeIncomingMessage(msg, { config, db }) {
 
   // 5. Optional mention trigger (disabled by default per user preference)
   if (config.allowMentionTrigger && msg.isBotMentioned) {
-    const isElevated = isOwner && !isGroup;
     return {
       action: "start_session",
       promptText: text,
       triggerType: "mention",
-      isElevated,
-      ownerOnly: isElevated
+      isElevated: false,
+      ownerOnly: false
     };
   }
 
@@ -207,8 +220,8 @@ export function routeIncomingMessage(msg, { config, db }) {
       action: "start_session",
       promptText: text,
       triggerType: "owner_dm",
-      isElevated: true,
-      ownerOnly: true
+      isElevated: false,
+      ownerOnly: false
     };
   }
 

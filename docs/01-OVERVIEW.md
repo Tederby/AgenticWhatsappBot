@@ -34,17 +34,17 @@
 - **Evaluation Order (`src/agent-daemon/router.js`):**
   1. **Built-in Commands First:** `!help`, `!end`/`!cancel`, and Owner commands (`!model`, `!mute`/`!block`, `!unmute`/`!unblock`, `!blockuser`, `!access`, `!status`/`!sessions`, `!flush`). Owner commands remain active even inside muted chats so the Owner can always `!unmute`.
   2. **Access Control:** Open-by-default (`access_mode = open`). Respects per-chat `muted`, global `blocked_users`, and optional `whitelist` mode.
-  3. **AI Triggers:** `!agent`, `.agent`, `/agent`, `!ai`, `.ai`, `/ai` start a new parallel session. Owner-only `!admin` or `!agent --elevated` starts an elevated session in a group.
+  3. **AI Triggers:** `!agent`, `.agent`, `/agent`, `!ai`, `.ai`, `/ai` start a new parallel sandboxed session (in both DMs and groups). Owner-only `!admin` / `!agent --elevated` starts an `owner_only` elevated session anywhere; Owner-only `!eai` / `!eagent` / `!sadmin` / `!sudo` starts a shared elevated session where anyone can reply.
   4. **Reply-to-AI Validation:** Checks `session_messages` in SQLite for `active` (continue or reject `🔒` if `owner_only`), `expired_unnotified` (1x `❌` + atomic unbind), or `unbound` (ignore).
 
 ---
 
 ## 4. Trust Boundaries & Security Controls
 
-### A. Sandboxed-by-Default Groups vs. Owner Elevated Sessions
-- **Group Chats (Default Sandboxed):** Even when initiated by the Owner, normal `!agent` sessions in groups run with `agy --sandbox`, an isolated `sandbox/sessions/<sessionId>` directory, and a server-side chat-locked Bearer token. This guarantees safety when other group members reply into the collaborative thread.
-- **Owner 1-on-1 DM (Default Elevated):** Full Owner privilege with access to `sandbox/projects/`.
-- **Explicit Elevated Group Session (`!admin` / `!agent --elevated`):** Strictly verified `isOwner === true` and marked `owner_only = true` in SQLite (footer shows `🔒 Sesi Elevated (Owner-only)`). Any reply from a non-owner is rejected immediately with `🔒` and never reaches `agy`.
+### A. Sandboxed-by-Default Everywhere vs. Explicit Elevated Sessions
+- **Default Sandboxed (Both DMs & Groups):** Even in 1-on-1 Owner DMs, normal `!agent` / `!ai` sessions run sandboxed with an isolated `sandbox/sessions/<sessionId>` directory and a server-side chat-locked Bearer token.
+- **Explicit Elevated Owner-Only Session (`!admin` / `!agent --elevated` anywhere):** Strictly verified `isOwner === true` and marked `owner_only = true` in SQLite (footer shows `🔒 Sesi Elevated (Owner-only)`). Any reply from a non-owner is rejected immediately with `🔒` and never reaches `agy`.
+- **Explicit Elevated Shared Session (`!eai` / `!eagent` / `!sadmin` / `!sudo` anywhere):** Initiation is strictly verified `isOwner === true`, runs with `is_elevated = true` and `owner_only = false` (footer shows `🔓 Sesi Elevated (Terbuka)`), allowing any participant in the chat to reply and collaborate in the session.
 
 ### B. Server-Side Bearer Token Bridge Isolation
 - Every `agy` process receives a unique 192-bit random `AGY_SESSION_TOKEN` bound on the server (`BridgeServer`) to `{ sessionId, chatJid, isOwner, isElevated, sandboxDir }`.
