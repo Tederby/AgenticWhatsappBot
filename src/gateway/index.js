@@ -107,7 +107,15 @@ let reconnectAttempts = 0;
 let badSessionStreak = 0;
 let isShuttingDown = false;
 let pairingCodeRequested = false;
+let offlineDrainTimer = null;
 const startedAt = Date.now();
+
+function clearOfflineDrainTimer() {
+  if (offlineDrainTimer) {
+    clearInterval(offlineDrainTimer);
+    offlineDrainTimer = null;
+  }
+}
 
 const presenceManager = new PresenceManager((jid, presence) => {
   if (sock) return sock.sendPresenceUpdate(presence, jid);
@@ -182,6 +190,7 @@ async function startIpcIfNeeded() {
 async function startSocket() {
   if (isShuttingDown) return;
   pairingCodeRequested = false;
+  clearOfflineDrainTimer();
 
   // Startup logout sentinel check
   if (!PAIR_ONLY && !IGNORE_SENTINEL) {
@@ -252,7 +261,7 @@ async function startSocket() {
   sock = makeWASocket({
     version,
     auth: state,
-    logger: pino({ level: "silent" }),
+    logger: logger.child({ module: "baileys" }, { level: "error" }),
     printQRInTerminal: false,
     browser: Browsers.ubuntu("Chrome"),
     markOnlineOnConnect: false,
@@ -268,6 +277,72 @@ async function startSocket() {
 
   resolver.attachSocketEvents(sock);
   sock.ev.on("creds.update", saveCreds);
+
+  // Baileys 7 only sends a single offline_batch(100) on offline_preview.
+  // When >100 offline stanzas accumulate after an outage, WhatsApp pauses delivery
+  // (including new realtime messages) until remaining batches are requested and CB:ib,,offline arrives.
+  const currentSock = sock;
+  const OFFLINE_BATCH_SIZE = 100;
+  const OFFLINE_BATCH_INTERVAL_MS = 1500;
+  let offlineDrainDone = false;
+
+  currentSock.ws?.on("CB:ib,,offline", (node) => {
+    offlineDrainDone = true;
+    clearOfflineDrainTimer();
+    const child = Array.isArray(node?.content)
+      ? node.content.find((c) => c?.tag === "offline")
+      : null;
+    logger.info(
+      { handledCount: Number(child?.attrs?.count) || 0 },
+      "[wa-gateway] Offline queue drained (realtime stream active)"
+    );
+  });
+
+  currentSock.ws?.on("CB:ib,,offline_preview", (node) => {
+    const preview = Array.isArray(node?.content)
+      ? node.content.find((c) => c?.tag === "offline_preview")
+      : null;
+    const totalCount = Number(preview?.attrs?.count) || 0;
+    logger.info(
+      {
+        count: totalCount,
+        message: Number(preview?.attrs?.message) || 0,
+        receipt: Number(preview?.attrs?.receipt) || 0,
+        notification: Number(preview?.attrs?.notification) || 0
+      },
+      "[wa-gateway] Offline preview received"
+    );
+
+    if (totalCount <= OFFLINE_BATCH_SIZE || offlineDrainDone) return;
+
+    clearOfflineDrainTimer();
+    const maxExtraBatches = Math.min(Math.ceil(totalCount / OFFLINE_BATCH_SIZE) + 10, 500);
+    let sentBatches = 0;
+
+    offlineDrainTimer = setInterval(async () => {
+      if (
+        offlineDrainDone ||
+        isShuttingDown ||
+        sock !== currentSock ||
+        !currentSock.ws?.isOpen ||
+        sentBatches >= maxExtraBatches
+      ) {
+        clearOfflineDrainTimer();
+        return;
+      }
+      sentBatches++;
+      try {
+        await currentSock.sendNode({
+          tag: "ib",
+          attrs: {},
+          content: [{ tag: "offline_batch", attrs: { count: String(OFFLINE_BATCH_SIZE) } }]
+        });
+      } catch (err) {
+        logger.warn({ err, sentBatches }, "[wa-gateway] Offline batch request failed");
+        clearOfflineDrainTimer();
+      }
+    }, OFFLINE_BATCH_INTERVAL_MS);
+  });
 
   // Pairing code flow when unregistered
   if (!state.creds?.registered) {
@@ -298,7 +373,11 @@ async function startSocket() {
   }
 
   sock.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect } = update;
+    const { connection, lastDisconnect, receivedPendingNotifications } = update;
+    if (receivedPendingNotifications === true) {
+      offlineDrainDone = true;
+      clearOfflineDrainTimer();
+    }
 
     if (connection === "open") {
       reconnectAttempts = 0;
@@ -338,6 +417,7 @@ async function startSocket() {
     }
 
     if (connection === "close") {
+      clearOfflineDrainTimer();
       presenceManager.clearAll();
       if (isShuttingDown) return;
 
@@ -618,6 +698,7 @@ async function startSocket() {
 async function shutdownCleanly(exitCode = 0) {
   if (isShuttingDown && exitCode === 0) return;
   isShuttingDown = true;
+  clearOfflineDrainTimer();
   presenceManager.clearAll();
   try {
     sock?.end();
