@@ -16,7 +16,8 @@ import readline from "node:readline/promises";
 import makeWASocket, {
   Browsers,
   fetchLatestBaileysVersion,
-  fetchLatestWaWebVersion
+  fetchLatestWaWebVersion,
+  makeCacheableSignalKeyStore
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 
@@ -112,7 +113,7 @@ const startedAt = Date.now();
 
 function clearOfflineDrainTimer() {
   if (offlineDrainTimer) {
-    clearInterval(offlineDrainTimer);
+    clearTimeout(offlineDrainTimer);
     offlineDrainTimer = null;
   }
 }
@@ -227,6 +228,18 @@ async function startSocket() {
   gatewayState = "connecting";
   broadcastState();
 
+  // Clean up previous socket instance and its event buffer before reconnecting
+  if (sock) {
+    const prevSock = sock;
+    sock = null;
+    try {
+      prevSock.ev?.destroy?.();
+    } catch {}
+    try {
+      prevSock.end?.();
+    } catch {}
+  }
+
   if (authStoreHandle) {
     authStoreHandle.close();
   }
@@ -258,10 +271,16 @@ async function startSocket() {
 
   logger.info({ version, versionSource }, "[wa-gateway] Using WhatsApp Web version");
 
+  const baileysLogger = logger.child({ module: "baileys" }, { level: "error" });
+  const cachedAuth = {
+    creds: state.creds,
+    keys: makeCacheableSignalKeyStore(state.keys, baileysLogger)
+  };
+
   sock = makeWASocket({
     version,
-    auth: state,
-    logger: logger.child({ module: "baileys" }, { level: "error" }),
+    auth: cachedAuth,
+    logger: baileysLogger,
     printQRInTerminal: false,
     browser: Browsers.ubuntu("Chrome"),
     markOnlineOnConnect: false,
@@ -281,9 +300,11 @@ async function startSocket() {
   // Baileys 7 only sends a single offline_batch(100) on offline_preview.
   // When >100 offline stanzas accumulate after an outage, WhatsApp pauses delivery
   // (including new realtime messages) until remaining batches are requested and CB:ib,,offline arrives.
+  // Pace batch requests conservatively with heap backpressure so large backlogs never OOM V8.
   const currentSock = sock;
-  const OFFLINE_BATCH_SIZE = 100;
-  const OFFLINE_BATCH_INTERVAL_MS = 1500;
+  const OFFLINE_BATCH_SIZE = 50;
+  const OFFLINE_BATCH_INTERVAL_MS = 2500;
+  const OFFLINE_HEAP_PAUSE_BYTES = 650 * 1024 * 1024;
   let offlineDrainDone = false;
 
   currentSock.ws?.on("CB:ib,,offline", (node) => {
@@ -313,13 +334,13 @@ async function startSocket() {
       "[wa-gateway] Offline preview received"
     );
 
-    if (totalCount <= OFFLINE_BATCH_SIZE || offlineDrainDone) return;
+    if (totalCount <= 100 || offlineDrainDone) return;
 
     clearOfflineDrainTimer();
-    const maxExtraBatches = Math.min(Math.ceil(totalCount / OFFLINE_BATCH_SIZE) + 10, 500);
+    const maxExtraBatches = Math.min(Math.ceil(totalCount / OFFLINE_BATCH_SIZE) + 10, 1000);
     let sentBatches = 0;
 
-    offlineDrainTimer = setInterval(async () => {
+    const scheduleNextBatch = (delayMs = OFFLINE_BATCH_INTERVAL_MS) => {
       if (
         offlineDrainDone ||
         isShuttingDown ||
@@ -330,18 +351,45 @@ async function startSocket() {
         clearOfflineDrainTimer();
         return;
       }
-      sentBatches++;
-      try {
-        await currentSock.sendNode({
-          tag: "ib",
-          attrs: {},
-          content: [{ tag: "offline_batch", attrs: { count: String(OFFLINE_BATCH_SIZE) } }]
-        });
-      } catch (err) {
-        logger.warn({ err, sentBatches }, "[wa-gateway] Offline batch request failed");
-        clearOfflineDrainTimer();
-      }
-    }, OFFLINE_BATCH_INTERVAL_MS);
+
+      offlineDrainTimer = setTimeout(async () => {
+        offlineDrainTimer = null;
+        if (
+          offlineDrainDone ||
+          isShuttingDown ||
+          sock !== currentSock ||
+          !currentSock.ws?.isOpen ||
+          sentBatches >= maxExtraBatches
+        ) {
+          return;
+        }
+
+        const heapUsed = process.memoryUsage().heapUsed;
+        if (heapUsed > OFFLINE_HEAP_PAUSE_BYTES) {
+          logger.warn(
+            { heapUsedMb: Math.round(heapUsed / (1024 * 1024)), sentBatches },
+            "[wa-gateway] Pausing offline batch drain due to high heap usage"
+          );
+          scheduleNextBatch(OFFLINE_BATCH_INTERVAL_MS * 2);
+          return;
+        }
+
+        sentBatches++;
+        try {
+          await currentSock.sendNode({
+            tag: "ib",
+            attrs: {},
+            content: [{ tag: "offline_batch", attrs: { count: String(OFFLINE_BATCH_SIZE) } }]
+          });
+          scheduleNextBatch(OFFLINE_BATCH_INTERVAL_MS);
+        } catch (err) {
+          logger.warn({ err, sentBatches }, "[wa-gateway] Offline batch request failed");
+          clearOfflineDrainTimer();
+        }
+      }, delayMs);
+    };
+
+    scheduleNextBatch(OFFLINE_BATCH_INTERVAL_MS);
   });
 
   // Pairing code flow when unregistered

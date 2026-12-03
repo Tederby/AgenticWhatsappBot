@@ -6,7 +6,12 @@ module.exports = {
       cwd: __dirname,
       exec_mode: "fork",
       instances: 1,
-      autorestart: false,
+      autorestart: true,
+      stop_exit_codes: [42],
+      max_restarts: 10,
+      restart_delay: 3000,
+      max_memory_restart: "1200M",
+      node_args: "--max-old-space-size=2048",
       watch: false,
       kill_timeout: 5000,
       env: {

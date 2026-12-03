@@ -16,6 +16,93 @@ const LEGACY_CATEGORIES = [
   "tctoken"
 ];
 
+export const DEFAULT_MAX_SESSION_CHAINS = 64;
+export const DEFAULT_KEEP_SESSION_CHAINS = 32;
+
+function toBase64Key(val) {
+  if (!val) return null;
+  if (typeof val === "string") return val;
+  if (Buffer.isBuffer(val)) return val.toString("base64");
+  if (val instanceof Uint8Array) return Buffer.from(val).toString("base64");
+  if (typeof val === "object" && val.type === "Buffer" && Array.isArray(val.data)) {
+    return Buffer.from(val.data).toString("base64");
+  }
+  return null;
+}
+
+/**
+ * Prunes obsolete historical receiving chains from libsignal SessionRecord objects.
+ * libsignal never evicts old DH ratchet chains from `_chains`, causing active
+ * self/companion sessions to bloat to 10,000+ chains (>1 MB JSON) and trigger OOM.
+ * Always preserves the active sending chain, last remote ephemeral receiving chain,
+ * any sending chain (chainType === 1), and the most recent `keepChains` entries.
+ */
+export function pruneSessionRecordChains(
+  value,
+  maxChains = DEFAULT_MAX_SESSION_CHAINS,
+  keepChains = DEFAULT_KEEP_SESSION_CHAINS
+) {
+  if (!value || typeof value !== "object" || !value._sessions || typeof value._sessions !== "object") {
+    return { value, pruned: 0 };
+  }
+
+  let totalPruned = 0;
+  let clonedSessions = null;
+
+  for (const [sessionKey, sessionEntry] of Object.entries(value._sessions)) {
+    const chains = sessionEntry?._chains;
+    if (!chains || typeof chains !== "object") continue;
+
+    const chainKeys = Object.keys(chains);
+    if (chainKeys.length <= maxChains) continue;
+
+    const protectedKeys = new Set();
+    const sendKey = toBase64Key(sessionEntry?.currentRatchet?.ephemeralKeyPair?.pubKey);
+    const recvKey = toBase64Key(sessionEntry?.currentRatchet?.lastRemoteEphemeralKey);
+    if (sendKey && Object.prototype.hasOwnProperty.call(chains, sendKey)) {
+      protectedKeys.add(sendKey);
+    }
+    if (recvKey && Object.prototype.hasOwnProperty.call(chains, recvKey)) {
+      protectedKeys.add(recvKey);
+    }
+
+    for (const k of chainKeys) {
+      if (chains[k]?.chainType === 1) {
+        protectedKeys.add(k);
+      }
+    }
+
+    const recentSlice = chainKeys.slice(-Math.max(1, keepChains));
+    for (const k of recentSlice) {
+      protectedKeys.add(k);
+    }
+
+    if (protectedKeys.size >= chainKeys.length) continue;
+
+    const prunedChains = {};
+    for (const k of chainKeys) {
+      if (protectedKeys.has(k)) {
+        prunedChains[k] = chains[k];
+      }
+    }
+
+    totalPruned += chainKeys.length - Object.keys(prunedChains).length;
+    if (!clonedSessions) {
+      clonedSessions = { ...value._sessions };
+    }
+    clonedSessions[sessionKey] = { ...sessionEntry, _chains: prunedChains };
+  }
+
+  if (!clonedSessions) {
+    return { value, pruned: 0 };
+  }
+
+  return {
+    value: { ...value, _sessions: clonedSessions },
+    pruned: totalPruned
+  };
+}
+
 function fixLegacyFileName(name) {
   return String(name || "").replace(/\//g, "__").replace(/:/g, "-");
 }
@@ -99,6 +186,9 @@ export async function useSqliteAuthState(dbPath) {
               let value = JSON.parse(row.value, BufferJSON.reviver);
               if (type === "app-state-sync-key" && value) {
                 value = proto.Message.AppStateSyncKeyData.fromObject(value);
+              } else if (type === "session" && value) {
+                const res = pruneSessionRecordChains(value);
+                value = res.value;
               }
               data[id] = value;
             } else {
@@ -114,8 +204,11 @@ export async function useSqliteAuthState(dbPath) {
             for (const category of Object.keys(data)) {
               const entries = data[category];
               for (const id of Object.keys(entries)) {
-                const value = entries[id];
+                let value = entries[id];
                 if (value) {
+                  if (category === "session") {
+                    value = pruneSessionRecordChains(value).value;
+                  }
                   upsertKeyStmt.run(category, id, JSON.stringify(value, BufferJSON.replacer), now);
                 } else {
                   deleteKeyStmt.run(category, id);
@@ -203,6 +296,65 @@ export function importFromMultiFileAuth(legacyDir, dbPath) {
     }
 
     return { imported: true, keysImported };
+  } finally {
+    try {
+      db.close();
+    } catch {}
+  }
+}
+
+/**
+ * Scans `auth_keys` for bloated `session` rows and prunes obsolete ratchet chains in-place.
+ */
+export function pruneBloatedSessionsInDb(
+  dbPath,
+  { maxChains = DEFAULT_MAX_SESSION_CHAINS, keepChains = DEFAULT_KEEP_SESSION_CHAINS } = {}
+) {
+  if (!dbPath || (dbPath !== ":memory:" && !fs.existsSync(dbPath))) {
+    return { scanned: 0, updated: 0, chainsPruned: 0, bytesSaved: 0 };
+  }
+
+  const db = openAuthDb(dbPath);
+  try {
+    const rows = db
+      .prepare(`SELECT key_id, value FROM auth_keys WHERE category = 'session'`)
+      .all();
+    const updateStmt = db.prepare(
+      `UPDATE auth_keys SET value = ?, updated_at = ? WHERE category = 'session' AND key_id = ?`
+    );
+
+    let updated = 0;
+    let chainsPruned = 0;
+    let bytesSaved = 0;
+    const now = Date.now();
+
+    db.exec("BEGIN");
+    try {
+      for (const row of rows) {
+        let parsed;
+        try {
+          parsed = JSON.parse(row.value);
+        } catch {
+          continue;
+        }
+        const { value: prunedVal, pruned } = pruneSessionRecordChains(parsed, maxChains, keepChains);
+        if (pruned > 0) {
+          const serialized = JSON.stringify(prunedVal);
+          updateStmt.run(serialized, now, row.key_id);
+          updated++;
+          chainsPruned += pruned;
+          bytesSaved += Math.max(0, row.value.length - serialized.length);
+        }
+      }
+      db.exec("COMMIT");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+      throw err;
+    }
+
+    return { scanned: rows.length, updated, chainsPruned, bytesSaved };
   } finally {
     try {
       db.close();
