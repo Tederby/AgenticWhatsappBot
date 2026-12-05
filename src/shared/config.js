@@ -171,12 +171,15 @@ const ConfigSchema = z.object({
   botMode: z.enum(["auto", "self", "dedicated"]),
   ownerJids: z.array(z.string()),
   ownerLids: z.array(z.string()),
+  modJids: z.array(z.string()),
+  modLids: z.array(z.string()),
   botJids: z.array(z.string()),
 
   commandPrefixes: z.array(z.string().min(1)).min(1),
   aiTriggerWords: z.array(z.string().min(1)).min(1),
   adminTriggerWords: z.array(z.string().min(1)).min(1),
   sharedAdminTriggerWords: z.array(z.string().min(1)).min(1),
+  modTriggerWords: z.array(z.string().min(1)).min(1),
   allowMentionTrigger: z.boolean(),
   allowOwnerDmDirect: z.boolean(),
 
@@ -191,9 +194,11 @@ const ConfigSchema = z.object({
   sandboxedTurnTimeoutMs: ZeroOrMinMs(10000),
   turnInactivityTimeoutMs: ZeroOrMinMs(10000),
   maxActiveSessions: z.number().int().min(1).max(20),
+  ownerReservedSessionSlots: z.number().int().min(0).max(5),
   maxSessionQueueSize: z.number().int().min(1).max(20),
   prewarmSandboxed: z.boolean(),
   prewarmOwner: z.boolean(),
+  prewarmMod: z.boolean(),
 
   enableLiveStatusBubble: z.boolean(),
   thinkingBubbleDelayMs: z.number().int().min(500),
@@ -210,6 +215,10 @@ const ConfigSchema = z.object({
   sandboxRoMode: z.enum(["broad", "curated"]),
   sandboxReadonlyPaths: z.array(z.string()),
   sandboxUseOsSandbox: z.boolean(),
+  workerUid: z.number().int().min(1).nullable(),
+  workerGid: z.number().int().min(1).nullable(),
+  ownerAlertsEnabled: z.boolean(),
+  ownerAlertThrottleMs: z.number().int().min(1000),
 
   defaultGroupStatusPolicy: z.enum(["members", "admins", "disabled"]),
   groupStatusUserCooldownMs: z.number().int().min(0),
@@ -280,17 +289,27 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
     "sadmin",
     "sudo"
   ]);
+  const modTriggerWords = parseLowerList(env.MOD_TRIGGER_WORDS, ["eai", "eagent"]);
+
+  const parseOptionalUid = (val) => {
+    if (val === undefined || val === null || String(val).trim() === "") return null;
+    const n = Number.parseInt(String(val).trim(), 10);
+    return Number.isFinite(n) && n >= 1 ? n : null;
+  };
 
   const candidate = {
     botMode,
     ownerJids: parseLowerList(env.OWNER_JIDS, []),
     ownerLids: parseLowerList(env.OWNER_LIDS, []),
+    modJids: parseLowerList(env.MOD_JIDS, []),
+    modLids: parseLowerList(env.MOD_LIDS, []),
     botJids: parseLowerList(env.BOT_JIDS, []),
 
     commandPrefixes,
     aiTriggerWords,
     adminTriggerWords,
     sharedAdminTriggerWords,
+    modTriggerWords,
     allowMentionTrigger: parseBool(env.ALLOW_MENTION_TRIGGER, false),
     allowOwnerDmDirect: parseBool(env.ALLOW_OWNER_DM_DIRECT, false),
 
@@ -310,9 +329,11 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
     ),
     turnInactivityTimeoutMs: parseZeroOrMinIntSafe(env.TURN_INACTIVITY_TIMEOUT_MS, 300000, 10000),
     maxActiveSessions: parseIntSafe(env.MAX_ACTIVE_SESSIONS, 5, 1),
+    ownerReservedSessionSlots: parseIntSafe(env.OWNER_RESERVED_SESSION_SLOTS, 1, 0),
     maxSessionQueueSize: parseIntSafe(env.MAX_SESSION_QUEUE_SIZE, 3, 1),
     prewarmSandboxed: parseBool(env.PREWARM_SANDBOXED, true),
     prewarmOwner: parseBool(env.PREWARM_OWNER, true),
+    prewarmMod: parseBool(env.PREWARM_MOD, false),
 
     enableLiveStatusBubble: parseBool(env.ENABLE_LIVE_STATUS_BUBBLE, true),
     thinkingBubbleDelayMs: parseIntSafe(env.THINKING_BUBBLE_DELAY_MS, 3000, 500),
@@ -333,6 +354,10 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
       path.isAbsolute(p) ? p : path.resolve(rootDir, p)
     ),
     sandboxUseOsSandbox: parseBool(env.SANDBOX_USE_OS_SANDBOX, false),
+    workerUid: parseOptionalUid(env.WORKER_UID),
+    workerGid: parseOptionalUid(env.WORKER_GID),
+    ownerAlertsEnabled: parseBool(env.OWNER_ALERTS_ENABLED, true),
+    ownerAlertThrottleMs: parseIntSafe(env.OWNER_ALERT_THROTTLE_MS, 15000, 1000),
 
     defaultGroupStatusPolicy: ["members", "admins", "disabled"].includes(
       (env.DEFAULT_GROUP_STATUS_POLICY || "members").trim().toLowerCase()

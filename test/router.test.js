@@ -68,7 +68,7 @@ test("Built-in commands (!model, !mute, !unmute) work before AI triggers & insid
   assert.equal(blockedAi.action, "ignore");
   assert.equal(blockedAi.reason, "chat_muted");
 
-  // Owner can still run !unmute inside muted chat
+  // Owner can still run !unmute AND trigger AI (!admin/!agent) inside muted chat (consistent with whitelist mode)
   const unmuteRoute = routeIncomingMessage(
     { id: "m3", chatJid, senderJid: "owner@s.whatsapp.net", isGroup: true, isOwner: true, text: ".unmute" },
     { config: testConfig, db }
@@ -76,7 +76,25 @@ test("Built-in commands (!model, !mute, !unmute) work before AI triggers & insid
   assert.equal(unmuteRoute.action, "command");
   assert.equal(unmuteRoute.command, "unmute");
 
-  // Non-owner cannot run /model or !groupstatus, but CAN inspect !memory and !schedules
+  const ownerAiInMuted = routeIncomingMessage(
+    { id: "m3b", chatJid, senderJid: "owner@s.whatsapp.net", isGroup: true, isOwner: true, text: "!admin cek log" },
+    { config: testConfig, db }
+  );
+  assert.equal(ownerAiInMuted.action, "start_session");
+  assert.equal(ownerAiInMuted.sessionTier, "owner_admin");
+
+  // Regular user CANNOT bypass mute via built-in commands like !memory or !schedules (MED-03 fix)
+  const mutedMemberMemory = routeIncomingMessage(
+    { id: "m3c", chatJid, senderJid: "user@s.whatsapp.net", isGroup: true, isOwner: false, text: "!memory list" },
+    { config: testConfig, db }
+  );
+  assert.equal(mutedMemberMemory.action, "ignore");
+  assert.equal(mutedMemberMemory.reason, "chat_muted");
+
+  // Unmute chat before testing normal member built-in commands
+  db.upsertChatSettings(chatJid, { muted: false });
+
+  // Non-owner cannot run /model or !groupstatus, but CAN inspect !memory and !schedules once unmuted
   const nonOwnerModel = routeIncomingMessage(
     { id: "m4", chatJid, senderJid: "user@s.whatsapp.net", isGroup: true, isOwner: false, text: "/model low" },
     { config: testConfig, db }

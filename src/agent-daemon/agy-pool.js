@@ -120,9 +120,54 @@ export function describeStepProgress(stepUpdate) {
 }
 
 /**
+ * Builds a scrubbed environment for non-owner worker processes (`sandboxed` and `mod_elevated`)
+ * so host `.env` secrets (IPC_SHARED_SECRET, TELEGRAM_BOT_TOKEN, ALERT_WEBHOOK_URL, OWNER_JIDS, etc.)
+ * are NEVER leaked into child processes.
+ */
+export function buildScrubbedWorkerEnv(baseEnv = process.env, extraEnv = {}) {
+  const allowExact = new Set([
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TERM",
+    "COLORTERM",
+    "NODE_ENV",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS"
+  ]);
+
+  const safe = {};
+  for (const [k, v] of Object.entries(baseEnv || {})) {
+    if (v === undefined || v === null) continue;
+    if (allowExact.has(k) || k.startsWith("LC_") || k.startsWith("NVM_")) {
+      safe[k] = v;
+    }
+  }
+  return { ...safe, ...extraEnv };
+}
+
+/**
  * Persistent warm `agy` process speaking `--input-format stream-json --output-format stream-json`.
  * Each process gets its own unique `processToken` (bound to bridge-server upon claim)
- * and isolated sandbox working directory when sandboxed.
+ * and isolated sandbox working directory when sandboxed or mod_elevated.
  */
 export class WarmAgyProcess {
   constructor({
@@ -132,7 +177,10 @@ export class WarmAgyProcess {
     effort,
     cwd,
     sandbox = true,
+    sessionMode = null,
     useOsSandbox = true,
+    workerUid = null,
+    workerGid = null,
     botRoot = null,
     sandboxRoMode = "broad",
     sandboxReadonlyPaths = [],
@@ -148,7 +196,10 @@ export class WarmAgyProcess {
     this.effort = normalized.effort;
     this.cwd = cwd;
     this.sandbox = sandbox;
+    this.sessionMode = sessionMode || (sandbox ? "sandboxed" : "elevated");
     this.useOsSandbox = useOsSandbox;
+    this.workerUid = workerUid;
+    this.workerGid = workerGid;
     this.botRoot = botRoot;
     this.sandboxRoMode = sandboxRoMode;
     this.sandboxReadonlyPaths = Array.isArray(sandboxReadonlyPaths) ? sandboxReadonlyPaths : [];
@@ -199,18 +250,22 @@ export class WarmAgyProcess {
       }
     }
 
-    const env = {
-      ...process.env,
+    const workerExtraEnv = {
       INTERNAL_BRIDGE_PORT: String(this.bridgePort),
       AGY_SESSION_TOKEN: this.processToken,
       AGY_ROLE: "session",
-      AGY_SESSION_MODE: this.sandbox ? "sandboxed" : "elevated",
-      AGY_SANDBOX_DIR: this.sandbox && this.cwd ? path.resolve(this.cwd) : "",
+      AGY_SESSION_MODE: this.sessionMode,
+      AGY_SANDBOX_DIR: this.cwd ? path.resolve(this.cwd) : "",
       AGY_BOT_ROOT: this.botRoot ? path.resolve(this.botRoot) : "",
       AGY_RO_MODE: this.sandboxRoMode || "broad",
       AGY_RO_PATHS: this.sandboxReadonlyPaths.join(","),
       ...(sandboxTmpDir ? { TMPDIR: sandboxTmpDir, TEMP: sandboxTmpDir, TMP: sandboxTmpDir } : {})
     };
+
+    const env =
+      this.sessionMode === "elevated"
+        ? { ...process.env, ...workerExtraEnv }
+        : buildScrubbedWorkerEnv(process.env, workerExtraEnv);
 
     this._readyPromise = new Promise((resolve, reject) => {
       this._resolveReady = resolve;
@@ -225,13 +280,19 @@ export class WarmAgyProcess {
     }, 40000);
     if (bootTimer.unref) bootTimer.unref();
 
+    const spawnOpts = {
+      cwd: this.cwd,
+      env,
+      shell: process.platform === "win32",
+      stdio: ["pipe", "pipe", "pipe"]
+    };
+    if (this.sessionMode !== "elevated" && process.platform !== "win32") {
+      if (Number.isInteger(this.workerUid)) spawnOpts.uid = this.workerUid;
+      if (Number.isInteger(this.workerGid)) spawnOpts.gid = this.workerGid;
+    }
+
     try {
-      this.child = spawn(this.agyBin, args, {
-        cwd: this.cwd,
-        env,
-        shell: process.platform === "win32",
-        stdio: ["pipe", "pipe", "pipe"]
-      });
+      this.child = spawn(this.agyBin, args, spawnOpts);
     } catch (err) {
       clearTimeout(bootTimer);
       this.closed = true;
@@ -522,28 +583,42 @@ export class AgyProcessPool {
 
     this.standby = {
       sandboxed: null,
+      mod_elevated: null,
       elevated: null
     };
     this._replenishing = {
       sandboxed: false,
+      mod_elevated: false,
       elevated: false
     };
   }
 
-  _spawnProcess({ isElevated, model, effort, sandboxDir }) {
+  _spawnProcess({ profile = null, isElevated = false, model, effort, sandboxDir }) {
+    const resolvedProfile = profile || (isElevated ? "elevated" : "sandboxed");
+    const isOwnerElevated = resolvedProfile === "elevated";
+    const isModElevated = resolvedProfile === "mod_elevated";
+
     const processToken = crypto.randomBytes(24).toString("hex");
     // Register token unbound until claimed by a real session
     this.bridgeServer.registerToken(processToken, { bound: false });
 
-    const cwd = isElevated ? this.config.rootDir : sandboxDir;
+    // Owner elevated runs in botRoot; BOTH sandboxed & mod_elevated run strictly inside sandboxDir!
+    const cwd = isOwnerElevated ? this.config.rootDir : sandboxDir;
     const proc = new WarmAgyProcess({
       agyBin: this.config.agyBin,
-      project: isElevated ? "whatsapp-bot-owner" : "whatsapp-bot",
+      project: isOwnerElevated
+        ? "whatsapp-bot-owner"
+        : isModElevated
+        ? "whatsapp-bot-mod"
+        : "whatsapp-bot",
       model,
       effort,
       cwd,
-      sandbox: !isElevated,
+      sandbox: !isOwnerElevated,
+      sessionMode: resolvedProfile,
       useOsSandbox: this.config.sandboxUseOsSandbox !== false,
+      workerUid: this.config.workerUid ?? null,
+      workerGid: this.config.workerGid ?? null,
       botRoot: this.config.rootDir,
       sandboxRoMode: this.config.sandboxRoMode || "broad",
       sandboxReadonlyPaths: this.config.sandboxReadonlyPaths || [],
@@ -551,7 +626,7 @@ export class AgyProcessPool {
       bridgePort: this.config.internalBridgePort,
       onConversationInit: (convId) => {
         this.historyCleaner.registerConversation(convId, {
-          role: isElevated ? "elevated" : "sandboxed"
+          role: resolvedProfile
         });
       },
       onDisposed: (convId) => {
@@ -562,26 +637,34 @@ export class AgyProcessPool {
       }
     });
     proc.sandboxDir = sandboxDir;
+    proc.profile = resolvedProfile;
     return proc;
   }
 
   prewarm(profile = "both") {
-    if (profile === "both" || profile === "sandboxed") {
+    if (profile === "both" || profile === "all" || profile === "sandboxed") {
       this._prewarmProfile("sandboxed");
     }
-    if (profile === "both" || profile === "elevated") {
+    if (profile === "both" || profile === "all" || profile === "elevated") {
       this._prewarmProfile("elevated");
+    }
+    if (profile === "both" || profile === "all" || profile === "mod_elevated") {
+      this._prewarmProfile("mod_elevated");
     }
   }
 
   _prewarmProfile(profile) {
-    const enabled = profile === "elevated" ? this.config.prewarmOwner : this.config.prewarmSandboxed;
+    const enabled =
+      profile === "elevated"
+        ? this.config.prewarmOwner
+        : profile === "mod_elevated"
+        ? Boolean(this.config.prewarmMod)
+        : this.config.prewarmSandboxed;
     if (!enabled) return;
     if (this.standby[profile] && !this.standby[profile].closed) return;
     if (this._replenishing[profile]) return;
 
     this._replenishing[profile] = true;
-    const isElevated = profile === "elevated";
     const sandboxDir = path.join(
       this.config.sessionsDir,
       `sb_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`
@@ -591,7 +674,8 @@ export class AgyProcessPool {
     try {
       const defaultSel = normalizeModelSelection(this.config.defaultModel, this.config.defaultEffort ?? null);
       const candidate = this._spawnProcess({
-        isElevated,
+        profile,
+        isElevated: profile === "elevated",
         model: defaultSel.model,
         effort: defaultSel.effort,
         sandboxDir
@@ -623,10 +707,19 @@ export class AgyProcessPool {
 
   /**
    * Claims a pre-warmed standby process if profile + (model, effort) match,
-   * otherwise spawns a fresh warm process tailored to this session's model & sandbox dir.
+   * otherwise spawns a fresh warm process tailored to this session's tier, model & sandbox dir.
    */
-  claim({ sessionId, chatJid, isOwner, isElevated, model, effort }) {
-    const profile = isElevated ? "elevated" : "sandboxed";
+  claim({ sessionId, chatJid, isOwner, isElevated, sessionTier = null, ownerOnly = false, model, effort }) {
+    const resolvedTier =
+      sessionTier ||
+      (isElevated ? (ownerOnly ? "owner_admin" : "owner_shared") : "sandboxed");
+    const profile =
+      resolvedTier === "owner_admin" || resolvedTier === "owner_shared"
+        ? "elevated"
+        : resolvedTier === "mod_shared"
+        ? "mod_elevated"
+        : "sandboxed";
+
     const defaultSel = normalizeModelSelection(this.config.defaultModel, this.config.defaultEffort ?? null);
     const desiredSel = model
       ? normalizeModelSelection(model, effort ?? null)
@@ -645,19 +738,22 @@ export class AgyProcessPool {
       const sandboxDir = path.join(this.config.sessionsDir, sessionId);
       fs.mkdirSync(sandboxDir, { recursive: true });
       proc = this._spawnProcess({
-        isElevated,
+        profile,
+        isElevated: profile === "elevated",
         model: desiredSel.model,
         effort: desiredSel.effort,
         sandboxDir
       });
     }
 
-    // Bind processToken strictly to this session's security scope
+    // Bind processToken strictly to this session's security scope & tier
     this.bridgeServer.bindToken(proc.processToken, {
       sessionId,
       chatJid,
       isOwner: Boolean(isOwner),
-      isElevated: Boolean(isElevated),
+      isElevated: Boolean(isElevated || profile === "elevated" || profile === "mod_elevated"),
+      ownerOnly: Boolean(ownerOnly),
+      sessionTier: resolvedTier,
       sandboxDir: proc.sandboxDir
     });
 
@@ -666,7 +762,7 @@ export class AgyProcessPool {
 
   disposeStandby() {
     let count = 0;
-    for (const profile of ["sandboxed", "elevated"]) {
+    for (const profile of ["sandboxed", "mod_elevated", "elevated"]) {
       const proc = this.standby[profile];
       if (proc) {
         const dir = proc.sandboxDir;
@@ -681,7 +777,7 @@ export class AgyProcessPool {
 
   getStandbyConversationIds() {
     const ids = [];
-    for (const profile of ["sandboxed", "elevated"]) {
+    for (const profile of ["sandboxed", "mod_elevated", "elevated"]) {
       const proc = this.standby[profile];
       if (proc?.conversationId && !proc.closed) ids.push(proc.conversationId);
     }
@@ -691,6 +787,7 @@ export class AgyProcessPool {
   getStats() {
     return {
       sandboxedStandbyReady: Boolean(this.standby.sandboxed?.ready && !this.standby.sandboxed?.closed),
+      modStandbyReady: Boolean(this.standby.mod_elevated?.ready && !this.standby.mod_elevated?.closed),
       elevatedStandbyReady: Boolean(this.standby.elevated?.ready && !this.standby.elevated?.closed)
     };
   }

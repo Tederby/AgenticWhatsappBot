@@ -1,6 +1,6 @@
 # AgenticWhatsappBot v2 — Architecture & Technical Overview
 
-> **Version:** 2.0.0  
+> **Version:** 2.2.0  
 > **Status:** Authoritative Reference  
 > **Target Runtime:** Node.js `>=22.5.0` (Node 24 LTS with native `node:sqlite`), Linux Container / VPS
 
@@ -32,10 +32,10 @@
 
 - **Configurable Prefixes (`COMMAND_PREFIXES=!,.,/`):** Both AI triggers and built-in commands work with `!`, `.`, or `/` using strict word-boundary parsing (`^([a-zA-Z0-9_-]+)(?:\s+|$)`) so words like `!air` or `.agentic` never false-trigger.
 - **Evaluation Order (`src/agent-daemon/router.js`):**
-  1. **Built-in Commands First:** `!help`, `!end`/`!cancel`, and Owner commands (`!model`, `!mute`/`!block`, `!unmute`/`!unblock`, `!blockuser`, `!access`, `!status`/`!sessions`, `!flush`). Owner commands remain active even inside muted chats so the Owner can always `!unmute`.
-  2. **Access Control:** Open-by-default (`access_mode = open`). Respects per-chat `muted`, global `blocked_users`, and optional `whitelist` mode.
-  3. **AI Triggers:** `!agent`, `.agent`, `/agent`, `!ai`, `.ai`, `/ai` start a new parallel sandboxed session (in both DMs and groups). Owner-only `!admin` / `!agent --elevated` starts an `owner_only` elevated session anywhere; Owner-only `!eai` / `!eagent` / `!sadmin` / `!sudo` starts a shared elevated session where anyone can reply.
-  4. **Reply-to-AI Validation:** Checks `session_messages` in SQLite for `active` (continue or reject `🔒` if `owner_only`), `expired_unnotified` (1x `❌` + atomic unbind), or `unbound` (ignore).
+  1. **Role Resolution (`src/shared/rbac.js`):** Resolves `owner` (`.env` immutable root of trust), `mod` (SQLite `bot_roles` + `lid_map`), or `user`.
+  2. **Built-in Commands & Access Control:** Owner commands (`!model`, `!ttl`, `!access`, `!flush`, `!mod`, `!alerts`) always work even in muted/non-whitelisted chats. Mod commands (`!mute`, `!unmute`, `!blockuser`, `!chats`, `!groups`, `!status`, `!sessions`, `!groupstatus`, `!audit`) work within assigned scope. Regular user built-in commands (`!help`, `!memory`, `!schedules`, `!trigger`, `!end`) are strictly blocked when the user is blocked, chat is muted, or chat is outside whitelist.
+  3. **AI Triggers:** `!agent` / `!ai` start a sandboxed (`📦`) session everywhere. Owner bypasses `!mute` consistently (like `whitelist`). Owner `!admin` / `!agent --elevated` starts `owner_admin` (`🔒`); Owner `!eai` / `!eagent` / `!sadmin` / `!sudo` starts `owner_shared` (`🔓` with deterministic per-turn downgrade for non-owners); Mod Bot `!eai` / `!eagent` starts `mod_shared` (`🛡️`, 100% locked out of Bot Kitchen).
+  4. **Reply-to-AI Validation:** Checks `session_messages` in SQLite **and verifies same-chat equivalence (`boundSession.chatJid === msg.chatJid`)** before continuing or rejecting `🔒` / firing 1x `❌`.
 
 ---
 

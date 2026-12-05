@@ -10,6 +10,20 @@ import {
 } from "./memory-engine.js";
 import { MessageScheduler } from "./scheduler.js";
 import { isDeniedPath, resolveRealPathSafe } from "./sandbox-guard-hook.js";
+import {
+  areEquivalentChats,
+  canAccessTargetChat,
+  computeEffectiveTier,
+  expandEquivalentJids,
+  getOwnerPrivateDmJids,
+  isChatInModScope,
+  isOwnerPrivateDm,
+  isValidWhatsAppJid,
+  normalizeJidLower,
+  normalizeSessionTier,
+  resolveSenderRole
+} from "../shared/rbac.js";
+import { MODEL_SHORTCUTS, parseDurationMs, parseModelCommandArgs } from "../shared/config.js";
 
 /**
  * Checks that `targetPath` strictly resides inside one of the allowed base directories
@@ -31,40 +45,68 @@ export function isPathInsideAny(targetPath, allowedBases, rootDir) {
 }
 
 /**
- * Authenticated Loopback HTTP Bridge hosted by agent-daemon for wa-mcp-server.js.
- * Every agy process receives a unique Bearer token whose security scope
- * (sessionId, chatJid, isElevated, sandboxDir) is enforced strictly server-side.
+ * Authenticated Loopback HTTP Bridge hosted by agent-daemon for wa-mcp-server.js
+ * and sandbox-guard-hook.js.
+ *
+ * Security Invariants (v2.2):
+ * - Every agy process receives a unique Bearer token bound to (sessionId, chatJid, sessionTier, sandboxDir).
+ * - EVERY tool call is authorized per-turn via `effectiveTier = min(sessionTier, turnSender.botRole)`.
+ * - Non-owner turns inside Owner Shared (`!eai`) sessions deterministically downgrade to `sandboxed` (or `mod`).
+ * - Cross-chat sends NEVER bind target messages to the source session's reply listener (prevents session hijack).
+ * - Sensitive, cross-chat, moderation, and denied actions are recorded in SQLite `audit_logs` & alert Owner DM.
  */
 export class BridgeServer {
-  constructor({ config, db, gatewayCall, getDaemonStatus, scheduler = null, logger = console }) {
+  constructor({
+    config,
+    db,
+    gatewayCall,
+    getDaemonStatus,
+    scheduler = null,
+    getSessionManager = null,
+    ownerAlerts = null,
+    logger = console
+  }) {
     this.config = config;
     this.db = db;
     this.gatewayCall = gatewayCall;
     this.getDaemonStatus = getDaemonStatus;
     this.scheduler =
       scheduler || (db ? new MessageScheduler({ db, config, gatewayCall, logger }) : null);
+    this.getSessionManager = getSessionManager;
+    this.ownerAlerts = ownerAlerts;
     this.logger = logger;
 
-    this.tokens = new Map(); // token -> { bound, sessionId, chatJid, isOwner, isElevated, sandboxDir, activeFeedback, disabled }
+    this.tokens = new Map();
     this.server = null;
   }
 
   registerToken(token, meta = {}) {
+    const sessionTier = normalizeSessionTier(meta.sessionTier, {
+      isElevated: Boolean(meta.isElevated),
+      ownerOnly: Boolean(meta.ownerOnly)
+    });
     this.tokens.set(token, {
       bound: Boolean(meta.bound),
       sessionId: meta.sessionId || null,
       chatJid: meta.chatJid || null,
       isOwner: Boolean(meta.isOwner),
       isElevated: Boolean(meta.isElevated),
+      ownerOnly: Boolean(meta.ownerOnly),
+      sessionTier,
       sandboxDir: meta.sandboxDir || null,
       activeFeedback: meta.activeFeedback || null,
       turnSender: null,
+      reconCount: 0,
       disabled: Boolean(meta.disabled)
     });
   }
 
   bindToken(token, scope) {
     const existing = this.tokens.get(token) || {};
+    const sessionTier = normalizeSessionTier(scope.sessionTier, {
+      isElevated: Boolean(scope.isElevated),
+      ownerOnly: Boolean(scope.ownerOnly)
+    });
     this.tokens.set(token, {
       ...existing,
       bound: true,
@@ -73,6 +115,8 @@ export class BridgeServer {
       chatJid: scope.chatJid,
       isOwner: Boolean(scope.isOwner),
       isElevated: Boolean(scope.isElevated),
+      ownerOnly: Boolean(scope.ownerOnly),
+      sessionTier,
       sandboxDir: scope.sandboxDir || existing.sandboxDir || null
     });
   }
@@ -83,12 +127,15 @@ export class BridgeServer {
   }
 
   /**
-   * Binds the verified sender identity of the CURRENT turn (critical for collaborative group sessions
-   * so a non-admin replying to an admin's session can NEVER inherit group admin rights!).
+   * Binds the verified sender identity of the CURRENT turn (critical for collaborative sessions
+   * AND Shared Elevated `!eai` sessions so non-owners can NEVER inherit Owner or Group Admin rights!).
    */
   setTokenTurnSender(token, senderMeta) {
     const entry = this.tokens.get(token);
-    if (entry) entry.turnSender = senderMeta || null;
+    if (entry) {
+      entry.turnSender = senderMeta || null;
+      entry.reconCount = 0;
+    }
   }
 
   setTokenDisabled(token, disabled) {
@@ -116,46 +163,141 @@ export class BridgeServer {
     return { ok: true, ctx };
   }
 
-  _checkChatScope(ctx, targetJid) {
-    if (ctx.isElevated) return null;
-    if (!ctx.chatJid) return "Forbidden: Sandboxed session missing chat scope";
-    const normTarget = String(targetJid || "").trim().toLowerCase();
-    const normAllowed = String(ctx.chatJid).trim().toLowerCase();
-    if (normTarget !== normAllowed) {
-      return `Security Violation: Sandboxed session is strictly locked to chat '${ctx.chatJid}'.`;
-    }
-    return null;
+  /**
+   * Computes deterministic effective privilege for the CURRENT turn.
+   * Never trusts `ctx.isElevated` alone — always intersects with verified `ctx.turnSender`.
+   */
+  _getEffectiveAuth(ctx) {
+    const sessionTier = normalizeSessionTier(ctx.sessionTier, {
+      isElevated: ctx.isElevated,
+      ownerOnly: ctx.ownerOnly
+    });
+
+    const sender = ctx.turnSender || null;
+    const roleInfo = sender
+      ? resolveSenderRole(sender, { config: this.config, db: this.db })
+      : { role: "user", isOwner: false, isMod: false, scopeType: "none", allowedChats: [], modRecord: null };
+
+    const effectiveTier = computeEffectiveTier(sessionTier, roleInfo.role);
+
+    return {
+      sessionTier,
+      turnRole: roleInfo.role,
+      isOwnerTurn: roleInfo.isOwner,
+      isModTurn: roleInfo.isMod,
+      effectiveTier,
+      modScope: roleInfo.isMod
+        ? { scopeType: roleInfo.scopeType, allowedChats: roleInfo.allowedChats }
+        : null,
+      sender: sender || { senderJid: null, senderLid: null, senderName: null, isOwner: false }
+    };
+  }
+
+  _audit(ctx, eff, { targetChatJid = null, channel = "mcp", action, paramsSummary = null, outcome = "allowed", reason = null }) {
+    try {
+      this.db?.recordAuditLog?.({
+        actorJid: eff?.sender?.senderJid || eff?.sender?.senderLid || null,
+        actorName: eff?.sender?.senderName || null,
+        actorRole: eff?.turnRole || "user",
+        sourceChatJid: ctx?.chatJid || null,
+        targetChatJid: targetChatJid || ctx?.chatJid || null,
+        channel,
+        action,
+        paramsSummary,
+        outcome,
+        reason,
+        sessionId: ctx?.sessionId || null
+      });
+    } catch {}
+  }
+
+  _notifyOwnerIfNeeded(ctx, eff, { category = "ops", severity = "info", title, targetChatJid = null, detail = "" }) {
+    if (!this.ownerAlerts) return;
+    this.ownerAlerts
+      .notify({
+        category,
+        severity,
+        title,
+        actorName: eff?.sender?.senderName || null,
+        actorJid: eff?.sender?.senderJid || eff?.sender?.senderLid || null,
+        actorRole: eff?.turnRole || "user",
+        sourceChatJid: ctx?.chatJid || null,
+        targetChatJid: targetChatJid || ctx?.chatJid || null,
+        detail
+      })
+      .catch(() => {});
+  }
+
+  _checkChatScope(ctx, targetJid, eff = null) {
+    const auth = eff || this._getEffectiveAuth(ctx);
+    const check = canAccessTargetChat({
+      effectiveTier: auth.effectiveTier,
+      sessionChatJid: ctx.chatJid,
+      targetChatJid: targetJid,
+      modScope: auth.modScope,
+      config: this.config,
+      db: this.db
+    });
+    return check.ok ? null : check.reason;
   }
 
   _isSameChat(ctx, rowChatJid, rowChatAlt = null) {
-    if (ctx.isElevated) return true;
     const ctxChat = String(ctx.chatJid || "").trim().toLowerCase();
     if (!ctxChat) return false;
     const candidates = [rowChatJid, rowChatAlt]
       .map((v) => String(v || "").trim().toLowerCase())
       .filter(Boolean);
     if (candidates.length === 0) return false;
-    if (candidates.includes(ctxChat)) return true;
-
-    const eqSet = this.db?.resolveEquivalentChatJids?.(ctxChat);
-    if (eqSet && eqSet.size > 0) {
-      return candidates.some((c) => eqSet.has(c));
-    }
-    return false;
+    return candidates.some((c) => areEquivalentChats(ctxChat, c, this.db));
   }
 
-  _resolveAllowedMediaPath(ctx, filePath) {
-    const allowedBases = ctx.isElevated
-      ? [this.config.sandboxDir, this.config.tempMediaDir]
-      : [ctx.sandboxDir, this.config.tempMediaDir];
+  _recordOutboundIfSameChat(ctx, eff, to, messageIds, meta = {}) {
+    const ids = Array.isArray(messageIds) ? messageIds.filter(Boolean) : messageIds ? [messageIds] : [];
+    const sameChat = areEquivalentChats(to, ctx.chatJid, this.db);
+    if (sameChat) {
+      if (ctx.activeFeedback) {
+        ctx.activeFeedback.recordOutbound(ids, meta);
+      } else {
+        for (const id of ids) this.db?.bindBotMessageToSession(id, ctx.sessionId, to);
+      }
+      return;
+    }
 
-    const baseRoot = ctx.isElevated ? this.config.rootDir : ctx.sandboxDir || this.config.sandboxDir;
+    // Cross-chat outbound message:
+    // NEVER bind to source session's reply listener or edit with source session's footer (prevents CRIT-03 hijack!).
+    this._audit(ctx, eff, {
+      targetChatJid: to,
+      action: `cross_chat_${meta.kind || "send"}`,
+      paramsSummary: { to, kind: meta.kind, preview: meta.text ? String(meta.text).slice(0, 80) : null },
+      outcome: "allowed"
+    });
+    if (eff.turnRole === "mod") {
+      this._notifyOwnerIfNeeded(ctx, eff, {
+        category: "mod_cross_chat",
+        severity: "info",
+        title: `Mod mengirim ${meta.kind || "pesan"} lintas-chat`,
+        targetChatJid: to,
+        detail: meta.text ? String(meta.text).slice(0, 120) : `kind=${meta.kind || "message"}`
+      });
+    }
+  }
+
+  _resolveAllowedMediaPath(ctx, filePath, eff = null) {
+    const auth = eff || this._getEffectiveAuth(ctx);
+    const isOwnerFull = auth.effectiveTier === "owner";
+
+    // Only verified Owner turns may reference raw temp/media or global sandboxDir.
+    // Sandboxed & Mod turns are strictly confined to their OWN session sandboxDir (staged inbox/ + workspace).
+    const allowedBases = isOwnerFull
+      ? [this.config.sandboxDir, this.config.tempMediaDir]
+      : [ctx.sandboxDir];
+
+    const baseRoot = isOwnerFull ? this.config.rootDir : ctx.sandboxDir || this.config.sandboxDir;
     const candidate =
       isPathInsideAny(filePath, allowedBases, baseRoot) ||
-      isPathInsideAny(filePath, allowedBases, this.config.rootDir);
+      (isOwnerFull ? isPathInsideAny(filePath, allowedBases, this.config.rootDir) : null);
     if (!candidate) return null;
 
-    // Resolve symlinks and verify realpath still resides strictly within allowed bases & not denied
     const real = resolveRealPathSafe(candidate, baseRoot);
     if (!real) return null;
     const realAllowedBases = allowedBases
@@ -164,28 +306,22 @@ export class BridgeServer {
     const safeReal = isPathInsideAny(real, realAllowedBases, baseRoot);
     if (!safeReal) return null;
 
-    if (!ctx.isElevated) {
-      const isTempMedia = Boolean(
-        isPathInsideAny(
-          safeReal,
-          [resolveRealPathSafe(this.config.tempMediaDir, this.config.rootDir) || this.config.tempMediaDir],
-          this.config.rootDir
-        )
-      );
-      if (!isTempMedia) {
-        const denied = isDeniedPath(safeReal, {
-          botRoot: this.config.rootDir,
-          sandboxDir: ctx.sandboxDir
-        });
-        if (denied) return null;
-      }
+    if (!isOwnerFull) {
+      const denied = isDeniedPath(safeReal, {
+        botRoot: this.config.rootDir,
+        sandboxDir: ctx.sandboxDir,
+        denyBotKitchen: true
+      });
+      if (denied) return null;
     }
 
     return safeReal;
   }
 
-  _mediaBoundaryError(ctx, label = "Media", filePath = "") {
-    const hintDir = ctx.isElevated ? this.config.sandboxDir : ctx.sandboxDir || this.config.sandboxDir;
+  _mediaBoundaryError(ctx, label = "Media", filePath = "", eff = null) {
+    const auth = eff || this._getEffectiveAuth(ctx);
+    const hintDir =
+      auth.effectiveTier === "owner" ? this.config.sandboxDir : ctx.sandboxDir || this.config.sandboxDir;
     return `Security Violation: ${label} path '${filePath}' berada di luar batas sandbox sesi. Simpan atau salin file ke '${hintDir}' lalu panggil ulang tool ini.`;
   }
 
@@ -226,11 +362,61 @@ export class BridgeServer {
       return this._json(res, auth.status, { error: auth.error });
     }
     const { ctx } = auth;
+    const eff = this._getEffectiveAuth(ctx);
     const { method, url } = req;
 
     try {
+      // Internal read-only endpoint queried by sandbox-guard-hook.js on EVERY tool call
+      if (method === "GET" && url === "/internal/turn-policy") {
+        const allowShell = !(eff.sessionTier === "owner_shared" && eff.effectiveTier !== "owner");
+        return this._json(res, 200, {
+          ok: true,
+          sessionId: ctx.sessionId,
+          chatJid: ctx.chatJid,
+          sessionTier: eff.sessionTier,
+          turnRole: eff.turnRole,
+          effectiveTier: eff.effectiveTier,
+          sandboxDir: ctx.sandboxDir,
+          botRoot: this.config.rootDir,
+          denyBotKitchen: eff.effectiveTier !== "owner",
+          allowWriteOutsideSandbox: eff.effectiveTier === "owner",
+          allowShell
+        });
+      }
+
       if (method === "GET" && url === "/status") {
+        // Regular sandboxed users must not inspect global bot telemetry
+        if (eff.effectiveTier === "sandboxed") {
+          this._audit(ctx, eff, { action: "wa_status", outcome: "denied", reason: "requires_mod_or_owner" });
+          return this._json(res, 403, {
+            error: "Security Violation: wa_status hanya tersedia untuk Mod Bot atau Owner Bot."
+          });
+        }
+
         const status = this.getDaemonStatus ? await this.getDaemonStatus() : { ok: true };
+        if (eff.effectiveTier === "mod") {
+          return this._json(res, 200, {
+            ok: true,
+            scope: eff.modScope?.scopeType || "global",
+            daemon: {
+              status: status?.daemon?.status,
+              uptimeSeconds: status?.daemon?.uptimeSeconds,
+              activeSessions: status?.daemon?.activeSessions,
+              maxActiveSessions: status?.daemon?.maxActiveSessions,
+              sessionTtlLabel: status?.daemon?.sessionTtlLabel
+            },
+            gateway: {
+              state: status?.gateway?.state,
+              effectiveBotMode: status?.gateway?.effectiveBotMode
+            },
+            database: {
+              chats: status?.database?.chats,
+              mutedChats: status?.database?.mutedChats,
+              pendingSchedules: status?.database?.pendingSchedules,
+              memories: status?.database?.memories
+            }
+          });
+        }
         return this._json(res, 200, status);
       }
 
@@ -239,6 +425,27 @@ export class BridgeServer {
       }
 
       const body = await this._readJsonBody(req);
+
+      // Internal audit hook callback from sandbox-guard-hook.js
+      if (url === "/internal/hook-audit") {
+        const toolName = String(body.toolName || "unknown");
+        const target = String(body.target || "").slice(0, 180);
+        const reason = String(body.reason || "denied_by_hook");
+        this._audit(ctx, eff, {
+          channel: "hook",
+          action: `hook_deny:${toolName}`,
+          paramsSummary: { toolName, target, sessionTier: eff.sessionTier, effectiveTier: eff.effectiveTier },
+          outcome: "denied",
+          reason
+        });
+        this._notifyOwnerIfNeeded(ctx, eff, {
+          category: "security",
+          severity: "critical",
+          title: `Security Hook memblokir ${toolName}`,
+          detail: `${reason}${target ? ` | target: ${target}` : ""}`
+        });
+        return this._json(res, 200, { ok: true });
+      }
 
       const outboundWriteRoutes = new Set([
         "/send-message",
@@ -259,7 +466,10 @@ export class BridgeServer {
         "/memory-save",
         "/memory-delete",
         "/schedule-message",
-        "/cancel-schedule"
+        "/cancel-schedule",
+        "/admin-settings",
+        "/admin-sessions",
+        "/admin-roles"
       ]);
 
       if (ctx.disabled && outboundWriteRoutes.has(url)) {
@@ -271,30 +481,32 @@ export class BridgeServer {
       if (url === "/send-message") {
         const { to, text, quoteMessageId, mentions } = body;
         if (!to || !text) return this._json(res, 400, { error: "Missing required fields: to, text" });
-        const deny = this._checkChatScope(ctx, to);
-        if (deny) return this._json(res, 403, { error: deny });
+        const deny = this._checkChatScope(ctx, to, eff);
+        if (deny) {
+          this._audit(ctx, eff, { targetChatJid: to, action: "wa_send_message", outcome: "denied", reason: deny });
+          return this._json(res, 403, { error: deny });
+        }
 
         const result = await this.gatewayCall("send_message", { to, text, quoteMessageId, mentions });
         const ids = result?.messageIds?.length ? result.messageIds : result?.messageId ? [result.messageId] : [];
-        if (ctx.activeFeedback) {
-          ctx.activeFeedback.recordOutbound(ids, { kind: "text", text });
-        } else {
-          for (const id of ids) this.db?.bindBotMessageToSession(id, ctx.sessionId, to);
-        }
+        this._recordOutboundIfSameChat(ctx, eff, to, ids, { kind: "text", text });
         return this._json(res, 200, result);
       }
 
       if (url === "/send-media") {
         const { to, filePath, caption, mimetype, fileName, asDocument, ptt, quoteMessageId } = body;
         if (!to || !filePath) return this._json(res, 400, { error: "Missing required fields: to, filePath" });
-        const deny = this._checkChatScope(ctx, to);
-        if (deny) return this._json(res, 403, { error: deny });
+        const deny = this._checkChatScope(ctx, to, eff);
+        if (deny) {
+          this._audit(ctx, eff, { targetChatJid: to, action: "wa_send_media", outcome: "denied", reason: deny });
+          return this._json(res, 403, { error: deny });
+        }
 
-        const safePath = this._resolveAllowedMediaPath(ctx, filePath);
+        const safePath = this._resolveAllowedMediaPath(ctx, filePath, eff);
         if (!safePath) {
-          return this._json(res, 403, {
-            error: this._mediaBoundaryError(ctx, "Media", filePath)
-          });
+          const errMsg = this._mediaBoundaryError(ctx, "Media", filePath, eff);
+          this._audit(ctx, eff, { targetChatJid: to, action: "wa_send_media", outcome: "denied", reason: errMsg });
+          return this._json(res, 403, { error: errMsg });
         }
 
         const result = await this.gatewayCall(
@@ -312,11 +524,7 @@ export class BridgeServer {
           55000
         );
         if (result?.messageId) {
-          if (ctx.activeFeedback) {
-            ctx.activeFeedback.recordOutbound(result.messageId, { kind: "media", text: caption || null });
-          } else {
-            this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
-          }
+          this._recordOutboundIfSameChat(ctx, eff, to, result.messageId, { kind: "media", text: caption || null });
         }
         return this._json(res, 200, result);
       }
@@ -324,13 +532,13 @@ export class BridgeServer {
       if (url === "/send-sticker") {
         const { to, filePath, quoteMessageId, packName, author, emojis } = body;
         if (!to || !filePath) return this._json(res, 400, { error: "Missing required fields: to, filePath" });
-        const deny = this._checkChatScope(ctx, to);
+        const deny = this._checkChatScope(ctx, to, eff);
         if (deny) return this._json(res, 403, { error: deny });
 
-        const safePath = this._resolveAllowedMediaPath(ctx, filePath);
+        const safePath = this._resolveAllowedMediaPath(ctx, filePath, eff);
         if (!safePath) {
           return this._json(res, 403, {
-            error: this._mediaBoundaryError(ctx, "Sticker", filePath)
+            error: this._mediaBoundaryError(ctx, "Sticker", filePath, eff)
           });
         }
 
@@ -347,11 +555,7 @@ export class BridgeServer {
           55000
         );
         if (result?.messageId) {
-          if (ctx.activeFeedback) {
-            ctx.activeFeedback.recordOutbound(result.messageId, { kind: "sticker" });
-          } else {
-            this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
-          }
+          this._recordOutboundIfSameChat(ctx, eff, to, result.messageId, { kind: "sticker" });
         }
         return this._json(res, 200, result);
       }
@@ -361,18 +565,54 @@ export class BridgeServer {
         if (!to || !messageId || !text) {
           return this._json(res, 400, { error: "Missing required fields: to, messageId, text" });
         }
-        const deny = this._checkChatScope(ctx, to);
+        const deny = this._checkChatScope(ctx, to, eff);
         if (deny) return this._json(res, 403, { error: deny });
-        const result = await this.gatewayCall("edit_message", { to, messageId, text, mentions });
+
+        // Enforce bot-message ownership (fromMe=true) before calling gateway
+        const msgRow = this.db?.getMessageById(messageId);
+        if (msgRow && !msgRow.fromMe) {
+          return this._json(res, 403, {
+            error: "Security Violation: wa_edit_message hanya boleh mengedit pesan milik bot sendiri."
+          });
+        }
+
+        const result = await this.gatewayCall("edit_message", {
+          to,
+          messageId,
+          text,
+          mentions,
+          requireFromMe: true
+        });
         return this._json(res, 200, result);
       }
 
       if (url === "/delete-message") {
         const { to, messageId } = body;
         if (!to || !messageId) return this._json(res, 400, { error: "Missing required fields: to, messageId" });
-        const deny = this._checkChatScope(ctx, to);
+        const deny = this._checkChatScope(ctx, to, eff);
         if (deny) return this._json(res, 403, { error: deny });
-        const result = await this.gatewayCall("delete_message", { to, messageId });
+
+        // Prevent regular members from bypassing Group Admin RBAC by deleting others' messages via wa_delete_message!
+        const msgRow = this.db?.getMessageById(messageId);
+        if (msgRow && !msgRow.fromMe) {
+          this._audit(ctx, eff, {
+            targetChatJid: to,
+            action: "wa_delete_message",
+            paramsSummary: { messageId },
+            outcome: "denied",
+            reason: "not_bot_message"
+          });
+          return this._json(res, 403, {
+            error:
+              "Security Violation: wa_delete_message hanya boleh menghapus pesan milik bot sendiri. Gunakan wa_group_admin(delete_member_message) untuk moderasi pesan member."
+          });
+        }
+
+        const result = await this.gatewayCall("delete_message", {
+          to,
+          messageId,
+          requireFromMe: true
+        });
         return this._json(res, 200, result);
       }
 
@@ -381,15 +621,11 @@ export class BridgeServer {
         if (!to || !name || !Array.isArray(values) || values.length < 2) {
           return this._json(res, 400, { error: "Missing required fields: to, name, values (>=2)" });
         }
-        const deny = this._checkChatScope(ctx, to);
+        const deny = this._checkChatScope(ctx, to, eff);
         if (deny) return this._json(res, 403, { error: deny });
         const result = await this.gatewayCall("send_poll", { to, name, values, selectableCount });
         if (result?.messageId) {
-          if (ctx.activeFeedback) {
-            ctx.activeFeedback.recordOutbound(result.messageId, { kind: "poll" });
-          } else {
-            this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
-          }
+          this._recordOutboundIfSameChat(ctx, eff, to, result.messageId, { kind: "poll", text: name });
         }
         return this._json(res, 200, result);
       }
@@ -397,7 +633,7 @@ export class BridgeServer {
       if (url === "/set-presence") {
         const { to, presence, ttlMs } = body;
         if (!to || !presence) return this._json(res, 400, { error: "Missing required fields: to, presence" });
-        const deny = this._checkChatScope(ctx, to);
+        const deny = this._checkChatScope(ctx, to, eff);
         if (deny) return this._json(res, 403, { error: deny });
         const result = await this.gatewayCall("set_presence", {
           to,
@@ -412,7 +648,7 @@ export class BridgeServer {
         const { to, messageId, emoji, key } = body;
         const target = to || key?.remoteJid;
         if (!target) return this._json(res, 400, { error: "Missing required field: to" });
-        const deny = this._checkChatScope(ctx, target);
+        const deny = this._checkChatScope(ctx, target, eff);
         if (deny) return this._json(res, 403, { error: deny });
         const result = await this.gatewayCall("send_reaction", { to: target, messageId, emoji, key });
         return this._json(res, 200, result);
@@ -421,7 +657,7 @@ export class BridgeServer {
       if (url === "/group-info") {
         const { groupJid } = body;
         if (!groupJid) return this._json(res, 400, { error: "Missing required field: groupJid" });
-        const deny = this._checkChatScope(ctx, groupJid);
+        const deny = this._checkChatScope(ctx, groupJid, eff);
         if (deny) return this._json(res, 403, { error: deny });
         const result = await this.gatewayCall("group_info", { groupJid });
         return this._json(res, 200, result);
@@ -430,13 +666,35 @@ export class BridgeServer {
       if (url === "/check-number") {
         const { phone, includeProfile = true } = body;
         if (!phone) return this._json(res, 400, { error: "Missing required field: phone" });
+        if (eff.effectiveTier === "sandboxed") {
+          ctx.reconCount = (ctx.reconCount || 0) + 1;
+          if (ctx.reconCount > 5) {
+            return this._json(res, 429, {
+              error: "Rate Limit: Maksimal 5 pemeriksaan nomor/profil per turn pada mode sandboxed."
+            });
+          }
+        }
         const result = await this.gatewayCall("check_number", { phone, includeProfile });
         return this._json(res, 200, result);
       }
 
       if (url === "/chat-context") {
         const requestedChat = body.chatJid || ctx.chatJid;
-        const effectiveChat = ctx.isElevated ? requestedChat : ctx.chatJid;
+        let effectiveChat = ctx.chatJid;
+        if (body.chatJid && !areEquivalentChats(body.chatJid, ctx.chatJid, this.db)) {
+          const deny = this._checkChatScope(ctx, body.chatJid, eff);
+          if (deny) {
+            if (eff.effectiveTier === "sandboxed") {
+              effectiveChat = ctx.chatJid;
+            } else {
+              this._audit(ctx, eff, { targetChatJid: body.chatJid, action: "wa_chat_context", outcome: "denied", reason: deny });
+              return this._json(res, 403, { error: deny });
+            }
+          } else {
+            effectiveChat = requestedChat;
+            this._audit(ctx, eff, { targetChatJid: effectiveChat, action: "wa_chat_context", outcome: "allowed" });
+          }
+        }
         if (!effectiveChat) return this._json(res, 400, { error: "Missing chatJid" });
         const rows = this.db.getChatContext({
           chatJid: effectiveChat,
@@ -451,7 +709,27 @@ export class BridgeServer {
 
       if (url === "/search-messages") {
         const requestedChat = body.chatJid || ctx.chatJid;
-        const effectiveChat = ctx.isElevated ? requestedChat : ctx.chatJid;
+        let effectiveChat = ctx.chatJid;
+        if (body.chatJid && !areEquivalentChats(body.chatJid, ctx.chatJid, this.db)) {
+          const deny = this._checkChatScope(ctx, body.chatJid, eff);
+          if (deny) {
+            if (eff.effectiveTier === "sandboxed") {
+              // Backwards-compatible sandbox behavior: silently pin search to own chatJid
+              effectiveChat = ctx.chatJid;
+            } else {
+              this._audit(ctx, eff, { targetChatJid: body.chatJid, action: "wa_search_messages", outcome: "denied", reason: deny });
+              return this._json(res, 403, { error: deny });
+            }
+          } else {
+            effectiveChat = requestedChat;
+            this._audit(ctx, eff, {
+              targetChatJid: effectiveChat,
+              action: "wa_search_messages",
+              paramsSummary: { query: body.query || "" },
+              outcome: "allowed"
+            });
+          }
+        }
         const rows = this.db.searchMessages({
           chatJid: effectiveChat,
           query: body.query || "",
@@ -467,17 +745,29 @@ export class BridgeServer {
         const { messageId } = body;
         if (!messageId) return this._json(res, 400, { error: "Missing required field: messageId" });
 
-        // Enforce chat scope for sandboxed sessions before triggering gateway download
-        if (!ctx.isElevated) {
+        let expectedChatJids = null;
+        if (eff.effectiveTier !== "owner") {
           const msgRow = this.db.getMessageById(messageId);
-          if (msgRow && !this._isSameChat(ctx, msgRow.chatJid, msgRow.chatAlt)) {
-            return this._json(res, 403, {
-              error: "Security Violation: Cannot download media from another chat in sandboxed mode."
-            });
+          if (msgRow) {
+            const targetChat = msgRow.chatJid || msgRow.chatAlt;
+            const deny = this._checkChatScope(ctx, targetChat, eff);
+            if (deny) {
+              this._audit(ctx, eff, { targetChatJid: targetChat, action: "wa_get_media", outcome: "denied", reason: deny });
+              return this._json(res, 403, {
+                error: "Security Violation: Cannot download media from outside your authorized chat scope."
+              });
+            }
+          } else if (eff.effectiveTier === "sandboxed") {
+            // Fail-closed: if not indexed in SQLite, require wa-gateway to verify remoteJid in memoryStore!
+            expectedChatJids = [...expandEquivalentJids([ctx.chatJid], this.db)];
+          } else if (eff.effectiveTier === "mod" && eff.modScope?.scopeType === "chats") {
+            expectedChatJids = [
+              ...expandEquivalentJids([ctx.chatJid, ...(eff.modScope.allowedChats || [])], this.db)
+            ];
           }
         }
 
-        const result = await this.gatewayCall("download_media", { messageId }, 55000);
+        const result = await this.gatewayCall("download_media", { messageId, expectedChatJids }, 55000);
         if (result?.ok && result.data && ctx.sandboxDir) {
           const srcAbs = result.data.absolutePath
             ? result.data.absolutePath
@@ -506,7 +796,16 @@ export class BridgeServer {
 
       if (url === "/session-history") {
         const requestedChat = body.chatJid || ctx.chatJid;
-        const effectiveChat = ctx.isElevated ? requestedChat : ctx.chatJid;
+        let effectiveChat = ctx.chatJid;
+        if (body.chatJid && !areEquivalentChats(body.chatJid, ctx.chatJid, this.db)) {
+          const deny = this._checkChatScope(ctx, body.chatJid, eff);
+          if (deny) {
+            if (eff.effectiveTier === "sandboxed") effectiveChat = ctx.chatJid;
+            else return this._json(res, 403, { error: deny });
+          } else {
+            effectiveChat = requestedChat;
+          }
+        }
         const overviews = this.db.getRecentOverviews(effectiveChat, body.limit ?? 5);
         return this._json(res, 200, { ok: true, chatJid: effectiveChat, overviews });
       }
@@ -516,7 +815,7 @@ export class BridgeServer {
         if (!to || !name || !startDate) {
           return this._json(res, 400, { error: "Missing required fields: to, name, startDate" });
         }
-        const deny = this._checkChatScope(ctx, to);
+        const deny = this._checkChatScope(ctx, to, eff);
         if (deny) return this._json(res, 403, { error: deny });
         const result = await this.gatewayCall("send_event", {
           to,
@@ -529,8 +828,7 @@ export class BridgeServer {
           extraGuestsAllowed
         });
         if (result?.messageId) {
-          if (ctx.activeFeedback) ctx.activeFeedback.recordOutbound(result.messageId, { kind: "event" });
-          else this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
+          this._recordOutboundIfSameChat(ctx, eff, to, result.messageId, { kind: "event", text: name });
         }
         return this._json(res, 200, result);
       }
@@ -540,7 +838,7 @@ export class BridgeServer {
         if (!to || latitude === undefined || longitude === undefined) {
           return this._json(res, 400, { error: "Missing required fields: to, latitude, longitude" });
         }
-        const deny = this._checkChatScope(ctx, to);
+        const deny = this._checkChatScope(ctx, to, eff);
         if (deny) return this._json(res, 403, { error: deny });
         const result = await this.gatewayCall("send_location", {
           to,
@@ -551,8 +849,7 @@ export class BridgeServer {
           quoteMessageId
         });
         if (result?.messageId) {
-          if (ctx.activeFeedback) ctx.activeFeedback.recordOutbound(result.messageId, { kind: "location" });
-          else this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
+          this._recordOutboundIfSameChat(ctx, eff, to, result.messageId, { kind: "location" });
         }
         return this._json(res, 200, result);
       }
@@ -562,7 +859,7 @@ export class BridgeServer {
         if (!to || !fullName || !phone) {
           return this._json(res, 400, { error: "Missing required fields: to, fullName, phone" });
         }
-        const deny = this._checkChatScope(ctx, to);
+        const deny = this._checkChatScope(ctx, to, eff);
         if (deny) return this._json(res, 403, { error: deny });
         const result = await this.gatewayCall("send_contact", {
           to,
@@ -572,8 +869,7 @@ export class BridgeServer {
           quoteMessageId
         });
         if (result?.messageId) {
-          if (ctx.activeFeedback) ctx.activeFeedback.recordOutbound(result.messageId, { kind: "contact" });
-          else this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
+          this._recordOutboundIfSameChat(ctx, eff, to, result.messageId, { kind: "contact" });
         }
         return this._json(res, 200, result);
       }
@@ -581,6 +877,14 @@ export class BridgeServer {
       if (url === "/get-profile-picture") {
         const { target, highRes = true } = body;
         if (!target) return this._json(res, 400, { error: "Missing required field: target" });
+        if (eff.effectiveTier === "sandboxed") {
+          ctx.reconCount = (ctx.reconCount || 0) + 1;
+          if (ctx.reconCount > 5) {
+            return this._json(res, 429, {
+              error: "Rate Limit: Maksimal 5 permintaan profil/nomor per turn pada mode sandboxed."
+            });
+          }
+        }
         const result = await this.gatewayCall("get_profile_picture", { target, highRes });
         if (result?.ok && result.data?.hasProfilePicture && ctx.sandboxDir) {
           const srcAbs = result.data.absolutePath;
@@ -607,22 +911,32 @@ export class BridgeServer {
         if (!to || !messageId) {
           return this._json(res, 400, { error: "Missing required fields: to, messageId" });
         }
-        const deny = this._checkChatScope(ctx, to);
+        const deny = this._checkChatScope(ctx, to, eff);
         if (deny) return this._json(res, 403, { error: deny });
 
-        if (!ctx.isElevated) {
+        let expectedChatJids = null;
+        if (eff.effectiveTier !== "owner") {
           const msgRow = this.db.getMessageById(messageId);
-          if (msgRow && !this._isSameChat(ctx, msgRow.chatJid, msgRow.chatAlt)) {
-            return this._json(res, 403, {
-              error: "Security Violation: Cannot forward messages from another chat in sandboxed mode."
-            });
+          if (msgRow) {
+            const srcChat = msgRow.chatJid || msgRow.chatAlt;
+            const srcDeny = this._checkChatScope(ctx, srcChat, eff);
+            if (srcDeny) {
+              return this._json(res, 403, {
+                error: "Security Violation: Cannot forward messages from outside your authorized chat scope."
+              });
+            }
+          } else if (eff.effectiveTier === "sandboxed") {
+            expectedChatJids = [...expandEquivalentJids([ctx.chatJid], this.db)];
+          } else if (eff.effectiveTier === "mod" && eff.modScope?.scopeType === "chats") {
+            expectedChatJids = [
+              ...expandEquivalentJids([ctx.chatJid, ...(eff.modScope.allowedChats || [])], this.db)
+            ];
           }
         }
 
-        const result = await this.gatewayCall("forward_message", { to, messageId, force });
+        const result = await this.gatewayCall("forward_message", { to, messageId, force, expectedChatJids });
         if (result?.messageId) {
-          if (ctx.activeFeedback) ctx.activeFeedback.recordOutbound(result.messageId, { kind: "forward" });
-          else this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
+          this._recordOutboundIfSameChat(ctx, eff, to, result.messageId, { kind: "forward" });
         }
         return this._json(res, 200, result);
       }
@@ -632,12 +946,12 @@ export class BridgeServer {
         if (!to || !messageId) {
           return this._json(res, 400, { error: "Missing required fields: to, messageId" });
         }
-        const deny = this._checkChatScope(ctx, to);
+        const deny = this._checkChatScope(ctx, to, eff);
         if (deny) return this._json(res, 403, { error: deny });
 
-        // In group chats, enforce live WhatsApp Group Admin RBAC (even Owner must be group admin!)
+        // In group chats, enforce live WhatsApp Group Admin RBAC (even Owner/Mod must be group admin!)
         if (String(to).endsWith("@g.us")) {
-          const sender = ctx.turnSender;
+          const sender = eff.sender;
           if (!sender?.senderJid && !sender?.senderLid) {
             return this._json(res, 403, {
               error: "Security Violation: Missing verified sender identity for group pin."
@@ -657,6 +971,7 @@ export class BridgeServer {
         }
 
         const result = await this.gatewayCall("pin_message", { to, messageId, action, durationSeconds });
+        this._audit(ctx, eff, { targetChatJid: to, action: `wa_pin_message:${action}`, paramsSummary: { messageId }, outcome: "allowed" });
         return this._json(res, 200, result);
       }
 
@@ -668,14 +983,16 @@ export class BridgeServer {
         if (!text && !filePath) {
           return this._json(res, 400, { error: "Missing required fields: text or filePath" });
         }
-        // Strictly lock group status to current group chat (never cross-group, even if elevated!)
-        if (String(to).toLowerCase() !== String(ctx.chatJid || "").toLowerCase()) {
+
+        // Cross-group status is allowed ONLY for verified Owner/Mod (in scope); regular users locked to current group
+        const scopeDeny = this._checkChatScope(ctx, to, eff);
+        if (scopeDeny) {
           return this._json(res, 403, {
-            error: "Security Violation: Story Grup hanya dapat diunggah dari dalam grup yang bersangkutan."
+            error: "Security Violation: Story Grup hanya dapat diunggah dari dalam grup yang bersangkutan (kecuali Owner/Mod sesuai scope)."
           });
         }
 
-        const sender = ctx.turnSender;
+        const sender = eff.sender;
         if (!sender?.senderJid && !sender?.senderLid) {
           return this._json(res, 403, { error: "Security Violation: Missing verified sender identity." });
         }
@@ -698,7 +1015,7 @@ export class BridgeServer {
         });
         const roles = roleRes?.data || {};
         const isGroupAdmin = Boolean(roles.senderIsGroupAdmin);
-        const isPrivileged = Boolean(isGroupAdmin || sender.isOwner);
+        const isPrivileged = Boolean(isGroupAdmin || eff.isOwnerTurn || eff.isModTurn);
 
         if (policy === "admins" && !isGroupAdmin) {
           return this._json(res, 403, {
@@ -712,15 +1029,13 @@ export class BridgeServer {
               error: "Grup ini dalam mode Pengumuman (hanya Admin) sehingga Story Grup dibatasi untuk Admin Grup."
             });
           }
-          // Backwards-compatible membership check (allows if member or admin or mock didn't set senderIsMember=false)
-          if (roles.senderIsMember === false && !isGroupAdmin && !sender.isOwner) {
+          if (roles.senderIsMember === false && !isGroupAdmin && !eff.isOwnerTurn) {
             return this._json(res, 403, {
               error: "Security Violation: Hanya anggota aktif grup ini yang dapat memposting Story Grup."
             });
           }
         }
 
-        // Anti-spam rate limiting for non-admin/non-owner members
         const senderKey = sender.senderJid || sender.senderLid;
         if (this.db && !isPrivileged) {
           const userCooldownMs = this.config.groupStatusUserCooldownMs ?? 180000;
@@ -746,10 +1061,10 @@ export class BridgeServer {
 
         let safePath = null;
         if (filePath) {
-          safePath = this._resolveAllowedMediaPath(ctx, filePath);
+          safePath = this._resolveAllowedMediaPath(ctx, filePath, eff);
           if (!safePath) {
             return this._json(res, 403, {
-              error: this._mediaBoundaryError(ctx, "Group status media", filePath)
+              error: this._mediaBoundaryError(ctx, "Group status media", filePath, eff)
             });
           }
         }
@@ -776,8 +1091,7 @@ export class BridgeServer {
           });
         }
         if (result?.messageId) {
-          if (ctx.activeFeedback) ctx.activeFeedback.recordOutbound(result.messageId, { kind: "group_status" });
-          else this.db?.bindBotMessageToSession(result.messageId, ctx.sessionId, to);
+          this._recordOutboundIfSameChat(ctx, eff, to, result.messageId, { kind: "group_status", text: text || null });
         }
         return this._json(res, 200, result);
       }
@@ -789,17 +1103,18 @@ export class BridgeServer {
         }
         if (!action) return this._json(res, 400, { error: "Missing required field: action" });
 
-        // Strictly lock group moderation to the CURRENT group chat — never cross-group!
-        if (String(groupJid).toLowerCase() !== String(ctx.chatJid || "").toLowerCase()) {
+        // Cross-group moderation allowed ONLY for verified Owner/Mod (in scope) from elevated sessions;
+        // regular users are locked strictly to current group!
+        const scopeDeny = this._checkChatScope(ctx, groupJid, eff);
+        if (scopeDeny) {
           return this._json(res, 403, {
-            error: "Security Violation: Moderasi grup hanya boleh dijalankan dari dalam grup yang bersangkutan."
+            error: "Security Violation: Moderasi grup hanya boleh dijalankan dari dalam grup yang bersangkutan (atau oleh Owner/Mod sesuai scope)."
           });
         }
 
-        // Strict Separation of Duties:
-        // Verify LIVE against WhatsApp groupMetadata that CURRENT turn sender is a Group Admin
-        // AND the bot itself is a Group Admin. Bot Owner who is NOT a group admin is DENIED!
-        const sender = ctx.turnSender;
+        // Strict Separation of Duties ALWAYS enforced live on target groupJid:
+        // BOTH current turn sender AND bot MUST be WhatsApp Group Admins in `groupJid`!
+        const sender = eff.sender;
         if (!sender?.senderJid && !sender?.senderLid) {
           return this._json(res, 403, { error: "Security Violation: Missing verified sender identity." });
         }
@@ -811,9 +1126,15 @@ export class BridgeServer {
         });
         const roles = roleRes?.data;
         if (!roles?.senderIsGroupAdmin) {
+          this._audit(ctx, eff, {
+            targetChatJid: groupJid,
+            action: `wa_group_admin:${action}`,
+            outcome: "denied",
+            reason: "sender_not_group_admin"
+          });
           return this._json(res, 403, {
             error:
-              "Security Violation: Hanya Admin Grup WhatsApp yang berhak melakukan moderasi grup (Owner bot yang bukan admin grup tidak diizinkan)."
+              "Security Violation: Hanya Admin Grup WhatsApp yang berhak melakukan moderasi grup (Owner/Mod bot yang bukan admin grup tidak diizinkan)."
           });
         }
         if (!roles?.botIsGroupAdmin) {
@@ -832,14 +1153,42 @@ export class BridgeServer {
           messageId,
           superadminIds: roles.superadminIds || []
         });
+        this._audit(ctx, eff, {
+          targetChatJid: groupJid,
+          action: `wa_group_admin:${action}`,
+          paramsSummary: { participants, subject, enabled, messageId },
+          outcome: "allowed"
+        });
+        if (eff.turnRole === "mod") {
+          this._notifyOwnerIfNeeded(ctx, eff, {
+            category: "mod_ops",
+            severity: "info",
+            title: `Mod menjalankan wa_group_admin (${action})`,
+            targetChatJid: groupJid,
+            detail: JSON.stringify({ participants, subject, enabled }).slice(0, 180)
+          });
+        }
         return this._json(res, 200, result);
       }
 
       // -----------------------------------------------------------------------
-      // Per-Chat Isolated Active Memory Routes (100% locked to ctx.chatJid!)
+      // Per-Chat Isolated Active Memory Routes
+      // Sandboxed locked to ctx.chatJid; Owner & Mod (in scope) may target body.chatJid!
       // -----------------------------------------------------------------------
+      const resolveMemoryTargetChat = () => {
+        const requested = body.chatJid ? String(body.chatJid).trim() : null;
+        if (!requested || areEquivalentChats(requested, ctx.chatJid, this.db)) {
+          return { ok: true, chatJid: ctx.chatJid, isCrossChat: false };
+        }
+        const deny = this._checkChatScope(ctx, requested, eff);
+        if (deny) return { ok: false, error: deny };
+        return { ok: true, chatJid: normalizeJidLower(requested) || requested, isCrossChat: true };
+      };
+
       if (url === "/memory-recall") {
-        const chatJid = ctx.chatJid;
+        const target = resolveMemoryTargetChat();
+        if (!target.ok) return this._json(res, 403, { error: target.error });
+        const chatJid = target.chatJid;
         if (!chatJid) return this._json(res, 400, { error: "Session missing chatJid scope" });
 
         const { query = "", keys = null, category = null, limit = 10 } = body;
@@ -874,7 +1223,9 @@ export class BridgeServer {
       }
 
       if (url === "/memory-list") {
-        const chatJid = ctx.chatJid;
+        const target = resolveMemoryTargetChat();
+        if (!target.ok) return this._json(res, 403, { error: target.error });
+        const chatJid = target.chatJid;
         if (!chatJid) return this._json(res, 400, { error: "Session missing chatJid scope" });
 
         const rows = this.db.listChatMemories(chatJid, { limit: body.limit ?? 60 });
@@ -898,7 +1249,9 @@ export class BridgeServer {
       }
 
       if (url === "/memory-save") {
-        const chatJid = ctx.chatJid;
+        const target = resolveMemoryTargetChat();
+        if (!target.ok) return this._json(res, 403, { error: target.error });
+        const chatJid = target.chatJid;
         if (!chatJid) return this._json(res, 400, { error: "Session missing chatJid scope" });
 
         const key = normalizeMemoryKey(body.key);
@@ -928,10 +1281,14 @@ export class BridgeServer {
           }
         }
 
-        // Check protected permission only when modifying a protected entry or requesting protected: true
-        const sender = ctx.turnSender || {};
+        const sender = eff.sender;
         let isGroupAdmin = false;
-        if ((existing?.protected || wantsProtected) && String(chatJid).endsWith("@g.us") && !sender.isOwner) {
+        if (
+          (existing?.protected || wantsProtected) &&
+          String(chatJid).endsWith("@g.us") &&
+          !eff.isOwnerTurn &&
+          !eff.isModTurn
+        ) {
           try {
             const roleRes = await this.gatewayCall("group_roles", {
               groupJid: chatJid,
@@ -944,7 +1301,8 @@ export class BridgeServer {
         }
 
         const perm = canModifyMemory(existing, {
-          isOwner: Boolean(sender.isOwner),
+          isOwner: eff.isOwnerTurn,
+          isMod: eff.isModTurn,
           isGroupAdmin,
           wantsProtected
         });
@@ -960,8 +1318,18 @@ export class BridgeServer {
           content: validation.content,
           createdByJid: sender.senderJid || sender.senderLid || null,
           createdByName: sender.senderName || null,
-          protectedFlag: wantsProtected || Boolean(existing?.protected && (sender.isOwner || isGroupAdmin))
+          protectedFlag:
+            wantsProtected || Boolean(existing?.protected && (eff.isOwnerTurn || eff.isModTurn || isGroupAdmin))
         });
+
+        if (target.isCrossChat || wantsProtected) {
+          this._audit(ctx, eff, {
+            targetChatJid: chatJid,
+            action: "wa_memory_save",
+            paramsSummary: { key, category, protected: saved.protected },
+            outcome: "allowed"
+          });
+        }
 
         return this._json(res, 200, {
           ok: true,
@@ -971,7 +1339,9 @@ export class BridgeServer {
       }
 
       if (url === "/memory-delete") {
-        const chatJid = ctx.chatJid;
+        const target = resolveMemoryTargetChat();
+        if (!target.ok) return this._json(res, 403, { error: target.error });
+        const chatJid = target.chatJid;
         if (!chatJid) return this._json(res, 400, { error: "Session missing chatJid scope" });
 
         const key = body.key ? normalizeMemoryKey(body.key) : null;
@@ -987,9 +1357,9 @@ export class BridgeServer {
           return this._json(res, 404, { error: "Memory tidak ditemukan di chat ini." });
         }
 
-        const sender = ctx.turnSender || {};
+        const sender = eff.sender;
         let isGroupAdmin = false;
-        if (existing.protected && String(chatJid).endsWith("@g.us") && !sender.isOwner) {
+        if (existing.protected && String(chatJid).endsWith("@g.us") && !eff.isOwnerTurn && !eff.isModTurn) {
           try {
             const roleRes = await this.gatewayCall("group_roles", {
               groupJid: chatJid,
@@ -1002,7 +1372,8 @@ export class BridgeServer {
         }
 
         const perm = canModifyMemory(existing, {
-          isOwner: Boolean(sender.isOwner),
+          isOwner: eff.isOwnerTurn,
+          isMod: eff.isModTurn,
           isGroupAdmin
         });
         if (!perm.ok) {
@@ -1010,6 +1381,14 @@ export class BridgeServer {
         }
 
         const deleted = this.db.deleteChatMemory({ chatJid, key: existing.key });
+        if (target.isCrossChat || existing.protected) {
+          this._audit(ctx, eff, {
+            targetChatJid: chatJid,
+            action: "wa_memory_delete",
+            paramsSummary: { key: existing.key, id: existing.id },
+            outcome: "allowed"
+          });
+        }
         return this._json(res, 200, { ok: deleted, deletedKey: existing.key, deletedId: existing.id });
       }
 
@@ -1020,10 +1399,10 @@ export class BridgeServer {
         if (!this.scheduler) return this._json(res, 503, { error: "Scheduler not available" });
         const to = body.to || ctx.chatJid;
         if (!to) return this._json(res, 400, { error: "Missing target chat JID 'to'" });
-        const deny = this._checkChatScope(ctx, to);
+        const deny = this._checkChatScope(ctx, to, eff);
         if (deny) return this._json(res, 403, { error: deny });
 
-        const sender = ctx.turnSender || {};
+        const sender = eff.sender;
         const result = this.scheduler.schedule({
           chatJid: to,
           createdByJid: sender.senderJid || sender.senderLid || "unknown",
@@ -1033,17 +1412,34 @@ export class BridgeServer {
           runAt: body.runAt ?? null,
           delaySeconds: body.delaySeconds ?? null,
           recurrence: body.recurrence || "once",
-          isOwner: Boolean(sender.isOwner)
+          isOwner: eff.isOwnerTurn || eff.isModTurn
         });
         if (!result.ok) {
           return this._json(res, result.status || 400, { error: result.error });
+        }
+        if (!areEquivalentChats(to, ctx.chatJid, this.db)) {
+          this._audit(ctx, eff, {
+            targetChatJid: to,
+            action: "wa_schedule_message",
+            paramsSummary: { id: result.schedule.id, recurrence: result.schedule.recurrence },
+            outcome: "allowed"
+          });
         }
         return this._json(res, 200, { ok: true, schedule: result.schedule });
       }
 
       if (url === "/list-schedules") {
         const requestedChat = body.chatJid || ctx.chatJid;
-        const effectiveChat = ctx.isElevated ? requestedChat : ctx.chatJid;
+        let effectiveChat = ctx.chatJid;
+        if (body.chatJid && !areEquivalentChats(body.chatJid, ctx.chatJid, this.db)) {
+          const deny = this._checkChatScope(ctx, body.chatJid, eff);
+          if (deny) {
+            if (eff.effectiveTier === "sandboxed") effectiveChat = ctx.chatJid;
+            else return this._json(res, 403, { error: deny });
+          } else {
+            effectiveChat = requestedChat;
+          }
+        }
         const items = this.db.listScheduledMessages(effectiveChat, { status: "pending", limit: 30 });
         return this._json(res, 200, {
           ok: true,
@@ -1060,15 +1456,13 @@ export class BridgeServer {
         if (!existing || existing.status !== "pending") {
           return this._json(res, 404, { error: `Jadwal '${scheduleId}' tidak ditemukan atau sudah tidak aktif.` });
         }
-        const deny = this._checkChatScope(ctx, existing.chatJid);
+        const deny = this._checkChatScope(ctx, existing.chatJid, eff);
         if (deny) return this._json(res, 403, { error: deny });
 
-        const sender = ctx.turnSender || {};
-        const senderCandidates = [sender.senderJid, sender.senderLid]
-          .filter(Boolean)
-          .map((s) => String(s).toLowerCase());
-        const isCreator = senderCandidates.includes(String(existing.createdByJid || "").toLowerCase());
-        let allowed = Boolean(sender.isOwner || isCreator);
+        const sender = eff.sender;
+        const senderSet = expandEquivalentJids([sender.senderJid, sender.senderLid], this.db);
+        const isCreator = senderSet.has(String(existing.createdByJid || "").toLowerCase());
+        let allowed = Boolean(eff.isOwnerTurn || eff.isModTurn || isCreator);
 
         if (!allowed && String(existing.chatJid).endsWith("@g.us")) {
           try {
@@ -1084,12 +1478,442 @@ export class BridgeServer {
 
         if (!allowed) {
           return this._json(res, 403, {
-            error: "Hanya pembuat pengingat, Admin Grup, atau Owner Bot yang dapat membatalkan jadwal ini."
+            error: "Hanya pembuat pengingat, Admin Grup, Mod Bot, atau Owner Bot yang dapat membatalkan jadwal ini."
           });
         }
 
         const cancelled = this.db.cancelScheduledMessage(scheduleId, existing.chatJid);
+        this._audit(ctx, eff, {
+          targetChatJid: existing.chatJid,
+          action: "wa_cancel_schedule",
+          paramsSummary: { scheduleId },
+          outcome: "allowed"
+        });
         return this._json(res, 200, { ok: cancelled, scheduleId });
+      }
+
+      // -----------------------------------------------------------------------
+      // Chat Discovery & Owner/Mod Control Plane Routes (v2.2)
+      // -----------------------------------------------------------------------
+      if (url === "/list-chats") {
+        if (eff.effectiveTier === "sandboxed") {
+          this._audit(ctx, eff, { action: "wa_list_chats", outcome: "denied", reason: "requires_mod_or_owner" });
+          return this._json(res, 403, {
+            error: "Security Violation: wa_list_chats hanya tersedia untuk Mod Bot atau Owner Bot."
+          });
+        }
+
+        const excludeChatJids =
+          eff.effectiveTier === "mod" ? getOwnerPrivateDmJids({ config: this.config, db: this.db }) : [];
+        const allowedChatJids =
+          eff.effectiveTier === "mod" && eff.modScope?.scopeType === "chats"
+            ? eff.modScope.allowedChats
+            : null;
+
+        const chats = this.db.listChats({
+          type: body.type || "all",
+          query: body.query || "",
+          onlyMuted: Boolean(body.onlyMuted),
+          onlyWhitelisted: Boolean(body.onlyWhitelisted),
+          excludeChatJids,
+          allowedChatJids,
+          limit: body.limit ?? 40
+        });
+        return this._json(res, 200, { ok: true, count: chats.length, chats });
+      }
+
+      if (url === "/list-groups") {
+        if (eff.effectiveTier === "sandboxed") {
+          this._audit(ctx, eff, { action: "wa_list_groups", outcome: "denied", reason: "requires_mod_or_owner" });
+          return this._json(res, 403, {
+            error: "Security Violation: wa_list_groups hanya tersedia untuk Mod Bot atau Owner Bot."
+          });
+        }
+
+        if (body.refresh !== false) {
+          try {
+            await this.gatewayCall("list_groups", {}, 20000);
+          } catch {}
+        }
+
+        const allowedChatJids =
+          eff.effectiveTier === "mod" && eff.modScope?.scopeType === "chats"
+            ? eff.modScope.allowedChats
+            : null;
+
+        const groups = this.db.listChats({
+          type: "group",
+          query: body.query || "",
+          onlyMuted: Boolean(body.onlyMuted),
+          onlyWhitelisted: Boolean(body.onlyWhitelisted),
+          allowedChatJids,
+          limit: body.limit ?? 50
+        });
+        return this._json(res, 200, { ok: true, count: groups.length, groups });
+      }
+
+      if (url === "/admin-settings") {
+        if (eff.effectiveTier === "sandboxed") {
+          this._audit(ctx, eff, { action: "wa_admin_settings", outcome: "denied", reason: "requires_mod_or_owner" });
+          return this._json(res, 403, {
+            error: "Security Violation: wa_admin_settings hanya tersedia untuk Mod Bot atau Owner Bot."
+          });
+        }
+
+        const action = String(body.action || "").trim().toLowerCase();
+        const ownerOnlyActions = new Set([
+          "set_model",
+          "reset_model",
+          "set_access_mode",
+          "whitelist_allow",
+          "whitelist_disallow",
+          "set_ttl",
+          "set_alerts"
+        ]);
+        if (ownerOnlyActions.has(action) && eff.effectiveTier !== "owner") {
+          this._audit(ctx, eff, {
+            targetChatJid: body.chatJid || null,
+            action: `wa_admin_settings:${action}`,
+            outcome: "denied",
+            reason: "owner_only_setting"
+          });
+          return this._json(res, 403, {
+            error: `Security Violation: Aksi '${action}' hanya diizinkan untuk Owner Bot.`
+          });
+        }
+
+        const targetChat = body.chatJid ? normalizeJidLower(body.chatJid) : normalizeJidLower(ctx.chatJid);
+        const requireChatScope = () => {
+          if (!targetChat || !isValidWhatsAppJid(targetChat)) {
+            return { ok: false, status: 400, error: "Invalid or missing target chatJid." };
+          }
+          const deny = this._checkChatScope(ctx, targetChat, eff);
+          if (deny) return { ok: false, status: 403, error: deny };
+          return { ok: true };
+        };
+
+        if (action === "mute" || action === "unmute") {
+          const check = requireChatScope();
+          if (!check.ok) return this._json(res, check.status, { error: check.error });
+          const updated = this.db.upsertChatSettings(targetChat, { muted: action === "mute" });
+          this._audit(ctx, eff, { targetChatJid: targetChat, action: `admin_${action}`, outcome: "allowed" });
+          if (eff.turnRole === "mod") {
+            this._notifyOwnerIfNeeded(ctx, eff, {
+              category: "mod_ops",
+              severity: "info",
+              title: `Mod menjalankan ${action}`,
+              targetChatJid: targetChat
+            });
+          }
+          return this._json(res, 200, { ok: true, action, settings: updated });
+        }
+
+        if (action === "blockuser" || action === "unblockuser") {
+          const rawTarget = String(body.userJid || "").trim();
+          if (!rawTarget) return this._json(res, 400, { error: "Missing required field: userJid" });
+          const normalized = rawTarget.includes("@")
+            ? normalizeJidLower(rawTarget)
+            : `${rawTarget.replace(/\D/g, "")}@s.whatsapp.net`;
+          if (!normalized || !isValidWhatsAppJid(normalized)) {
+            return this._json(res, 400, { error: `Invalid userJid: '${rawTarget}'` });
+          }
+
+          // Anti-privilege-sabotage: nobody can block Owner; Mod cannot block Owner or other Mods!
+          const targetRole = resolveSenderRole({ senderJid: normalized }, { config: this.config, db: this.db });
+          if (action === "blockuser" && (targetRole.isOwner || (eff.effectiveTier === "mod" && targetRole.isMod))) {
+            this._audit(ctx, eff, {
+              targetChatJid: normalized,
+              action: "admin_blockuser",
+              outcome: "denied",
+              reason: "cannot_block_privileged_role"
+            });
+            return this._json(res, 403, {
+              error: `Security Violation: Tidak dapat memblokir ${targetRole.isOwner ? "Owner Bot" : "sesama Mod Bot"}.`
+            });
+          }
+
+          if (action === "blockuser") {
+            this.db.blockUser(normalized, body.reason || `Blocked by ${eff.turnRole} via wa_admin_settings`);
+            this._audit(ctx, eff, { targetChatJid: normalized, action: "admin_blockuser", paramsSummary: { reason: body.reason || null }, outcome: "allowed" });
+            if (eff.turnRole === "mod") {
+              this._notifyOwnerIfNeeded(ctx, eff, {
+                category: "mod_ops",
+                severity: "warning",
+                title: "Mod memblokir user",
+                targetChatJid: normalized,
+                detail: body.reason || "via MCP"
+              });
+            }
+            return this._json(res, 200, { ok: true, action, userJid: normalized });
+          }
+          const ok = this.db.unblockUser(normalized);
+          this._audit(ctx, eff, { targetChatJid: normalized, action: "admin_unblockuser", outcome: "allowed" });
+          return this._json(res, 200, { ok, action, userJid: normalized });
+        }
+
+        if (action === "list_blocked") {
+          const users = this.db.listBlockedUsers(body.limit ?? 50);
+          return this._json(res, 200, { ok: true, count: users.length, blockedUsers: users });
+        }
+
+        if (action === "set_groupstatus") {
+          const check = requireChatScope();
+          if (!check.ok) return this._json(res, check.status, { error: check.error });
+          const policy = String(body.policy || "").trim().toLowerCase();
+          const mapped = policy === "off" ? "disabled" : policy === "reset" ? null : policy;
+          if (mapped !== null && !["members", "admins", "disabled"].includes(mapped)) {
+            return this._json(res, 400, { error: "policy must be 'members', 'admins', 'disabled'/'off', or 'reset'" });
+          }
+          const updated = this.db.upsertChatSettings(targetChat, { groupStatusPolicy: mapped });
+          this._audit(ctx, eff, { targetChatJid: targetChat, action: "admin_groupstatus", paramsSummary: { policy: mapped }, outcome: "allowed" });
+          return this._json(res, 200, { ok: true, settings: updated });
+        }
+
+        if (action === "set_trigger" || action === "reset_trigger" || action === "get_trigger") {
+          const check = requireChatScope();
+          if (!check.ok) return this._json(res, check.status, { error: check.error });
+          if (!targetChat.endsWith("@g.us")) {
+            return this._json(res, 400, { error: "Trigger hanya berlaku untuk grup (@g.us)." });
+          }
+          if (action === "get_trigger") {
+            return this._json(res, 200, { ok: true, trigger: this.db.getGroupTrigger(targetChat) });
+          }
+          if (action === "reset_trigger") {
+            const removed = this.db.deleteGroupTrigger(targetChat);
+            this._audit(ctx, eff, { targetChatJid: targetChat, action: "admin_reset_trigger", outcome: "allowed" });
+            return this._json(res, 200, { ok: removed, chatJid: targetChat });
+          }
+          const updated = this.db.setGroupTrigger(targetChat, {
+            welcomeEnabled: body.welcomeEnabled,
+            welcomeTemplate: body.welcomeTemplate,
+            goodbyeEnabled: body.goodbyeEnabled,
+            goodbyeTemplate: body.goodbyeTemplate,
+            updatedBy: eff.sender?.senderJid || eff.turnRole
+          });
+          this._audit(ctx, eff, { targetChatJid: targetChat, action: "admin_set_trigger", outcome: "allowed" });
+          return this._json(res, 200, { ok: true, trigger: updated });
+        }
+
+        // Owner-only settings below
+        if (action === "set_model" || action === "reset_model") {
+          const check = requireChatScope();
+          if (!check.ok) return this._json(res, check.status, { error: check.error });
+          if (action === "reset_model") {
+            const updated = this.db.upsertChatSettings(targetChat, { model: null, effort: null });
+            this._audit(ctx, eff, { targetChatJid: targetChat, action: "admin_reset_model", outcome: "allowed" });
+            return this._json(res, 200, { ok: true, settings: updated });
+          }
+          const rawModel = String(body.model || "").trim();
+          if (!rawModel) return this._json(res, 400, { error: "Missing required field: model" });
+          const preset = MODEL_SHORTCUTS[rawModel.toLowerCase()];
+          const parsed = preset || parseModelCommandArgs([rawModel, body.effort || ""]);
+          const updated = this.db.upsertChatSettings(targetChat, { model: parsed.model, effort: parsed.effort });
+          this._audit(ctx, eff, { targetChatJid: targetChat, action: "admin_set_model", paramsSummary: parsed, outcome: "allowed" });
+          return this._json(res, 200, { ok: true, settings: updated });
+        }
+
+        if (action === "set_access_mode") {
+          const mode = String(body.mode || "").trim().toLowerCase();
+          if (!["open", "whitelist"].includes(mode)) {
+            return this._json(res, 400, { error: "mode must be 'open' or 'whitelist'" });
+          }
+          this.db.setSystemSetting("access_mode", mode);
+          this._audit(ctx, eff, { action: "admin_access_mode", paramsSummary: { mode }, outcome: "allowed" });
+          return this._json(res, 200, { ok: true, accessMode: mode });
+        }
+
+        if (action === "whitelist_allow" || action === "whitelist_disallow") {
+          const check = requireChatScope();
+          if (!check.ok) return this._json(res, check.status, { error: check.error });
+          const updated =
+            action === "whitelist_allow"
+              ? this.db.upsertChatSettings(targetChat, { allowed: true, muted: false })
+              : this.db.upsertChatSettings(targetChat, { allowed: false });
+          this._audit(ctx, eff, { targetChatJid: targetChat, action: `admin_${action}`, outcome: "allowed" });
+          return this._json(res, 200, { ok: true, settings: updated });
+        }
+
+        if (action === "set_ttl") {
+          const val = String(body.ttl || "").trim().toLowerCase();
+          if (val === "reset") {
+            this.db.deleteSystemSetting("session_ttl_ms");
+          } else {
+            const ms = parseDurationMs(val);
+            if (ms === null) return this._json(res, 400, { error: `Invalid TTL duration: '${val}'` });
+            this.db.setSystemSetting("session_ttl_ms", String(ms));
+          }
+          this.getSessionManager?.()?.refreshAllTtlTimers?.();
+          this._audit(ctx, eff, { action: "admin_set_ttl", paramsSummary: { ttl: val }, outcome: "allowed" });
+          return this._json(res, 200, { ok: true, ttl: val });
+        }
+
+        if (action === "set_alerts") {
+          const enabled = body.enabled === true || String(body.enabled).toLowerCase() === "on";
+          this.db.setSystemSetting("owner_alerts_enabled", enabled ? "true" : "false");
+          this._audit(ctx, eff, { action: "admin_set_alerts", paramsSummary: { enabled }, outcome: "allowed" });
+          return this._json(res, 200, { ok: true, ownerAlertsEnabled: enabled });
+        }
+
+        return this._json(res, 400, { error: `Unsupported admin-settings action: '${action}'` });
+      }
+
+      if (url === "/admin-sessions") {
+        if (eff.effectiveTier === "sandboxed") {
+          return this._json(res, 403, {
+            error: "Security Violation: wa_admin_sessions hanya tersedia untuk Mod Bot atau Owner Bot."
+          });
+        }
+        const sm = this.getSessionManager?.();
+        if (!sm) return this._json(res, 503, { error: "SessionManager not attached" });
+
+        const action = String(body.action || "list").trim().toLowerCase();
+        if (action === "list") {
+          let list = sm.listRuntimeSessions();
+          if (eff.effectiveTier === "mod") {
+            list = list.filter((s) => {
+              if (isOwnerPrivateDm(s.chatJid, { config: this.config, db: this.db })) return false;
+              const sc = isChatInModScope(eff.modScope, s.chatJid, { config: this.config, db: this.db });
+              return sc.ok;
+            });
+          }
+          return this._json(res, 200, { ok: true, count: list.length, sessions: list });
+        }
+
+        if (action === "end") {
+          const targetSid = String(body.sessionId || "").trim();
+          if (!targetSid) return this._json(res, 400, { error: "Missing required field: sessionId" });
+          const targetSession = sm.sessions?.get?.(targetSid);
+          if (!targetSession) return this._json(res, 404, { error: `Session '${targetSid}' tidak ditemukan.` });
+
+          if (eff.effectiveTier === "mod") {
+            const tTier = normalizeSessionTier(targetSession.sessionTier, {
+              isElevated: targetSession.isElevated,
+              ownerOnly: targetSession.ownerOnly
+            });
+            if (tTier === "owner_admin" || tTier === "owner_shared") {
+              this._audit(ctx, eff, {
+                targetChatJid: targetSession.chatJid,
+                action: "admin_end_session",
+                paramsSummary: { sessionId: targetSid },
+                outcome: "denied",
+                reason: "mod_cannot_kill_owner_session"
+              });
+              return this._json(res, 403, {
+                error: "Security Violation: Mod Bot tidak diizinkan menghentikan sesi Elevated milik Owner Bot."
+              });
+            }
+            const sc = isChatInModScope(eff.modScope, targetSession.chatJid, { config: this.config, db: this.db });
+            if (!sc.ok) return this._json(res, 403, { error: sc.reason });
+          }
+
+          const ended = await sm.cancelOrEndSession({
+            sessionId: targetSid,
+            senderJid: eff.sender?.senderJid,
+            senderLid: eff.sender?.senderLid,
+            chatJid: targetSession.chatJid,
+            isOwner: eff.effectiveTier === "owner",
+            actorRole: eff.effectiveTier === "owner" ? "owner" : "mod",
+            modScope: eff.modScope
+          });
+          this._audit(ctx, eff, {
+            targetChatJid: targetSession.chatJid,
+            action: "admin_end_session",
+            paramsSummary: { sessionId: targetSid, ended },
+            outcome: "allowed"
+          });
+          return this._json(res, 200, { ok: ended > 0, ended, sessionId: targetSid });
+        }
+
+        return this._json(res, 400, { error: `Unsupported admin-sessions action: '${action}'` });
+      }
+
+      if (url === "/admin-roles") {
+        if (eff.effectiveTier !== "owner") {
+          this._audit(ctx, eff, { action: "wa_admin_roles", outcome: "denied", reason: "owner_only" });
+          return this._json(res, 403, {
+            error: "Security Violation: wa_admin_roles hanya diizinkan untuk Owner Bot."
+          });
+        }
+        const action = String(body.action || "list").trim().toLowerCase();
+        if (action === "list") {
+          const roles = this.db.listActiveBotRoles();
+          return this._json(res, 200, {
+            ok: true,
+            ownerCount: (this.config.ownerJids || []).length,
+            modCount: roles.length,
+            mods: roles
+          });
+        }
+        const rawUser = String(body.userJid || "").trim();
+        if (!rawUser) return this._json(res, 400, { error: "Missing required field: userJid" });
+        const normalized = rawUser.includes("@")
+          ? normalizeJidLower(rawUser)
+          : `${rawUser.replace(/\D/g, "")}@s.whatsapp.net`;
+        if (!normalized || !isValidWhatsAppJid(normalized)) {
+          return this._json(res, 400, { error: `Invalid userJid: '${rawUser}'` });
+        }
+
+        if (action === "add_mod") {
+          const record = this.db.upsertBotRole({
+            userJid: normalized,
+            role: "mod",
+            scopeType: body.scopeType === "chats" ? "chats" : "global",
+            allowedChats: Array.isArray(body.allowedChats) ? body.allowedChats : [],
+            addedBy: eff.sender?.senderJid || "owner",
+            note: body.note || null
+          });
+          this._audit(ctx, eff, {
+            targetChatJid: normalized,
+            action: "admin_add_mod",
+            paramsSummary: { scopeType: record.scopeType, allowedChats: record.allowedChats },
+            outcome: "allowed"
+          });
+          return this._json(res, 200, { ok: true, mod: record });
+        }
+
+        if (action === "set_scope") {
+          const updated = this.db.updateBotRoleScope(normalized, {
+            scopeType: body.scopeType === "chats" ? "chats" : "global",
+            allowedChats: Array.isArray(body.allowedChats) ? body.allowedChats : []
+          });
+          if (!updated) return this._json(res, 404, { error: `Mod '${normalized}' tidak ditemukan.` });
+          this._audit(ctx, eff, {
+            targetChatJid: normalized,
+            action: "admin_set_mod_scope",
+            paramsSummary: { scopeType: updated.scopeType, allowedChats: updated.allowedChats },
+            outcome: "allowed"
+          });
+          return this._json(res, 200, { ok: true, mod: updated });
+        }
+
+        if (action === "remove_mod") {
+          const ok = this.db.revokeBotRole(normalized);
+          this._audit(ctx, eff, { targetChatJid: normalized, action: "admin_remove_mod", outcome: "allowed" });
+          return this._json(res, 200, { ok, userJid: normalized });
+        }
+
+        return this._json(res, 400, { error: `Unsupported admin-roles action: '${action}'` });
+      }
+
+      if (url === "/admin-audit") {
+        if (eff.effectiveTier === "sandboxed") {
+          return this._json(res, 403, {
+            error: "Security Violation: wa_admin_audit hanya tersedia untuk Mod Bot atau Owner Bot."
+          });
+        }
+        // Mod Bot can only inspect their OWN audit trail; Owner inspects everything
+        const logs = this.db.listAuditLogs({
+          actorJid:
+            eff.effectiveTier === "mod"
+              ? eff.sender?.senderJid || eff.sender?.senderLid || "__none__"
+              : body.actorJid || null,
+          actorRole: eff.effectiveTier === "owner" ? body.actorRole || null : null,
+          action: body.action || null,
+          outcome: body.outcome || null,
+          targetChatJid: body.targetChatJid || null,
+          limit: body.limit ?? 25
+        });
+        return this._json(res, 200, { ok: true, count: logs.length, logs });
       }
 
       return this._json(res, 404, { error: `Unknown bridge endpoint: ${url}` });

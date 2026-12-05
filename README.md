@@ -25,16 +25,19 @@ Dirancang untuk dua tujuan utama:
   - Instan: reaksi `⏳` + indikator mengetik (`composing`) berbasis `turnId` yang tidak mati saat bot mengirim multi-pesan.
   - Respon cepat (<3 detik): langsung kirim jawaban tanpa bubble tambahan.
   - Tugas lama: muncul 1 progress bubble yang di-edit live mengikuti `step_update` `agy`. Saat selesai, bubble di-**edit jadi jawaban akhir** (jika output teks murni) atau otomatis di-**delete** (jika output berupa upload file/media atau multi-pesan). Pesan panjang (>3.800 karakter) di-chunk otomatis tanpa merusak blok kode.
-- **30 Native Baileys-Aware MCP Tools, Active Memory & 24/7 Scheduler:**
-  - **Per-Chat Isolated Active Memory:** `wa_memory_recall`, `wa_memory_list`, `wa_memory_save`, `wa_memory_delete` — memori khusus per chat/grup (karakter anggota, inside joke, preferensi) dengan *Active Trigger* (indeks tipis + deteksi kata kunci otomatis + *intent nudge*) tanpa pernah bocor lintas grup.
-  - **24/7 Scheduled Reminders:** `wa_schedule_message`, `wa_list_schedules`, `wa_cancel_schedule` (`once`/`daily`/`weekly`, aman saat gateway pause).
+- **36 Native Baileys-Aware MCP Tools, Discovery, Control Plane, Active Memory & 24/7 Scheduler:**
+  - **Chat Discovery & Control Plane (Owner & Mod Bot):** `wa_list_chats`, `wa_list_groups`, `wa_admin_settings`, `wa_admin_sessions`, `wa_admin_roles` (Owner-only), `wa_admin_audit` — memungkinkan pengelolaan lintas-chat langsung dari DM tanpa perlu menghafal JID atau datang ke chat target.
+  - **Per-Chat Isolated Active Memory:** `wa_memory_recall`, `wa_memory_list`, `wa_memory_save`, `wa_memory_delete` — memori khusus per chat/grup (dengan dukungan parameter `chatJid` lintas-chat untuk Owner & Mod dalam scope) tanpa pernah bocor lintas grup pada user sandboxed.
+  - **24/7 Scheduled Reminders:** `wa_schedule_message`, `wa_list_schedules`, `wa_cancel_schedule` (`once`/`daily`/`weekly`, aman saat gateway pause, dan otomatis dibatalkan bila chat di-mute atau pembuat diblokir).
   - **Story Grup untuk Semua Member (Solusi Sub-Grup Komunitas):** `wa_send_group_status` terbuka untuk seluruh member grup (default non-caption, cooldown 3 menit/user & 6/jam/grup, dapat diubah live via `!groupstatus`).
   - **Rich Native WhatsApp & Moderasi:** `wa_send_event`, `wa_send_location`, `wa_send_contact`, `wa_get_profile_picture`, `wa_forward_message`, `wa_pin_message`, `wa_send_sticker` (dengan EXIF `packName` & `author`), serta `wa_group_admin` (termasuk `list_join_requests`/`approve_join_requests`/`reject_join_requests`, ketat Admin Grup saja).
-  - **Recall & Dasar:** `wa_chat_context` & `wa_search_messages` (mencakup pesan user **dan** jawaban bot di FTS5), `wa_check_number`, `wa_send_media`, `wa_get_media`, `wa_session_history`, `wa_group_info`, `wa_send_poll`, `wa_react`, `wa_edit_message`, `wa_delete_message`, `wa_set_presence`, `wa_send_message`, `wa_status`.
-- **Keamanan Multi-User (`PreToolUse` Guard) & Kontrol Akses Live:**
-  - **Grup (Broad Read-Only + Sandbox-Write):** Sesi grup dapat membaca file non-rahasia secara read-only, sementara **seluruh penulisan/edit dibatasi 100% di `sandbox/sessions/<sessionId>`** dan seluruh rahasia (`.env`, `data/`, `.ssh`, `.gemini`, sesi grup lain, `temp/media/`) diblokir deterministik via `.agents/hooks.json` (`PreToolUse` hook).
-  - **Elevated (Eksplisit di Mana Pun — DM & Grup):** Tidak ada auto-elevated di DM; `!agent`/`!ai` selalu sandboxed. Untuk mode elevated penuh, Owner dapat memakai `!admin <prompt>` / `!agent --elevated <prompt>` (terkunci `owner_only` `🔒`), atau `!eai` / `!eagent` / `!sadmin` / `!sudo <prompt>` (diinisiasi Owner, namun semua peserta chat boleh membalas `🔓`).
-  - **Kontrol Live dari WhatsApp (Tanpa Restart):** Open-by-default, dapat diblokir/dibuka per chat dengan `!mute` / `!unmute`, per user dengan `!blockuser`, ubah mode ke whitelist (`!access whitelist`), serta ubah model **independen per chat** lewat `!model` / `/model`.
+  - **Recall & Dasar:** `wa_chat_context` & `wa_search_messages` (mencakup pesan user **dan** jawaban bot di FTS5), `wa_check_number`, `wa_send_media`, `wa_get_media`, `wa_session_history`, `wa_group_info`, `wa_send_poll`, `wa_react`, `wa_edit_message`, `wa_delete_message` (strict `fromMe`), `wa_set_presence`, `wa_send_message`, `wa_status` (Mod/Owner only).
+- **RBAC Multi-Tier (User vs Group Admin vs Mod Bot vs Owner Bot) & Enforcement Deterministik Per-Turn:**
+  - **Sandboxed (`📦` — Default di DM & Grup):** Broad Read-Only non-sensitif (dapur bot `src/`, `.agents/`, `.env`, `data/`, `auth_info/`, `temp/media/`, `.ssh`, `.gemini` 100% DENY), Write hanya di `sandbox/sessions/<sessionId>`, dan env worker di-scrub otomatis.
+  - **Mod Bot (`🛡️` — `!eai` / `!eagent`):** Dikelola Owner di SQLite via `!mod add/scope/remove` (global non-DM-Owner atau scoped per daftar chat). Dapat menjalankan moderasi harian (`!mute`, `!blockuser` user biasa, `!memory`, `!schedules`, `!trigger`, `!chats`, `!status`, `!end` sesi non-owner) dan broad read-only di luar sandbox, namun **100% dilarang deterministik menyentuh dapur/kode bot, DM pribadi Owner, `!admin`/`!sudo`/`!sadmin`, maupun setting global Owner**.
+  - **Owner Bot (`🔒` `!admin` & `🔓` `!eai`/`!sadmin`/`!sudo`):** Akar kepercayaan *immutable* dari `.env`. Pada sesi Shared Elevated (`!eai`), **BridgeServer & `PreToolUse` Hook menegakkan rumus `effectiveTier = min(sessionTier, turnRole)` pada setiap turn** (non-owner otomatis turun ke `sandboxed` + shell/write diblokir deterministik; tidak lagi bergantung pada prompt LLM).
+  - **Audit Trail & Proactive DM Alerts:** Semua aksi lintas-chat, moderasi Mod Bot, blokir hook, dan upaya eskalasi dicatat ke SQLite `audit_logs` (`!audit`) serta mengirim alert ter-throttle ke DM Owner (`!alerts on|off`).
+  - **Kontrol Live Lintas-Chat (`--chat <jid>`):** Mendukung `!mute`, `!unmute`, `!model`, `!access`, `!groupstatus`, `!memory`, `!schedules`, `!trigger` langsung dari DM. Owner tetap bisa memicu AI di chat yang di-`!mute` (konsisten dengan mode `whitelist`) dan mendapat reserved slot sesi (`+1`).
 - **Compact Overview & History `agy` Bersih 24/7:**
   - Sebelum sesi di-purge karena TTL, agent membuat ringkasan mikro (≤350 karakter) ke SQLite `session_overviews` (di-expose secara *lazy* agar tidak boros token).
   - Semua sesi `agy` milik bot tercatat di SQLite `bot_agy_sessions` dan dibersihkan otomatis dari `~/.gemini/antigravity-cli/{brain,conversations,annotations}` tanpa pernah menyentuh chat `agy` pribadi milik Owner.
@@ -110,18 +113,28 @@ Semua perintah mendukung prefix `!`, `.`, atau `/` (contoh: `!model`, `/model`, 
 
 | Perintah | Akses | Fungsi |
 | :--- | :--- | :--- |
-| `!agent <prompt>` / `!ai <prompt>` | Semua | Memulai sesi chat AI baru secara paralel (default sandboxed di DM maupun grup). |
-| *(Reply ke pesan AI)* | Semua *(atau Owner untuk sesi `🔒`)* | Melanjutkan sesi aktif. Jika expired → 1x reaksi `❌` lalu listener dicabut. |
+| `!agent <prompt>` / `!ai <prompt>` | Semua | Memulai sesi chat AI baru secara paralel (default sandboxed `📦` di DM maupun grup). |
+| *(Reply ke pesan AI)* | Semua *(atau Owner untuk sesi `🔒`)* | Melanjutkan sesi aktif (terkunci pada chat asal). Jika expired → 1x reaksi `❌` lalu listener dicabut. |
 | `!help` | Semua | Menampilkan panduan penggunaan & daftar perintah sesuai role. |
-| `!end` / `!cancel` | Semua | Menghentikan & menutup sesi aktif milik sendiri (atau sesi yang di-reply). |
-| `!admin <prompt>` / `!agent --elevated` | Owner | Memulai sesi elevated di mana pun (DM/grup, terkunci `owner_only` `🔒`). |
-| `!eai` / `!eagent` / `!sadmin` / `!sudo <prompt>` | Owner *(semua bisa reply)* | Memulai sesi elevated yang diinisiasi Owner, namun semua peserta chat boleh membalas (`🔓`). |
-| `!model [nama\|low\|medium\|high\|reset\|list]` | Owner | Melihat/mengubah model AI **khusus untuk chat ini** secara independen. |
-| `!mute` / `!block` & `!unmute` / `!unblock` | Owner | Menonaktifkan / mengaktifkan kembali respons bot di chat ini (grup atau DM). |
-| `!blockuser <@tag\|nomor>` / `!unblockuser` | Owner | Memblokir / membuka blokir user tertentu secara global. |
-| `!access [open\|whitelist\|allow\|disallow]` | Owner | Mengatur mode akses global (default `open`). |
-| `!status` / `!sessions` | Owner | Menampilkan status `wa-gateway` (`bot_mode` terdeteksi), daftar sesi paralel aktif, model chat ini, pool, dan statistik DB. |
-| `!flush` | Owner | Membersihkan paksa seluruh sesi idle & jejak `agy` milik bot. |
+| `!end` / `!cancel` | Semua / Mod / Owner | Menghentikan & menutup sesi aktif (Mod dapat menutup sesi user/mod dalam scope; tidak bisa menutup sesi Owner Elevated). |
+| `!eai` / `!eagent <prompt>` | Owner (`🔓`) / Mod (`🛡️`) | Sesi shared elevated. Bagi Mod berjalan di tier `mod_shared` (tanpa dapur bot); bagi Owner menerapkan per-turn enforcement deterministik. |
+| `!sadmin` / `!sudo <prompt>` | Owner *(semua bisa reply)* | Alias sesi `owner_shared` (`🔓`) khusus Owner. |
+| `!admin <prompt>` / `!agent --elevated` | Owner | Memulai sesi elevated penuh di mana pun (DM/grup, terkunci `owner_only` `🔒`). Ditolak untuk Mod & User. |
+| `!chats [filter]` / `!groups [query]` | Mod (scope) / Owner | Direktori JID chat & grup (DM pribadi Owner tersembunyi dari Mod). |
+| `!mute [jid]` / `!unmute [jid]` | Mod (scope) / Owner | Menonaktifkan / mengaktifkan kembali respons bot di chat aktif atau target JID (tervalidasi). |
+| `!blockuser <@tag\|nomor>` / `!unblockuser` | Mod / Owner | Memblokir / membuka blokir user (Mod dilarang memblokir Owner atau sesama Mod). |
+| `!memory [--chat <jid>] [list\|del\|clear]` | Semua (`list`) / Mod & Owner (`del`/`clear`/lintas-chat) | Melihat/mengelola memori per-chat atau lintas-chat. |
+| `!schedules [--chat <jid>] [list\|cancel]` | Semua (milik sendiri) / Mod & Owner | Melihat/membatalkan pengingat terjadwal. |
+| `!trigger [--chat <groupJid>] ...` | Admin Grup / Mod / Owner | Mengatur pesan otomatis welcome/goodbye grup (mendukung lintas-grup dari DM). |
+| `!groupstatus [--chat <jid>] [members\|admins\|off\|reset]` | Mod (scope) / Owner | Mengatur kebijakan Story Grup. |
+| `!status` / `!sessions` | Mod (scope) / Owner | Menampilkan status gateway, sesi aktif (beserta `chatJid` & badge tier), pool, dan statistik DB. |
+| `!audit [limit] [denied\|<aksi>]` | Mod (milik sendiri) / Owner (semua) | Melihat jejak audit aksi lintas-chat, moderasi, dan blokir keamanan. |
+| `!mod [list\|add\|scope\|remove]` | Owner | Mengelola daftar dan scope Mod Bot di SQLite secara live. |
+| `!alerts [on\|off\|status]` | Owner | Mengaktifkan/menonaktifkan alert keamanan & aksi Mod proaktif ke DM Owner. |
+| `!model [--chat <jid>] [nama\|low\|medium\|high\|reset\|list]` | Owner | Melihat/mengubah model AI **independen per chat**. |
+| `!ttl [off\|<durasi>\|reset]` | Owner | Mengatur TTL idle sesi secara live. |
+| `!access [open\|whitelist\|allow [jid]\|disallow [jid]]` | Owner | Mengatur mode akses global & whitelist per chat. |
+| `!flush [dry-run]` | Owner | Preview (`dry-run`) atau membersihkan paksa seluruh sesi idle & jejak `agy` milik bot. |
 
 ### Perintah CLI Operasional
 ```bash
@@ -160,3 +173,4 @@ npm test                    # Jalankan automated test suite (node --test)
 - **[`docs/03-AGY-AND-MCP.md`](./docs/03-AGY-AND-MCP.md)** — Unified Warm `stream-json` Pool, pull-based chat recall, compact overview, history cleaner 24/7, dan spesifikasi 15 MCP tools.
 - **[`docs/04-WHATSAPP-BAILEYS.md`](./docs/04-WHATSAPP-BAILEYS.md)** — Implementasi `wa-gateway`, SQLite Auth Store, lazy media, async `ffmpeg`, presence `turnId`, chunking, dan Exit Code `42`.
 - **[`docs/05-ORCHESTRATOR-SUPERVISOR.md`](./docs/05-ORCHESTRATOR-SUPERVISOR.md)** — Implementasi `agent-daemon`, router, hybrid feedback controller, perintah bawaan, dan runbook operasional PM2 & `relogin`.
+- **[`docs/06-RBAC-AND-CONTROL-PLANE.md`](./docs/06-RBAC-AND-CONTROL-PLANE.md)** — Spesifikasi lengkap RBAC v2.2 (User vs Group Admin vs Mod Bot vs Owner Bot), enforcement deterministik per-turn, proteksi dapur bot, Chat Discovery, Owner Control Plane, dan Audit/Alerts.

@@ -1,6 +1,6 @@
 # AgenticWhatsappBot v2 — System Architecture, IPC & Storage Specification
 
-> **Version:** 2.0.0  
+> **Version:** 2.2.0  
 > **Status:** Authoritative Reference  
 > **Applicability:** `src/shared/`, `src/gateway/`, `src/agent-daemon/`, `src/mcp/`, `src/cli/`, `ecosystem.config.cjs`
 
@@ -49,7 +49,7 @@
                                              | HTTP + Authorization: Bearer <AGY_SESSION_TOKEN>
                                              v
 +---------------------------------------------------------------------------------------------------+
-| src/mcp/wa-mcp-server.js (stdio MCP Server v2.1.0, 30 Baileys-Aware Tools)                        |
+| `src/mcp/wa-mcp-server.js (stdio MCP Server v2.2.0, 36 Baileys-Aware Tools)`                        |
 |  - Spawned per agy process over stdio JSON-RPC                                                    |
 +---------------------------------------------------------------------------------------------------+
 ```
@@ -89,11 +89,14 @@ Authentication: First frame from client MUST be `{"kind":"auth","secret":"<256-b
 Managed by `src/shared/db.js` using Node 24 native `node:sqlite`:
 - **`messages` + `messages_fts` (FTS5):** Full chat history with triggers syncing `text`, `quoted_text`, `sender_name`, and `media_filename` for instant full-text search and `aroundMessageId` / `beforeMessageId` cursor pagination.
 - **`lid_map`:** Persistent bidirectional `lid <-> pn` table.
-- **`sessions`:** Tracks `session_id`, `chat_jid`, `initiator_jid`, `is_elevated`, `owner_only`, `model`, `effort`, `agy_conversation_id`, `sandbox_dir`, `status` (`active | expired_unnotified | unbound`), `turn_count`, and timestamps.
-- **`session_messages`:** Maps every bot `wa_msg_id` to its `session_id`; deleted atomically by `unbindSession(sessionId)` after the first expired reply receives `❌`.
+- **`sessions`:** Tracks `session_id`, `chat_jid`, `initiator_jid`, `is_elevated`, `owner_only`, `session_tier` (`sandboxed | mod_shared | owner_shared | owner_admin`), `model`, `effort`, `agy_conversation_id`, `sandbox_dir`, `status` (`active | expired_unnotified | unbound`), `turn_count`, and timestamps.
+- **`session_messages`:** Maps every bot `wa_msg_id` to its `session_id` (same-chat only; cross-chat sends never bind); deleted atomically by `unbindSession(sessionId)` after the first expired reply receives `❌`.
 - **`session_overviews`:** Compact ≤400-char summaries (retaining latest 10 per chat).
-- **`chat_settings`:** Per-chat `muted`, `allowed`, `model`, and `effort` overrides.
-- **`blocked_users`** & **`system_settings`** (`access_mode`: `open` | `whitelist`).
+- **`chat_settings`:** Per-chat `muted`, `allowed`, `model`, `effort`, and `group_status_policy` overrides (with LID↔PN fallback lookup).
+- **`chats`:** Chat & group directory (`chat_jid`, `chat_alt`, `is_group`, `name`, `participant_count`, `bot_is_admin`, `last_message_at`, `last_sender_name`) powering `wa_list_chats` / `wa_list_groups`.
+- **`bot_roles`:** Persistent Mod Bot registry (`user_jid`, `user_lid`, `role`, `scope_type`, `allowed_chats_json`, `added_by`, `note`, `revoked_at`).
+- **`audit_logs`:** Structured audit trail of cross-chat actions, moderation, Control Plane updates, and PreToolUse hook denials.
+- **`blocked_users`** & **`system_settings`** (`access_mode`, `session_ttl_ms`, `owner_alerts_enabled`).
 - **`bot_agy_sessions`:** Tracks every bot-owned `agy` `conversation_id` for safe 24/7 cleanup.
 
 ---
@@ -101,11 +104,15 @@ Managed by `src/shared/db.js` using Node 24 native `node:sqlite`:
 ## 5. Authenticated Loopback HTTP Bridge (`src/agent-daemon/bridge-server.js`)
 
 Listens strictly on `127.0.0.1:${INTERNAL_BRIDGE_PORT}` and requires `Authorization: Bearer <AGY_SESSION_TOKEN>` on every request:
-- `GET /status`
+- `GET /internal/turn-policy`, `POST /internal/hook-audit` (per-turn deterministic PreToolUse hook contract)
+- `GET /status` (Mod/Owner only)
 - `POST /send-message`, `/send-media`, `/send-sticker`, `/edit-message`, `/delete-message`, `/send-poll`, `/set-presence`, `/send-reaction`
 - `POST /group-info`, `/check-number`, `/chat-context`, `/search-messages`, `/get-media`, `/session-history`
+- `POST /send-event`, `/send-location`, `/send-contact`, `/get-profile-picture`, `/forward-message`, `/pin-message`, `/send-group-status`, `/group-admin`
+- `POST /memory-recall`, `/memory-list`, `/memory-save`, `/memory-delete`, `/schedule-message`, `/list-schedules`, `/cancel-schedule`
+- `POST /list-chats`, `/list-groups`, `/admin-settings`, `/admin-sessions`, `/admin-roles`, `/admin-audit`
 
-Security enforcement happens **strictly server-side** using the token's bound scope (`sessionId`, `chatJid`, `isElevated`, `sandboxDir`, `disabled`).
+Security enforcement happens **strictly server-side per-turn** via `effectiveTier = min(sessionTier, turnSender.botRole)` (see `docs/06-RBAC-AND-CONTROL-PLANE.md`).
 
 ---
 

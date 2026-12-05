@@ -1,3 +1,9 @@
+import {
+  extractChatFlag,
+  isChatInModScope,
+  resolveSenderRole
+} from "../shared/rbac.js";
+
 export const DEFAULT_WELCOME_TEMPLATE = "Selamat datang {mention} di *{group}*! 👋";
 export const DEFAULT_GOODBYE_TEMPLATE = "Sampai jumpa {mention}, semoga sukses selalu! 👋";
 
@@ -142,13 +148,14 @@ export async function handleGroupParticipantsUpdate(
   }
 }
 
-async function isSenderGroupAdmin(msg, gatewayCall) {
+async function isSenderGroupAdmin(msg, targetGroupJid, gatewayCall) {
   if (msg.isOwner) return true;
   try {
     const roleRes = await gatewayCall("group_roles", {
-      groupJid: msg.chatJid,
+      groupJid: targetGroupJid,
       senderJid: msg.senderJid,
-      senderLid: msg.senderLid
+      senderLid: msg.senderLid,
+      forceRefresh: true
     });
     if (roleRes?.data && typeof roleRes.data.senderIsGroupAdmin === "boolean") {
       return roleRes.data.senderIsGroupAdmin;
@@ -158,7 +165,7 @@ async function isSenderGroupAdmin(msg, gatewayCall) {
   }
 
   try {
-    const info = await gatewayCall("group_info", { groupJid: msg.chatJid });
+    const info = await gatewayCall("group_info", { groupJid: targetGroupJid });
     const senderBare = new Set(
       [msg.senderJid, msg.senderLid].map((j) => jidBareNumber(j).toLowerCase()).filter(Boolean)
     );
@@ -203,27 +210,69 @@ function formatTriggerStatus(trigger, prefix) {
 }
 
 /**
- * Handles !trigger / .trigger / /trigger built-in command in groups.
+ * Handles !trigger / .trigger / /trigger built-in command in groups,
+ * OR cross-group from DM via `--chat <groupJid>` for Owner Bot / Mod Bot (within scope).
  */
-export async function handleTriggerCommand({ args, prefix, msg, db, gatewayCall, reply }) {
-  if (!msg.isOwner && db?.isUserBlocked?.([msg.senderJid, msg.senderLid])) {
-    return;
-  }
-  if (!msg.isGroup) {
-    await reply(`ℹ️ Perintah \`${prefix}trigger\` hanya bisa digunakan di dalam grup.`);
+export async function handleTriggerCommand({ args, prefix, msg, db, config = null, gatewayCall, reply }) {
+  const roleInfo = resolveSenderRole(msg, { config, db });
+  if (!roleInfo.isOwner && db?.isUserBlocked?.([msg.senderJid, msg.senderLid])) {
     return;
   }
 
-  const allowed = await isSenderGroupAdmin(msg, gatewayCall);
+  const { targetChatJid, restArgs, invalidChatArg } = extractChatFlag(args);
+  if (invalidChatArg) {
+    await reply(`ℹ️ Format \`--chat\` tidak valid: \`${invalidChatArg}\`. Gunakan JID grup \`<id>@g.us\`.`);
+    return;
+  }
+
+  let effectiveGroupJid = msg.isGroup ? msg.chatJid : null;
+  if (targetChatJid) {
+    if (!roleInfo.isOwner && !roleInfo.isMod) {
+      await reply(`🔒 Pengelolaan trigger lintas-grup hanya diizinkan untuk Mod Bot atau Owner Bot.`);
+      return;
+    }
+    if (!targetChatJid.endsWith("@g.us")) {
+      await reply(`ℹ️ Target \`--chat\` untuk trigger harus berupa JID grup (\`@g.us\`).`);
+      return;
+    }
+    if (roleInfo.isMod) {
+      const sc = isChatInModScope(roleInfo, targetChatJid, { config, db });
+      if (!sc.ok) {
+        await reply(`🔒 ${sc.reason}`);
+        return;
+      }
+    }
+    effectiveGroupJid = targetChatJid;
+  }
+
+  if (!effectiveGroupJid) {
+    await reply(
+      `ℹ️ Perintah \`${prefix}trigger\` hanya bisa digunakan di dalam grup${
+        roleInfo.isOwner || roleInfo.isMod
+          ? `, atau dari DM dengan \`${prefix}trigger --chat <groupJid> <subcommand>\``
+          : ""
+      }.`
+    );
+    return;
+  }
+
+  const allowed =
+    roleInfo.isOwner ||
+    (roleInfo.isMod && isChatInModScope(roleInfo, effectiveGroupJid, { config, db }).ok) ||
+    (await isSenderGroupAdmin(msg, effectiveGroupJid, gatewayCall));
+
   if (!allowed) {
-    await reply(`🔒 Hanya Admin Grup atau Owner Bot yang dapat mengatur trigger grup.`);
+    await reply(`🔒 Hanya Admin Grup, Mod Bot, atau Owner Bot yang dapat mengatur trigger grup.`);
     return;
   }
 
-  const trimmed = String(args || "").trim();
+  const targetNote =
+    effectiveGroupJid !== msg.chatJid ? `\n_(Target grup: \`${effectiveGroupJid}\`)_` : "";
+
+  const trimmed = String(restArgs || "").trim();
   if (!trimmed || trimmed.toLowerCase() === "status") {
-    const current = db.getGroupTrigger(msg.chatJid);
-    await reply(formatTriggerStatus(current, prefix));
+    const current = db.getGroupTrigger(effectiveGroupJid);
+    await reply(formatTriggerStatus(current, prefix) + targetNote);
     return;
   }
 
@@ -232,8 +281,18 @@ export async function handleTriggerCommand({ args, prefix, msg, db, gatewayCall,
   const rest = (match?.[2] || "").trim();
 
   if (sub === "reset" || sub === "clear") {
-    db.deleteGroupTrigger(msg.chatJid);
-    await reply(`🧹 Trigger masuk/keluar grup ini telah direset dan dinonaktifkan.`);
+    db.deleteGroupTrigger(effectiveGroupJid);
+    db.recordAuditLog?.({
+      actorJid: msg.senderJid,
+      actorName: msg.senderName,
+      actorRole: roleInfo.role,
+      sourceChatJid: msg.chatJid,
+      targetChatJid: effectiveGroupJid,
+      channel: "command",
+      action: "trigger_reset",
+      outcome: "allowed"
+    });
+    await reply(`🧹 Trigger masuk/keluar grup telah direset dan dinonaktifkan.${targetNote}`);
     return;
   }
 
@@ -244,28 +303,28 @@ export async function handleTriggerCommand({ args, prefix, msg, db, gatewayCall,
     }
     const lowerRest = rest.toLowerCase();
     if (lowerRest === "on") {
-      const updated = db.setGroupTrigger(msg.chatJid, {
+      const updated = db.setGroupTrigger(effectiveGroupJid, {
         welcomeEnabled: true,
         updatedBy: msg.senderJid
       });
       const tpl = updated.welcomeTemplate || DEFAULT_WELCOME_TEMPLATE;
-      await reply(`✅ Trigger *masuk* diaktifkan.\nTemplate: _"${tpl}"_`);
+      await reply(`✅ Trigger *masuk* diaktifkan.\nTemplate: _"${tpl}"_${targetNote}`);
       return;
     }
     if (lowerRest === "off") {
-      db.setGroupTrigger(msg.chatJid, {
+      db.setGroupTrigger(effectiveGroupJid, {
         welcomeEnabled: false,
         updatedBy: msg.senderJid
       });
-      await reply(`🔕 Trigger *masuk* dinonaktifkan.`);
+      await reply(`🔕 Trigger *masuk* dinonaktifkan.${targetNote}`);
       return;
     }
-    db.setGroupTrigger(msg.chatJid, {
+    db.setGroupTrigger(effectiveGroupJid, {
       welcomeEnabled: true,
       welcomeTemplate: rest,
       updatedBy: msg.senderJid
     });
-    await reply(`✅ Trigger *masuk* disimpan & diaktifkan:\n_"${rest}"_`);
+    await reply(`✅ Trigger *masuk* disimpan & diaktifkan:\n_"${rest}"_${targetNote}`);
     return;
   }
 
@@ -276,30 +335,30 @@ export async function handleTriggerCommand({ args, prefix, msg, db, gatewayCall,
     }
     const lowerRest = rest.toLowerCase();
     if (lowerRest === "on") {
-      const updated = db.setGroupTrigger(msg.chatJid, {
+      const updated = db.setGroupTrigger(effectiveGroupJid, {
         goodbyeEnabled: true,
         updatedBy: msg.senderJid
       });
       const tpl = updated.goodbyeTemplate || DEFAULT_GOODBYE_TEMPLATE;
-      await reply(`✅ Trigger *keluar* diaktifkan.\nTemplate: _"${tpl}"_`);
+      await reply(`✅ Trigger *keluar* diaktifkan.\nTemplate: _"${tpl}"_${targetNote}`);
       return;
     }
     if (lowerRest === "off") {
-      db.setGroupTrigger(msg.chatJid, {
+      db.setGroupTrigger(effectiveGroupJid, {
         goodbyeEnabled: false,
         updatedBy: msg.senderJid
       });
-      await reply(`🔕 Trigger *keluar* dinonaktifkan.`);
+      await reply(`🔕 Trigger *keluar* dinonaktifkan.${targetNote}`);
       return;
     }
-    db.setGroupTrigger(msg.chatJid, {
+    db.setGroupTrigger(effectiveGroupJid, {
       goodbyeEnabled: true,
       goodbyeTemplate: rest,
       updatedBy: msg.senderJid
     });
-    await reply(`✅ Trigger *keluar* disimpan & diaktifkan:\n_"${rest}"_`);
+    await reply(`✅ Trigger *keluar* disimpan & diaktifkan:\n_"${rest}"_${targetNote}`);
     return;
   }
 
-  await reply(formatTriggerStatus(db.getGroupTrigger(msg.chatJid), prefix));
+  await reply(formatTriggerStatus(db.getGroupTrigger(effectiveGroupJid), prefix) + targetNote);
 }

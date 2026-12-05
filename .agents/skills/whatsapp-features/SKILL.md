@@ -1,10 +1,10 @@
 ---
 name: whatsapp-features
-description: Complete guide to all 30 Baileys-aware WhatsApp MCP tools in AgenticWhatsappBot v2.1 (pull-based FTS5 chat recall including bot replies, per-chat isolated active memory, 24/7 scheduled reminders, member-accessible group status stories for Community sub-groups, sticker EXIF packName/author, number validation, profile pictures, calendar events, locations, vCards, pinning, forwarding, RBAC group admin moderation + join requests, lossless documents, voice notes, mentions, polls, reactions).
+description: Complete guide to all 36 Baileys-aware WhatsApp MCP tools in AgenticWhatsappBot v2.2 (chat discovery, Owner/Mod Control Plane, audit trail, pull-based FTS5 chat recall including bot replies, per-chat isolated active memory with Owner/Mod cross-chat support, 24/7 scheduled reminders, member-accessible group status stories for Community sub-groups, sticker EXIF packName/author, number validation, profile pictures, calendar events, locations, vCards, pinning, forwarding, RBAC group admin moderation + join requests, lossless documents, voice notes, mentions, polls, reactions).
 ---
-# WhatsApp & Baileys v7 Capabilities Guide (v2.1)
+# WhatsApp & Baileys v7 Capabilities Guide (v2.2)
 
-You are running natively on WhatsApp through **Baileys v7** (not a standard WhatsApp client). Leverage these 30 MCP tools cleanly:
+You are running natively on WhatsApp through **Baileys v7** (not a standard WhatsApp client). Leverage these 36 MCP tools cleanly:
 
 ## 1. Pull-Based Chat Context & Full-Text Search
 - **`wa_chat_context`**: Pull recent messages or surround a quoted message like `git log`.
@@ -57,13 +57,23 @@ You are running natively on WhatsApp through **Baileys v7** (not a standard What
 - **`wa_pin_message`**: Pin/unpin a message for 24h (`86400`), 7d (`604800`), or 30d (`2592000`).
 
 ## 9. Per-Chat Isolated Active Memory (`wa_memory_*`)
-- Strictly isolated to the current `chat_jid` (zero cross-chat leakage).
-- **`wa_memory_recall`**: Fetch specific memories by `query` (FTS5), `keys[]`, or `category`.
-- **`wa_memory_list`**: List saved memory keys, categories, triggers, and short previews in this chat.
-- **`wa_memory_save`**: Upsert a concise memory (≤350 chars) with `key` (e.g. `person:andri`, `joke:kopi-susu`), `category` (`person`|`inside_joke`|`preference`|`fact`|`rule`), `triggers[]` (words/aliases that auto-surface the memory in future turns), and optional `protected: true` (Admin/Owner only).
-- **`wa_memory_delete`**: Remove a memory by `key` or `id` (non-protected entries are collaborative; protected entries require Group Admin or Owner).
+- Strictly isolated to the current `chat_jid` for regular sandboxed users (zero cross-chat leakage). Owner Bot and Mod Bot (within scope) may optionally pass `chatJid` to inspect or manage memories of another chat from DM.
+- **`wa_memory_recall`**: Fetch specific memories by `query` (FTS5), `keys[]`, or `category` (optional `chatJid` for Owner/Mod).
+- **`wa_memory_list`**: List saved memory keys, categories, triggers, and short previews (optional `chatJid` for Owner/Mod).
+- **`wa_memory_save`**: Upsert a concise memory (≤350 chars) with `key`, `category`, `triggers[]`, and optional `protected: true` (Admin Grup / Mod Bot / Owner only).
+- **`wa_memory_delete`**: Remove a memory by `key` or `id` (non-protected entries are collaborative; protected entries require Group Admin, Mod Bot, or Owner).
 
 ## 10. 24/7 Scheduled Reminders (`wa_schedule_message`, `wa_list_schedules`, `wa_cancel_schedule`)
-- **`wa_schedule_message`**: Schedule a delayed or recurring (`once`|`daily`|`weekly`) reminder using ISO-8601 `runAt` (compute accurately from `Waktu Server Saat Ini` in your turn header) or `delaySeconds` (min 10s), with optional `mentions`.
-- **`wa_list_schedules`**: List pending schedules for this chat.
-- **`wa_cancel_schedule`**: Cancel a pending schedule by `scheduleId` (creator, Group Admin, or Owner).
+- **`wa_schedule_message`**: Schedule a delayed or recurring (`once`|`daily`|`weekly`) reminder using ISO-8601 `runAt` (compute accurately from `Waktu Server Saat Ini` in your turn header) or `delaySeconds` (min 10s), with optional `mentions`. Automatically cancelled at dispatch if chat is muted or creator is blocked.
+- **`wa_list_schedules`**: List pending schedules for this chat (or another `chatJid` for Owner/Mod in scope).
+- **`wa_cancel_schedule`**: Cancel a pending schedule by `scheduleId` (creator, Group Admin, Mod Bot in scope, or Owner).
+
+## 11. Chat Discovery & Owner/Mod Control Plane (v2.2 — 6 New Tools)
+- **`wa_list_chats`**: Discover known chats & groups (`type: all|group|dm`, `query`, `onlyMuted`, `onlyWhitelisted`, `limit`) with JIDs, names, mute/whitelist flags, and model overrides. Mod Bot only sees chats inside their scope with Owner's private DM strictly excluded.
+- **`wa_list_groups`**: List participating WhatsApp groups (refreshes live metadata from WhatsApp by default; returns subject, JID, member count, `botIsAdmin`, mute/whitelist flags).
+- **`wa_admin_settings`**: Manage operational settings directly from DM or any chat:
+  - **Mod Bot (within scope) & Owner:** `mute`, `unmute`, `blockuser` (regular users only for Mod), `unblockuser`, `list_blocked`, `set_groupstatus`, `get_trigger`, `set_trigger`, `reset_trigger`.
+  - **Owner-Only:** `set_model`, `reset_model`, `set_access_mode`, `whitelist_allow`, `whitelist_disallow`, `set_ttl`, `set_alerts`.
+- **`wa_admin_sessions`**: List active parallel sessions across chats or terminate a specific `sessionId` (Mod cannot kill Owner Elevated sessions).
+- **`wa_admin_roles`** *(Owner-only)*: Manage Mod Bot roles in SQLite (`list`, `add_mod`, `set_scope`, `remove_mod`).
+- **`wa_admin_audit`**: Inspect structured audit logs (`actorJid`, `actorRole`, `action`, `outcome`, `targetChatJid`, `limit`). Owner sees all entries; Mod sees only their own entries.

@@ -206,11 +206,18 @@ test("BridgeServer enforces per-turn Group Admin RBAC (blocks non-admin Owner, b
     );
     db.upsertChatSettings("group1@g.us", { groupStatusPolicy: "members" });
 
-    // 2d. Cross-group status attempt -> DENIED 403 even on elevated token!
+    // 2d. Cross-group status: non-owner (even Group Admin of group1) -> DENIED 403!
+    bridge.setTokenTurnSender(token, { senderJid: "real_admin@s.whatsapp.net", isOwner: false });
+    assert.equal(
+      (await post("/send-group-status", { to: "group2@g.us", text: "Cross group story by non-owner" })).status,
+      403
+    );
+
+    // 2e. Cross-group status: verified Owner on elevated session -> ALLOWED 200 (when policy & roles permit)!
     bridge.setTokenTurnSender(token, { senderJid: "real_admin@s.whatsapp.net", isOwner: true });
     assert.equal(
-      (await post("/send-group-status", { to: "group2@g.us", text: "Cross group story" })).status,
-      403
+      (await post("/send-group-status", { to: "group2@g.us", text: "Cross group story by Owner" })).status,
+      200
     );
 
     // 3. Real Group Admin (Turn 1) -> ALLOWED 200 on wa_group_admin (incl. join requests), group status, and pin!

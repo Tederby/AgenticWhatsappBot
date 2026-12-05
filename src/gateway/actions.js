@@ -554,11 +554,14 @@ export function createGatewayActions({
 
       case "edit_message": {
         const sock = requireSock();
-        const { to, messageId, text, mentions = [], key, promoteToIndexed = false } = params;
+        const { to, messageId, text, mentions = [], key, promoteToIndexed = false, requireFromMe = false } = params;
         if (!to || !messageId || !text) throw new Error("Missing required fields: to, messageId, text");
 
         const targetKey = resolveTargetKey(to, messageId, key, true);
         if (!targetKey) throw new Error("Cannot resolve message key to edit");
+        if (requireFromMe && targetKey.fromMe !== true) {
+          throw new Error("Security Violation: Only bot-authored messages (fromMe=true) can be edited.");
+        }
 
         const uniqueMentions = resolveMentionsList(text, mentions, resolver);
         const editPayload = { text, edit: targetKey };
@@ -586,11 +589,16 @@ export function createGatewayActions({
 
       case "delete_message": {
         const sock = requireSock();
-        const { to, messageId, key } = params;
+        const { to, messageId, key, requireFromMe = false } = params;
         if (!to || !messageId) throw new Error("Missing required fields: to, messageId");
 
         const targetKey = resolveTargetKey(to, messageId, key, true);
         if (!targetKey) throw new Error("Cannot resolve message key to delete");
+        if (requireFromMe && targetKey.fromMe !== true) {
+          throw new Error(
+            "Security Violation: wa_delete_message hanya boleh menghapus pesan milik bot sendiri. Gunakan wa_group_admin(delete_member_message) untuk moderasi pesan member."
+          );
+        }
 
         const deleted = await sock.sendMessage(to || targetKey.remoteJid, { delete: targetKey });
         if (deleted?.key?.id) {
@@ -661,6 +669,43 @@ export function createGatewayActions({
         return { ok: true, presence };
       }
 
+      case "list_groups": {
+        const sock = requireSock();
+        if (typeof sock.groupFetchAllParticipating !== "function") {
+          return { ok: true, data: { groups: [] } };
+        }
+        const participating = (await sock.groupFetchAllParticipating()) || {};
+        const botIds = new Set(await expandIdentityIds(sock, [sock.user?.id, sock.user?.lid]));
+        const groups = [];
+        for (const meta of Object.values(participating)) {
+          if (!meta?.id) continue;
+          const participants = Array.isArray(meta.participants) ? meta.participants : [];
+          const botIsAdmin = participants.some((p) => {
+            const pIds = [p.id, p.phoneNumber, p.lid].map((x) => normalizeJid(x)).filter(Boolean);
+            const isAdmin = p.admin === "admin" || p.admin === "superadmin";
+            return isAdmin && pIds.some((id) => botIds.has(id));
+          });
+          groupMetadataCache.set(meta.id, { metadata: meta, fetchedAt: Date.now() });
+          db?.upsertChat({
+            chatJid: meta.id,
+            isGroup: true,
+            name: meta.subject || null,
+            participantCount: participants.length,
+            botIsAdmin
+          });
+          groups.push({
+            chatJid: meta.id,
+            subject: meta.subject || "",
+            size: participants.length,
+            botIsAdmin,
+            isAnnouncementOnly: Boolean(meta.announce),
+            isCommunity: Boolean(meta.isCommunity),
+            linkedParent: meta.linkedParent || null
+          });
+        }
+        return { ok: true, data: { count: groups.length, groups } };
+      }
+
       case "group_info": {
         const sock = requireSock();
         const { groupJid } = params;
@@ -669,12 +714,20 @@ export function createGatewayActions({
         const metadata = await sock.groupMetadata(groupJid);
         groupMetadataCache.set(groupJid, { metadata, fetchedAt: Date.now() });
         const participants = [];
+        const botIds = new Set(await expandIdentityIds(sock, [sock.user?.id, sock.user?.lid]));
+        let botIsAdmin = false;
         for (const p of metadata.participants || []) {
           if (resolver) {
             if (p.id && p.phoneNumber) resolver.learnPair(p.id, p.phoneNumber);
             if (p.id && p.lid) resolver.learnPair(p.id, p.lid);
           }
           const resolved = resolver ? await resolver.resolve(sock, p.id) : null;
+          const pIds = [p.id, p.phoneNumber, p.lid, resolved?.pn, resolved?.lid]
+            .map((x) => normalizeJid(x))
+            .filter(Boolean);
+          if ((p.admin === "admin" || p.admin === "superadmin") && pIds.some((id) => botIds.has(id))) {
+            botIsAdmin = true;
+          }
           participants.push({
             id: p.id,
             pn: resolved?.pn || p.phoneNumber || null,
@@ -682,6 +735,13 @@ export function createGatewayActions({
             admin: p.admin || null
           });
         }
+        db?.upsertChat({
+          chatJid: metadata.id || groupJid,
+          isGroup: true,
+          name: metadata.subject || null,
+          participantCount: participants.length,
+          botIsAdmin
+        });
         return {
           ok: true,
           data: {
@@ -690,6 +750,7 @@ export function createGatewayActions({
             owner: metadata.owner,
             desc: metadata.desc,
             size: participants.length,
+            botIsAdmin,
             participants
           }
         };
@@ -759,11 +820,23 @@ export function createGatewayActions({
 
       case "download_media": {
         const sock = requireSock();
-        const { messageId } = params;
+        const { messageId, expectedChatJids = null } = params;
         if (!messageId) throw new Error("Missing required field: messageId");
+
+        const expectedSet = Array.isArray(expectedChatJids) && expectedChatJids.length > 0
+          ? new Set(expectedChatJids.map((j) => normalizeJid(j) || String(j).toLowerCase()).filter(Boolean))
+          : null;
 
         // Check if already downloaded on disk
         const dbRow = db?.getMessageById(messageId);
+        if (expectedSet && dbRow) {
+          const candidates = [dbRow.chatJid, dbRow.chatAlt]
+            .map((j) => normalizeJid(j) || String(j || "").toLowerCase())
+            .filter(Boolean);
+          if (!candidates.some((c) => expectedSet.has(c))) {
+            throw new Error("Security Violation: Media belongs to a different chat.");
+          }
+        }
         if (dbRow?.media?.filePath) {
           const abs = path.isAbsolute(dbRow.media.filePath)
             ? dbRow.media.filePath
@@ -791,6 +864,13 @@ export function createGatewayActions({
         }
         if (!rawMessageObj) {
           throw new Error(`Message '${messageId}' not found or has no downloadable media`);
+        }
+
+        if (expectedSet) {
+          const remoteNorm = normalizeJid(rawMessageObj.key?.remoteJid) || String(rawMessageObj.key?.remoteJid || "").toLowerCase();
+          if (!remoteNorm || !expectedSet.has(remoteNorm)) {
+            throw new Error("Security Violation: Media in memory store belongs to a different chat.");
+          }
         }
 
         const downloaded = await downloadMessageMedia(sock, rawMessageObj, {
@@ -1032,11 +1112,22 @@ export function createGatewayActions({
 
       case "forward_message": {
         const sock = requireSock();
-        const { to, messageId, force = false } = params;
+        const { to, messageId, force = false, expectedChatJids = null } = params;
         if (!to || !messageId) throw new Error("Missing required fields: to, messageId");
 
         const rawMsg = resolveMessageForQuote(messageId);
         if (!rawMsg) throw new Error(`Message '${messageId}' not found for forwarding`);
+
+        if (Array.isArray(expectedChatJids) && expectedChatJids.length > 0) {
+          const expectedSet = new Set(
+            expectedChatJids.map((j) => normalizeJid(j) || String(j).toLowerCase()).filter(Boolean)
+          );
+          const remoteNorm =
+            normalizeJid(rawMsg.key?.remoteJid) || String(rawMsg.key?.remoteJid || "").toLowerCase();
+          if (!remoteNorm || !expectedSet.has(remoteNorm)) {
+            throw new Error("Security Violation: Cannot forward message from another chat.");
+          }
+        }
 
         const sent = await sock.sendMessage(to, { forward: rawMsg, force: Boolean(force) });
         if (sent?.key?.id) {

@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
- * AgenticWhatsappBot v2 - Process 2: Agent Daemon (PM2: agent-daemon, 24/7)
+ * AgenticWhatsappBot v2.2 - Process 2: Agent Daemon (PM2: agent-daemon, 24/7)
  *
  * Completely decoupled from Baileys socket handshake:
  * - Connects to wa-gateway via resilient auto-reconnecting Unix Socket IPC.
  * - Pauses cleanly when wa-gateway is LOGGED_OUT / offline (NO restart needed!).
  * - Keeps running TTL session expiration, compact overview capture, and 24/7 agy history cleanup.
- * - Routes multi-prefix commands (! / .), parallel !agent sessions, and reply-to-AI continuations.
+ * - Routes multi-prefix commands (! / .), parallel !agent / !eai / !admin sessions,
+ *   Owner/Mod RBAC Control Plane, cross-chat management via `--chat <jid>`, audit trail, and DM alerts.
  */
 
 import { spawnSync } from "node:child_process";
@@ -23,11 +24,22 @@ import config, {
 import { createLogger } from "../shared/logger.js";
 import { BotDatabase } from "../shared/db.js";
 import { IpcClient } from "../shared/ipc-protocol.js";
+import {
+  extractChatFlag,
+  getOwnerPrivateDmJids,
+  isChatInModScope,
+  isOwnerPrivateDm,
+  isValidWhatsAppJid,
+  normalizeJidLower,
+  resolveExplicitOrCurrentChat,
+  resolveSenderRole
+} from "../shared/rbac.js";
 import { AgyHistoryCleaner } from "./history-cleaner.js";
 import { BridgeServer } from "./bridge-server.js";
 import { AgyProcessPool } from "./agy-pool.js";
 import { SessionManager } from "./session-manager.js";
 import { MessageScheduler } from "./scheduler.js";
+import { OwnerAlertNotifier } from "./owner-alerts.js";
 import { routeIncomingMessage } from "./router.js";
 import {
   handleGroupParticipantsUpdate,
@@ -66,29 +78,38 @@ async function gatewayCall(method, params = {}, timeoutMs = 25000) {
   return ipcClient.call(method, params, timeoutMs);
 }
 
+let sessionManager = null;
+
+const ownerAlerts = new OwnerAlertNotifier({
+  config,
+  db,
+  gatewayCall,
+  logger
+});
+
 function getDaemonStatus() {
   const dbStats = db.getStats();
   const effectiveTtlMs = sessionManager ? sessionManager.getEffectiveSessionTtlMs() : config.sessionTtlMs;
   return {
     daemon: {
-      status: sessionManager.isPaused() ? "PAUSED_WAITING_GATEWAY" : "ACTIVE",
+      status: sessionManager?.isPaused() ? "PAUSED_WAITING_GATEWAY" : "ACTIVE",
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
       defaultModel: formatModelLabel(config.defaultModel, config.defaultEffort),
       sessionTtlMs: effectiveTtlMs,
       sessionTtlSeconds: Math.floor(effectiveTtlMs / 1000),
       sessionTtlLabel: formatDurationLabel(effectiveTtlMs),
-      activeSessions: sessionManager.listRuntimeSessions().length,
+      activeSessions: sessionManager ? sessionManager.listRuntimeSessions().length : 0,
       maxActiveSessions: config.maxActiveSessions,
+      ownerReservedSlots: config.ownerReservedSessionSlots ?? 1,
       pool: agyPool.getStats(),
       agyHistoryMode: config.agyHistoryMode,
-      trackedAgySessions: dbStats.trackedAgy
+      trackedAgySessions: dbStats.trackedAgy,
+      ownerAlertsEnabled: ownerAlerts.isEnabled()
     },
     gateway: gatewaySnapshot,
     database: dbStats
   };
 }
-
-let sessionManager = null;
 
 const scheduler = new MessageScheduler({
   db,
@@ -104,6 +125,8 @@ const bridgeServer = new BridgeServer({
   gatewayCall,
   getDaemonStatus,
   scheduler,
+  getSessionManager: () => sessionManager,
+  ownerAlerts,
   logger
 });
 
@@ -124,13 +147,60 @@ sessionManager = new SessionManager({
   logger
 });
 
+function auditCommand(msg, roleInfo, { targetChatJid = null, action, paramsSummary = null, outcome = "allowed", reason = null }) {
+  try {
+    db.recordAuditLog({
+      actorJid: msg.senderJid || msg.senderLid,
+      actorName: msg.senderName,
+      actorRole: roleInfo.role,
+      sourceChatJid: msg.chatJid,
+      targetChatJid: targetChatJid || msg.chatJid,
+      channel: "command",
+      action,
+      paramsSummary,
+      outcome,
+      reason
+    });
+  } catch {}
+}
+
+function normalizeUserTarget(raw) {
+  const clean = String(raw || "").trim().replace(/^@/, "");
+  if (!clean) return "";
+  if (clean.includes("@")) return normalizeJidLower(clean);
+  const digits = clean.replace(/\D/g, "");
+  return digits ? `${digits}@s.whatsapp.net` : "";
+}
+
 // -----------------------------------------------------------------------------
-// Built-in Command Handler
+// Built-in Command Handler (Owner & Mod Control Plane + Cross-Chat `--chat`)
 // -----------------------------------------------------------------------------
 async function handleBuiltinCommand(msg, route) {
   const { command, args, prefix } = route;
+  const roleInfo = route.roleInfo || resolveSenderRole(msg, { config, db });
+  const isOwner = roleInfo.isOwner;
+  const isMod = roleInfo.isMod;
+  const modScope = isMod ? { scopeType: roleInfo.scopeType, allowedChats: roleInfo.allowedChats } : null;
+
   const reply = (text) =>
     gatewayCall("send_message", { to: msg.chatJid, text, quoteMessageId: msg.id }).catch(() => {});
+
+  const checkModScopeForTarget = async (targetChatJid) => {
+    if (isOwner) return true;
+    if (!isMod) return false;
+    const sc = isChatInModScope(roleInfo, targetChatJid, { config, db });
+    if (!sc.ok) {
+      auditCommand(msg, roleInfo, {
+        targetChatJid,
+        action: `cmd_${command}`,
+        outcome: "denied",
+        reason: sc.reason
+      });
+      await reply(`🔒 ${sc.reason}`);
+      return false;
+    }
+    return true;
+  };
 
   if (command === "help") {
     const p = prefix || "!";
@@ -140,17 +210,32 @@ async function handleBuiltinCommand(msg, route) {
         ? `selama belum kedaluwarsa (${formatDurationLabel(effectiveTtlMs)})`
         : `selama sesi belum tergeser oleh sesi baru (LRU maks ${config.maxActiveSessions} sesi aktif)`;
     const lines = [
-      `*🤖 AgenticWhatsappBot v2 — Panduan Singkat*`,
+      `*🤖 AgenticWhatsappBot v2.2 — Panduan Singkat*`,
       `• \`${p}agent <prompt>\` atau \`${p}ai <prompt>\` _(bisa pakai prefix !, ., /)_ — Mulai sesi chat AI baru secara paralel.`,
       `• *Balas (Reply) pesan AI* — Melanjutkan sesi yang sama ${ttlHint}.`,
       `• \`${p}memory\` — Lihat daftar memori aktif khusus chat ini.`,
       `• \`${p}schedules\` — Lihat daftar pengingat terjadwal aktif di chat ini.`,
       ...(msg.isGroup
-        ? [`• \`${p}trigger [welcome|goodbye|status|reset]\` — Atur pesan otomatis masuk/keluar grup _(Admin Grup / Owner)_.`]
+        ? [`• \`${p}trigger [welcome|goodbye|status|reset]\` — Atur pesan otomatis masuk/keluar grup _(Admin Grup / Mod / Owner)_.`]
         : []),
       `• \`${p}end\` / \`${p}cancel\` — Menghentikan/menutup sesi aktif milikmu.`
     ];
-    if (msg.isOwner) {
+
+    if (isMod) {
+      const modCmds = (config.modTriggerWords || ["eai", "eagent"]).map((w) => `\`${p}${w}\``).join(" / ");
+      lines.push(``);
+      lines.push(`*🛡️ Perintah Mod Bot (Scope: ${roleInfo.scopeType}):*`);
+      lines.push(`• ${modCmds} \`<prompt>\` — Sesi Mod Elevated terbuka (🛡️, operasional & broad RO, 100% dilarang akses kode/dapur bot).`);
+      lines.push(`• \`${p}chats [group|dm|muted|query]\` / \`${p}groups [query]\` — Cari JID chat/grup dalam scope.`);
+      lines.push(`• \`${p}mute [jid]\` / \`${p}unmute [jid]\` — Bisukan/aktifkan bot pada chat dalam scope.`);
+      lines.push(`• \`${p}blockuser <@tag|nomor>\` / \`${p}unblockuser\` — Blokir/buka user biasa.`);
+      lines.push(`• \`${p}groupstatus [--chat <jid>] [members|admins|off|reset]\` — Kebijakan Story Grup.`);
+      lines.push(`• \`${p}memory [--chat <jid>] [list|del|clear]\` & \`${p}schedules [--chat <jid>] [list|cancel]\` — Kelola memori & jadwal lintas-chat.`);
+      lines.push(`• \`${p}trigger [--chat <groupJid>] ...\` — Atur welcome/goodbye grup dari DM/grup.`);
+      lines.push(`• \`${p}status\` / \`${p}sessions\` / \`${p}audit\` — Monitoring & jejak aksi milikmu.`);
+    }
+
+    if (isOwner) {
       const adminCmd = config.adminTriggerWords?.[0] || "admin";
       const sharedList =
         config.sharedAdminTriggerWords?.length > 0
@@ -158,18 +243,21 @@ async function handleBuiltinCommand(msg, route) {
           : ["eai", "eagent", "sadmin", "sudo"];
       const sharedCmds = sharedList.map((w) => `\`${p}${w}\``).join(" / ");
       lines.push(``);
-      lines.push(`*🔧 Perintah Khusus Owner:*`);
-      lines.push(`• \`${p}${adminCmd} <prompt>\` atau \`${p}agent --elevated <prompt>\` — Sesi elevated di mana pun, DM/grup (Owner-only 🔒).`);
-      lines.push(`• ${sharedCmds} \`<prompt>\` — Sesi elevated diinisiasi Owner, tapi semua orang bisa reply (🔓).`);
-      lines.push(`• \`${p}model [nama|low|medium|high|reset|list]\` — Atur model khusus untuk chat ini.`);
-      lines.push(`• \`${p}ttl [off|<durasi>|reset]\` — Atur TTL idle sesi secara live (mis. \`off\`, \`30m\`, \`2h\`).`);
-      lines.push(`• \`${p}groupstatus [members|admins|off]\` — Atur siapa yang boleh up Story Grup di chat ini.`);
-      lines.push(`• \`${p}memory del <key|id>\` / \`${p}memory clear\` — Hapus/bersihkan memori chat ini.`);
-      lines.push(`• \`${p}mute\` / \`${p}unmute\` — Nonaktifkan/aktifkan respons bot di chat ini.`);
-      lines.push(`• \`${p}blockuser <nomor/@tag>\` / \`${p}unblockuser\` — Blokir/buka user tertentu.`);
-      lines.push(`• \`${p}access [open|whitelist|allow|disallow]\` — Atur mode akses global.`);
-      lines.push(`• \`${p}status\` / \`${p}sessions\` — Cek status gateway, sesi aktif, dan pool.`);
-      lines.push(`• \`${p}flush\` — Bersihkan paksa sesi agy idle milik bot.`);
+      lines.push(`*🔧 Perintah Khusus Owner (Control Plane):*`);
+      lines.push(`• \`${p}${adminCmd} <prompt>\` atau \`${p}agent --elevated <prompt>\` — Sesi elevated penuh (Owner-only 🔒).`);
+      lines.push(`• ${sharedCmds} \`<prompt>\` — Sesi elevated terbuka (🔓, per-turn enforcement deterministik untuk non-owner).`);
+      lines.push(`• \`${p}chats [group|dm|muted|whitelisted|query]\` / \`${p}groups [query]\` — Direktori JID semua chat & grup.`);
+      lines.push(`• \`${p}mod [list|add <nomor/@tag> [global|<jid,...>]|scope <nomor> <global|jid,...>|remove <nomor>]\` — Kelola Mod Bot.`);
+      lines.push(`• \`${p}audit [limit] [denied|<aksi>]\` & \`${p}alerts [on|off]\` — Jejak audit & alert proaktif ke DM Owner.`);
+      lines.push(`• \`${p}model [--chat <jid>] [nama|low|medium|high|reset|list]\` — Atur model per chat.`);
+      lines.push(`• \`${p}ttl [off|<durasi>|reset]\` — Atur TTL idle sesi secara live.`);
+      lines.push(`• \`${p}groupstatus [--chat <jid>] [members|admins|off|reset]\` — Kebijakan Story Grup.`);
+      lines.push(`• \`${p}memory [--chat <jid>] [list|del|clear]\` & \`${p}schedules [--chat <jid>] [list|cancel]\` — Kelola memori & jadwal lintas-chat.`);
+      lines.push(`• \`${p}trigger [--chat <groupJid>] ...\` — Atur trigger grup dari DM.`);
+      lines.push(`• \`${p}mute [jid]\` / \`${p}unmute [jid]\` — Bisukan/aktifkan bot di chat target.`);
+      lines.push(`• \`${p}blockuser <@tag|nomor>\` / \`${p}unblockuser\` — Blokir/buka user secara global.`);
+      lines.push(`• \`${p}access [open|whitelist|allow [jid]|disallow [jid]]\` — Atur mode akses global/whitelist.`);
+      lines.push(`• \`${p}status\` / \`${p}sessions\` / \`${p}flush [dry-run]\` — Status, sesi aktif, dan bersihkan history agy.`);
     }
     await reply(lines.join("\n"));
     return;
@@ -184,14 +272,279 @@ async function handleBuiltinCommand(msg, route) {
     const ended = await sessionManager.cancelOrEndSession({
       sessionId: targetSessionId,
       senderJid: msg.senderJid,
+      senderLid: msg.senderLid,
       chatJid: msg.chatJid,
-      isOwner: msg.isOwner
+      isOwner,
+      actorRole: roleInfo.role,
+      modScope
     });
+    if (ended > 0 && (isOwner || isMod)) {
+      auditCommand(msg, roleInfo, {
+        action: "cmd_end_session",
+        paramsSummary: { targetSessionId, ended },
+        outcome: "allowed"
+      });
+    }
     await reply(
       ended > 0
         ? `🛑 *${ended} sesi aktif berhasil ditutup & dibersihkan.*`
-        : `ℹ️ Tidak ada sesi aktif milikmu yang sedang berjalan di chat ini.`
+        : `ℹ️ Tidak ada sesi aktif yang dapat ditutup olehmu${targetSessionId ? ` untuk \`${targetSessionId}\`` : " di chat ini"}.`
     );
+    return;
+  }
+
+  if (command === "chats" || command === "groups") {
+    const tokens = args.trim().split(/\s+/).filter(Boolean);
+    let type = command === "groups" ? "group" : "all";
+    let onlyMuted = false;
+    let onlyWhitelisted = false;
+    const queryParts = [];
+
+    for (const t of tokens) {
+      const low = t.toLowerCase();
+      if (low === "group" || low === "groups") type = "group";
+      else if (low === "dm" || low === "dms") type = "dm";
+      else if (low === "muted") onlyMuted = true;
+      else if (low === "whitelisted" || low === "allowed") onlyWhitelisted = true;
+      else queryParts.push(t);
+    }
+
+    if (command === "groups") {
+      try {
+        await gatewayCall("list_groups", {}, 15000);
+      } catch {}
+    }
+
+    const excludeChatJids = isMod ? getOwnerPrivateDmJids({ config, db }) : [];
+    const allowedChatJids = isMod && roleInfo.scopeType === "chats" ? roleInfo.allowedChats : null;
+
+    const chats = db.listChats({
+      type,
+      query: queryParts.join(" "),
+      onlyMuted,
+      onlyWhitelisted,
+      excludeChatJids,
+      allowedChatJids,
+      limit: 30
+    });
+
+    if (chats.length === 0) {
+      await reply(`📭 Tidak ada chat/grup yang cocok dengan filter tersebut.`);
+      return;
+    }
+
+    const lines = [`*📇 Daftar ${type === "group" ? "Grup" : type === "dm" ? "DM" : "Chat"} (${chats.length}):*`];
+    for (const c of chats) {
+      const icon = c.isGroup ? "👥" : "👤";
+      const flags = [
+        c.muted ? "🔇" : "",
+        c.allowed ? "✅WL" : "",
+        c.botIsAdmin ? "🛡️BotAdm" : "",
+        c.model ? `🧠${c.model}` : ""
+      ]
+        .filter(Boolean)
+        .join(" ");
+      const label = c.name || c.lastSenderName || "(tanpa nama)";
+      lines.push(`• ${icon} *${label}*${flags ? ` [${flags}]` : ""}\n  \`${c.chatJid}\``);
+    }
+    lines.push(``);
+    lines.push(`_Gunakan JID di atas dengan \`--chat <jid>\` (contoh: \`${prefix}mute <jid>\` atau \`${prefix}memory --chat <jid> list\`)._`);
+    await reply(lines.join("\n"));
+    return;
+  }
+
+  if (command === "mod") {
+    const parts = args.trim().split(/\s+/).filter(Boolean);
+    const sub = (parts[0] || "list").toLowerCase();
+
+    if (sub === "list") {
+      const mods = db.listActiveBotRoles("mod");
+      if (mods.length === 0) {
+        await reply(
+          `🛡️ Belum ada Mod Bot terdaftar.\nGunakan: \`${prefix}mod add <nomor/@tag> [global|<jid1,jid2>]\``
+        );
+        return;
+      }
+      const lines = [`*🛡️ Daftar Mod Bot Aktif (${mods.length}):*`];
+      for (const m of mods) {
+        const scopeDesc =
+          m.scopeType === "chats"
+            ? `chats (${m.allowedChats.length}: ${m.allowedChats.slice(0, 3).join(", ")}${m.allowedChats.length > 3 ? ", ..." : ""})`
+            : "global (non-DM Owner)";
+        lines.push(`• \`${m.userJid}\` — scope: *${scopeDesc}*${m.note ? ` _(${m.note})_` : ""}`);
+      }
+      await reply(lines.join("\n"));
+      return;
+    }
+
+    const extractTargetUser = () => {
+      if (msg.mentionedJids?.length > 0) return normalizeUserTarget(msg.mentionedJids[0]);
+      if (msg.quoted?.senderJid && parts.length <= 1) return normalizeUserTarget(msg.quoted.senderJid);
+      return normalizeUserTarget(parts[1] || "");
+    };
+
+    if (sub === "add") {
+      const targetUser = extractTargetUser();
+      if (!targetUser || !isValidWhatsAppJid(targetUser)) {
+        await reply(
+          `ℹ️ Penggunaan: \`${prefix}mod add <nomor/@tag> [global|<jid1,jid2>]\` (atau reply pesan user).`
+        );
+        return;
+      }
+      const targetRole = resolveSenderRole({ senderJid: targetUser }, { config, db });
+      if (targetRole.isOwner) {
+        await reply(`ℹ️ \`${targetUser}\` sudah merupakan Owner Bot.`);
+        return;
+      }
+
+      const scopeArg = (parts[2] || "global").trim();
+      let scopeType = "global";
+      let allowedChats = [];
+      if (scopeArg.toLowerCase() !== "global") {
+        const parsedChats = scopeArg
+          .split(",")
+          .map((s) => normalizeJidLower(s))
+          .filter((s) => isValidWhatsAppJid(s));
+        if (parsedChats.length === 0) {
+          await reply(`ℹ️ Scope tidak valid: \`${scopeArg}\`. Gunakan \`global\` atau daftar JID dipisah koma.`);
+          return;
+        }
+        scopeType = "chats";
+        allowedChats = parsedChats;
+      }
+
+      const saved = db.upsertBotRole({
+        userJid: targetUser,
+        role: "mod",
+        scopeType,
+        allowedChats,
+        addedBy: msg.senderJid || "owner"
+      });
+      auditCommand(msg, roleInfo, {
+        targetChatJid: targetUser,
+        action: "mod_add",
+        paramsSummary: { scopeType: saved.scopeType, allowedChats: saved.allowedChats },
+        outcome: "allowed"
+      });
+      await reply(
+        `✅ *Mod Bot ditambahkan:* \`${saved.userJid}\`\n• Scope: *${saved.scopeType}*${
+          saved.allowedChats.length ? ` (\`${saved.allowedChats.join(", ")}\`)` : " (semua chat kecuali DM pribadi Owner)"
+        }\n• Hak akses: \`!eai\` (non-dapur), \`!mute\`, \`!blockuser\`, \`!memory\`, \`!schedules\`, \`!trigger\`, \`!chats\`, \`!status\`. Dilarang \`!admin\` & kode bot.`
+      );
+      return;
+    }
+
+    if (sub === "scope") {
+      const targetUser = extractTargetUser();
+      const scopeArg = (parts[2] || "").trim();
+      if (!targetUser || !scopeArg) {
+        await reply(`ℹ️ Penggunaan: \`${prefix}mod scope <nomor/@tag> <global|jid1,jid2>\``);
+        return;
+      }
+      let scopeType = "global";
+      let allowedChats = [];
+      if (scopeArg.toLowerCase() !== "global") {
+        allowedChats = scopeArg
+          .split(",")
+          .map((s) => normalizeJidLower(s))
+          .filter((s) => isValidWhatsAppJid(s));
+        if (allowedChats.length === 0) {
+          await reply(`ℹ️ Daftar JID scope tidak valid: \`${scopeArg}\`.`);
+          return;
+        }
+        scopeType = "chats";
+      }
+      const updated = db.updateBotRoleScope(targetUser, { scopeType, allowedChats });
+      if (!updated) {
+        await reply(`ℹ️ Mod Bot \`${targetUser}\` tidak ditemukan.`);
+        return;
+      }
+      auditCommand(msg, roleInfo, {
+        targetChatJid: targetUser,
+        action: "mod_scope",
+        paramsSummary: { scopeType, allowedChats },
+        outcome: "allowed"
+      });
+      await reply(`✅ Scope Mod \`${updated.userJid}\` diperbarui ke *${updated.scopeType}*${allowedChats.length ? ` (\`${allowedChats.join(", ")}\`)` : ""}.`);
+      return;
+    }
+
+    if (sub === "remove" || sub === "del" || sub === "revoke") {
+      const targetUser = extractTargetUser();
+      if (!targetUser) {
+        await reply(`ℹ️ Penggunaan: \`${prefix}mod remove <nomor/@tag>\``);
+        return;
+      }
+      const ok = db.revokeBotRole(targetUser);
+      auditCommand(msg, roleInfo, {
+        targetChatJid: targetUser,
+        action: "mod_remove",
+        outcome: ok ? "allowed" : "error"
+      });
+      await reply(ok ? `🛑 Peran Mod Bot untuk \`${targetUser}\` telah dicabut.` : `ℹ️ \`${targetUser}\` bukan Mod Bot aktif.`);
+      return;
+    }
+
+    await reply(
+      `ℹ️ Penggunaan: \`${prefix}mod list\`, \`${prefix}mod add <nomor/@tag> [global|jid,...]\`, \`${prefix}mod scope <nomor> <global|jid,...>\`, atau \`${prefix}mod remove <nomor>\`.`
+    );
+    return;
+  }
+
+  if (command === "alerts") {
+    const sub = args.trim().toLowerCase();
+    if (!sub || sub === "status") {
+      await reply(
+        `🔔 *Proactive Owner DM Alerts:* ${ownerAlerts.isEnabled() ? "✅ Aktif" : "🔕 Nonaktif"}\nGunakan: \`${prefix}alerts on\` atau \`${prefix}alerts off\`.`
+      );
+      return;
+    }
+    if (sub === "on" || sub === "off") {
+      db.setSystemSetting("owner_alerts_enabled", sub === "on" ? "true" : "false");
+      auditCommand(msg, roleInfo, { action: "alerts_toggle", paramsSummary: { enabled: sub === "on" } });
+      await reply(
+        sub === "on"
+          ? `✅ *Proactive Owner DM Alerts diaktifkan.* Kamu akan menerima notifikasi untuk aksi Mod dan blokir keamanan.`
+          : `🔕 *Proactive Owner DM Alerts dinonaktifkan.* Log tetap tercatat di \`${prefix}audit\`.`
+      );
+      return;
+    }
+    await reply(`ℹ️ Pilihan valid: \`${prefix}alerts on\`, \`${prefix}alerts off\`, atau \`${prefix}alerts status\`.`);
+    return;
+  }
+
+  if (command === "audit") {
+    const parts = args.trim().split(/\s+/).filter(Boolean);
+    let limit = 15;
+    let outcome = null;
+    let actionFilter = null;
+    for (const part of parts) {
+      if (/^\d+$/.test(part)) limit = Math.min(Math.max(Number(part), 1), 50);
+      else if (["allowed", "denied", "error"].includes(part.toLowerCase())) outcome = part.toLowerCase();
+      else actionFilter = part;
+    }
+    const logs = db.listAuditLogs({
+      actorJid: isMod ? msg.senderJid || msg.senderLid : null,
+      outcome,
+      action: actionFilter,
+      limit
+    });
+    if (logs.length === 0) {
+      await reply(`📋 Belum ada entri audit yang cocok.`);
+      return;
+    }
+    const lines = [`*📜 Audit Trail (${logs.length} entri terbaru):*`];
+    for (const l of logs) {
+      const ts = new Date(l.timestamp).toLocaleString("id-ID", { timeZone: "Asia/Jakarta" });
+      const icon = l.outcome === "denied" ? "🚫" : l.outcome === "error" ? "❌" : "✅";
+      const tgt = l.targetChatJid && l.targetChatJid !== l.sourceChatJid ? ` → \`${l.targetChatJid}\`` : "";
+      lines.push(
+        `• ${icon} [${ts}] *${l.actorRole}* (\`${l.actorJid || "?"}\`) — \`${l.action}\`${tgt}${
+          l.reason ? `\n  _${l.reason.slice(0, 100)}_` : ""
+        }`
+      );
+    }
+    await reply(lines.join("\n"));
     return;
   }
 
@@ -200,28 +553,49 @@ async function handleBuiltinCommand(msg, route) {
     const chatCfg = db.getChatSettings(msg.chatJid);
     const active = resolveChatModel(chatCfg, config);
     const accessMode = db.getSystemSetting("access_mode", "open");
-    const sessions = sessionManager.listRuntimeSessions();
+    let sessions = sessionManager.listRuntimeSessions();
+    if (isMod) {
+      sessions = sessions.filter(
+        (s) =>
+          !isOwnerPrivateDm(s.chatJid, { config, db }) &&
+          isChatInModScope(roleInfo, s.chatJid, { config, db }).ok
+      );
+    }
 
     const lines = [
-      `*📊 Status AgenticWhatsappBot v2*`,
+      `*📊 Status AgenticWhatsappBot v2.2*`,
       `• *Daemon:* ${st.daemon.status} (uptime ${Math.floor(st.daemon.uptimeSeconds / 60)}m)`,
       `• *Gateway:* ${st.gateway.state} | Mode: *${st.gateway.effectiveBotMode}* (config: ${st.gateway.configuredBotMode})`,
       `• *Model Chat Ini:* \`${active.model}\`${active.effort ? ` (effort: \`${active.effort}\`)` : ""}${active.isOverride ? " _(override)_" : " _(default)_"}`,
       `• *Akses Global:* ${accessMode} | Chat Muted: ${chatCfg.muted ? "Ya" : "Tidak"} | Story Grup: ${chatCfg.groupStatusPolicy || config.defaultGroupStatusPolicy}`,
-      `• *Standby Pool:* Sandboxed=${st.daemon.pool.sandboxedStandbyReady ? "🔥 Ready" : "idle"} | Elevated=${st.daemon.pool.elevatedStandbyReady ? "🔥 Ready" : "idle"}`,
-      `• *Sesi Paralel:* ${sessions.length}/${config.maxActiveSessions} aktif | TTL: ${st.daemon.sessionTtlLabel}`,
-      `• *Agy History:* mode=${config.agyHistoryMode} | tracked=${st.daemon.trackedAgySessions} | msg indexed=${st.database.messages}`,
-      `• *Memory & Jadwal:* ${st.database.memories} memori tersimpan | ${st.database.pendingSchedules} pengingat aktif`
+      `• *Sesi Paralel:* ${sessions.length}/${config.maxActiveSessions} aktif (+${st.daemon.ownerReservedSlots} reserved Owner) | TTL: ${st.daemon.sessionTtlLabel}`,
+      `• *Direktori & Moderasi:* ${st.database.chats} chat | ${st.database.mutedChats} muted | ${st.database.blockedUsers} user diblokir | ${st.database.activeMods} Mod`,
+      `• *Memory & Jadwal:* ${st.database.memories} memori | ${st.database.pendingSchedules} pengingat aktif`
     ];
+    if (isOwner) {
+      lines.push(
+        `• *Standby Pool:* Sandboxed=${st.daemon.pool.sandboxedStandbyReady ? "🔥 Ready" : "idle"} | Mod=${st.daemon.pool.modStandbyReady ? "🔥 Ready" : "idle"} | Elevated=${st.daemon.pool.elevatedStandbyReady ? "🔥 Ready" : "idle"}`
+      );
+      lines.push(
+        `• *Agy History & Alerts:* mode=${config.agyHistoryMode} | tracked=${st.daemon.trackedAgySessions} | msg=${st.database.messages} | alerts=${st.daemon.ownerAlertsEnabled ? "ON" : "OFF"}`
+      );
+    }
 
     if (sessions.length > 0) {
       lines.push(``);
       lines.push(`*🧵 Sesi Aktif:*`);
       for (const s of sessions) {
-        const badge = s.isElevated ? (s.ownerOnly ? "🔒" : "🔓") : "📦";
+        const badge =
+          s.sessionTier === "owner_admin"
+            ? "🔒"
+            : s.sessionTier === "owner_shared"
+            ? "🔓"
+            : s.sessionTier === "mod_shared"
+            ? "🛡️"
+            : "📦";
         const stateIcon = s.running ? "⚙️" : "💤";
         lines.push(
-          `• ${badge}${stateIcon} \`${s.sessionId}\` — *${s.initiatorName}* (${s.model}, ${s.turnCount} turn, idle ${s.idleSeconds}s)`
+          `• ${badge}${stateIcon} \`${s.sessionId}\` — *${s.initiatorName}* @ \`${s.chatJid}\` (${s.model}, ${s.turnCount} turn, idle ${s.idleSeconds}s)`
         );
       }
     }
@@ -230,15 +604,22 @@ async function handleBuiltinCommand(msg, route) {
   }
 
   if (command === "model") {
-    const parts = args.split(/\s+/).filter(Boolean);
+    const { targetChatJid, restArgs, invalidChatArg } = extractChatFlag(args);
+    if (invalidChatArg) {
+      await reply(`ℹ️ Format \`--chat\` tidak valid: \`${invalidChatArg}\`.`);
+      return;
+    }
+    const effectiveChat = targetChatJid || msg.chatJid;
+    const targetSuffix = targetChatJid ? ` (\`${effectiveChat}\`)` : "";
+    const parts = restArgs.split(/\s+/).filter(Boolean);
     const sub = (parts[0] || "").toLowerCase();
 
     if (!sub) {
-      const chatCfg = db.getChatSettings(msg.chatJid);
+      const chatCfg = db.getChatSettings(effectiveChat);
       const active = resolveChatModel(chatCfg, config);
       const effortLine = active.effort ? `\n• Effort: \`${active.effort}\`` : "";
       await reply(
-        `🧠 *Model Aktif untuk Chat Ini*\n• Model: \`${active.model}\`${effortLine}\n• Sumber: ${active.isOverride ? "_(khusus chat ini)_" : "_(mengikuti default global)_"}\n\nGunakan:\n• \`${prefix}model low\` / \`medium\` / \`high\`\n• \`${prefix}model <nama-model>\` _(opsional untuk base model: \`<base-model> <low|medium|high|xhigh|max>\`)_\n• \`${prefix}model reset\`\n• \`${prefix}model list\``
+        `🧠 *Model Aktif${targetSuffix}*\n• Model: \`${active.model}\`${effortLine}\n• Sumber: ${active.isOverride ? "_(khusus chat ini)_" : "_(mengikuti default global)_"}\n\nGunakan:\n• \`${prefix}model [--chat <jid>] low|medium|high\`\n• \`${prefix}model [--chat <jid>] <nama-model> [effort]\`\n• \`${prefix}model [--chat <jid>] reset\`\n• \`${prefix}model list\``
       );
       return;
     }
@@ -259,27 +640,30 @@ async function handleBuiltinCommand(msg, route) {
     }
 
     if (sub === "reset" || sub === "default") {
-      db.upsertChatSettings(msg.chatJid, { model: null, effort: null });
+      db.upsertChatSettings(effectiveChat, { model: null, effort: null });
       const def = resolveChatModel(null, config);
+      auditCommand(msg, roleInfo, { targetChatJid: effectiveChat, action: "model_reset" });
       await reply(
-        `🔄 Model untuk chat ini dikembalikan ke default global: \`${def.model}\`${def.effort ? ` (effort: \`${def.effort}\`)` : ""}.`
+        `🔄 Model${targetSuffix} dikembalikan ke default global: \`${def.model}\`${def.effort ? ` (effort: \`${def.effort}\`)` : ""}.`
       );
       return;
     }
 
     if (MODEL_SHORTCUTS[sub]) {
       const preset = MODEL_SHORTCUTS[sub];
-      db.upsertChatSettings(msg.chatJid, { model: preset.model, effort: preset.effort });
+      db.upsertChatSettings(effectiveChat, { model: preset.model, effort: preset.effort });
+      auditCommand(msg, roleInfo, { targetChatJid: effectiveChat, action: "model_set", paramsSummary: preset });
       await reply(
-        `✅ Model khusus chat ini diubah ke \`${preset.model}\`${preset.effort ? ` (effort: \`${preset.effort}\`)` : ""}.\n_Berlaku untuk sesi \`!agent\` baru berikutnya di chat ini._`
+        `✅ Model${targetSuffix} diubah ke \`${preset.model}\`${preset.effort ? ` (effort: \`${preset.effort}\`)` : ""}.\n_Berlaku untuk sesi \`!agent\` baru berikutnya._`
       );
       return;
     }
 
     const parsed = parseModelCommandArgs(parts);
-    db.upsertChatSettings(msg.chatJid, { model: parsed.model, effort: parsed.effort });
+    db.upsertChatSettings(effectiveChat, { model: parsed.model, effort: parsed.effort });
+    auditCommand(msg, roleInfo, { targetChatJid: effectiveChat, action: "model_set", paramsSummary: parsed });
     await reply(
-      `✅ Model khusus chat ini diubah ke \`${parsed.model}\`${parsed.effort ? ` (effort: \`${parsed.effort}\`)` : ""}.\n_Berlaku untuk sesi \`!agent\` baru berikutnya di chat ini._`
+      `✅ Model${targetSuffix} diubah ke \`${parsed.model}\`${parsed.effort ? ` (effort: \`${parsed.effort}\`)` : ""}.\n_Berlaku untuk sesi \`!agent\` baru berikutnya._`
     );
     return;
   }
@@ -311,6 +695,7 @@ async function handleBuiltinCommand(msg, route) {
       db.deleteSystemSetting("session_ttl_ms");
       sessionManager.refreshAllTtlTimers();
       const effectiveMs = sessionManager.getEffectiveSessionTtlMs();
+      auditCommand(msg, roleInfo, { action: "ttl_reset" });
       await reply(
         `🔄 Session TTL dikembalikan ke default \`.env\`: *${formatDurationLabel(effectiveMs)}*.\n_Langsung berlaku untuk semua sesi aktif._`
       );
@@ -327,9 +712,10 @@ async function handleBuiltinCommand(msg, route) {
 
     db.setSystemSetting("session_ttl_ms", String(parsedMs));
     sessionManager.refreshAllTtlTimers();
+    auditCommand(msg, roleInfo, { action: "ttl_set", paramsSummary: { ms: parsedMs } });
     if (parsedMs === 0) {
       await reply(
-        `✅ *Session TTL dimatikan (\`off\`).*\nSesi chat tidak akan kedaluwarsa karena idle dan hanya akan terhapus otomatis (yang paling lama) jika sesi aktif melebihi *${config.maxActiveSessions} slot* atau ditutup dengan \`${prefix}end\`.`
+        `✅ *Session TTL dimatikan (\`off\`).*\nSesi chat tidak akan kedaluwarsa karena idle dan hanya akan terhapus otomatis jika sesi aktif melebihi *${config.maxActiveSessions} slot* atau ditutup dengan \`${prefix}end\`.`
       );
     } else {
       await reply(
@@ -340,18 +726,70 @@ async function handleBuiltinCommand(msg, route) {
   }
 
   if (command === "mute" || command === "block") {
-    const target = args.trim() || msg.chatJid;
+    const resolved = resolveExplicitOrCurrentChat(args, msg.chatJid);
+    if (resolved.invalidArg) {
+      await reply(
+        `ℹ️ Argumen target chat tidak valid: \`${resolved.invalidArg}\`.\nGunakan \`${prefix}mute\` (chat ini) atau \`${prefix}mute <chatJid>\` (lihat JID dengan \`${prefix}chats\`).`
+      );
+      return;
+    }
+    const target = resolved.targetChatJid;
+    if (!(await checkModScopeForTarget(target))) return;
+
     db.upsertChatSettings(target, { muted: true });
+    auditCommand(msg, roleInfo, { targetChatJid: target, action: "mute" });
+    if (isMod) {
+      ownerAlerts.notify({
+        category: "mod_ops",
+        severity: "info",
+        title: "Mod mem-mute chat",
+        actorName: msg.senderName,
+        actorJid: msg.senderJid,
+        actorRole: "mod",
+        sourceChatJid: msg.chatJid,
+        targetChatJid: target
+      });
+    }
+    const isOther = target !== normalizeJidLower(msg.chatJid);
     await reply(
-      `🔇 *Chat ini sekarang diblokir/mute.* Agent tidak akan merespons di sini sampai kamu mengetik \`${prefix}unmute\`.`
+      isOther
+        ? `🔇 *Chat \`${target}\` sekarang diblokir/mute.* Agent tidak akan merespons non-owner di sana sampai \`${prefix}unmute ${target}\`.`
+        : `🔇 *Chat ini sekarang diblokir/mute.* Agent tidak akan merespons non-owner di sini sampai \`${prefix}unmute\`.`
     );
     return;
   }
 
   if (command === "unmute" || command === "unblock") {
-    const target = args.trim() || msg.chatJid;
+    const resolved = resolveExplicitOrCurrentChat(args, msg.chatJid);
+    if (resolved.invalidArg) {
+      await reply(
+        `ℹ️ Argumen target chat tidak valid: \`${resolved.invalidArg}\`.\nGunakan \`${prefix}unmute\` (chat ini) atau \`${prefix}unmute <chatJid>\`.`
+      );
+      return;
+    }
+    const target = resolved.targetChatJid;
+    if (!(await checkModScopeForTarget(target))) return;
+
     db.upsertChatSettings(target, { muted: false });
-    await reply(`🔊 *Chat ini diaktifkan kembali.* Agent siap merespons.`);
+    auditCommand(msg, roleInfo, { targetChatJid: target, action: "unmute" });
+    if (isMod) {
+      ownerAlerts.notify({
+        category: "mod_ops",
+        severity: "info",
+        title: "Mod meng-unmute chat",
+        actorName: msg.senderName,
+        actorJid: msg.senderJid,
+        actorRole: "mod",
+        sourceChatJid: msg.chatJid,
+        targetChatJid: target
+      });
+    }
+    const isOther = target !== normalizeJidLower(msg.chatJid);
+    await reply(
+      isOther
+        ? `🔊 *Chat \`${target}\` diaktifkan kembali.* Agent siap merespons.`
+        : `🔊 *Chat ini diaktifkan kembali.* Agent siap merespons.`
+    );
     return;
   }
 
@@ -364,58 +802,107 @@ async function handleBuiltinCommand(msg, route) {
       await reply(`ℹ️ Sebutkan target dengan @mention, reply pesan user, atau tulis nomor/JID.`);
       return;
     }
-    const normalized = targetRaw.includes("@")
-      ? targetRaw.toLowerCase()
-      : `${targetRaw.replace(/\D/g, "")}@s.whatsapp.net`;
+    const normalized = normalizeUserTarget(targetRaw);
+    if (!normalized || !isValidWhatsAppJid(normalized)) {
+      await reply(`ℹ️ Target user tidak valid: \`${targetRaw}\`.`);
+      return;
+    }
 
     if (command === "blockuser") {
-      db.blockUser(normalized, `Blocked by owner via ${prefix}blockuser`);
+      const targetRole = resolveSenderRole({ senderJid: normalized }, { config, db });
+      if (targetRole.isOwner || (isMod && targetRole.isMod)) {
+        auditCommand(msg, roleInfo, {
+          targetChatJid: normalized,
+          action: "blockuser",
+          outcome: "denied",
+          reason: "cannot_block_privileged_role"
+        });
+        await reply(`🔒 Tidak dapat memblokir ${targetRole.isOwner ? "Owner Bot" : "sesama Mod Bot"}.`);
+        return;
+      }
+      db.blockUser(normalized, `Blocked by ${roleInfo.role} via ${prefix}blockuser`);
+      auditCommand(msg, roleInfo, { targetChatJid: normalized, action: "blockuser" });
+      if (isMod) {
+        ownerAlerts.notify({
+          category: "mod_ops",
+          severity: "warning",
+          title: "Mod memblokir user",
+          actorName: msg.senderName,
+          actorJid: msg.senderJid,
+          actorRole: "mod",
+          sourceChatJid: msg.chatJid,
+          targetChatJid: normalized
+        });
+      }
       await reply(`🚫 User \`${normalized}\` telah diblokir secara global.`);
     } else {
       const ok = db.unblockUser(normalized);
+      auditCommand(msg, roleInfo, { targetChatJid: normalized, action: "unblockuser" });
       await reply(ok ? `✅ Blokir untuk \`${normalized}\` telah dicabut.` : `ℹ️ User \`${normalized}\` tidak ada di daftar blokir.`);
     }
     return;
   }
 
   if (command === "access") {
-    const sub = args.trim().toLowerCase();
+    const { targetChatJid, restArgs, invalidChatArg } = extractChatFlag(args);
+    if (invalidChatArg) {
+      await reply(`ℹ️ Format \`--chat\` tidak valid: \`${invalidChatArg}\`.`);
+      return;
+    }
+    const parts = restArgs.split(/\s+/).filter(Boolean);
+    const sub = (parts[0] || "").toLowerCase();
+    const explicitSecond = parts[1] && isValidWhatsAppJid(parts[1]) ? normalizeJidLower(parts[1]) : null;
+    const effectiveChat = targetChatJid || explicitSecond || msg.chatJid;
+
     if (sub === "open" || sub === "whitelist") {
       db.setSystemSetting("access_mode", sub);
+      auditCommand(msg, roleInfo, { action: "access_mode", paramsSummary: { mode: sub } });
       await reply(`🔐 Mode akses global diubah ke *${sub}*.`);
       return;
     }
     if (sub === "allow") {
-      db.upsertChatSettings(msg.chatJid, { allowed: true, muted: false });
-      await reply(`✅ Chat ini ditambahkan ke whitelist.`);
+      db.upsertChatSettings(effectiveChat, { allowed: true, muted: false });
+      auditCommand(msg, roleInfo, { targetChatJid: effectiveChat, action: "access_allow" });
+      await reply(`✅ Chat \`${effectiveChat}\` ditambahkan ke whitelist.`);
       return;
     }
     if (sub === "disallow") {
-      db.upsertChatSettings(msg.chatJid, { allowed: false });
-      await reply(`🚫 Chat ini dihapus dari whitelist.`);
+      db.upsertChatSettings(effectiveChat, { allowed: false });
+      auditCommand(msg, roleInfo, { targetChatJid: effectiveChat, action: "access_disallow" });
+      await reply(`🚫 Chat \`${effectiveChat}\` dihapus dari whitelist.`);
       return;
     }
     const mode = db.getSystemSetting("access_mode", "open");
     await reply(
-      `🔐 *Mode Akses Saat Ini:* \`${mode}\`\nGunakan: \`${prefix}access open\`, \`${prefix}access whitelist\`, \`${prefix}access allow\`, atau \`${prefix}access disallow\`.`
+      `🔐 *Mode Akses Saat Ini:* \`${mode}\`\nGunakan: \`${prefix}access open\`, \`${prefix}access whitelist\`, \`${prefix}access allow [jid]\`, atau \`${prefix}access disallow [jid]\`.`
     );
     return;
   }
 
   if (command === "groupstatus") {
-    const sub = args.trim().toLowerCase();
+    const { targetChatJid, restArgs, invalidChatArg } = extractChatFlag(args);
+    if (invalidChatArg) {
+      await reply(`ℹ️ Format \`--chat\` tidak valid: \`${invalidChatArg}\`.`);
+      return;
+    }
+    const effectiveChat = targetChatJid || msg.chatJid;
+    if (!(await checkModScopeForTarget(effectiveChat))) return;
+
+    const sub = restArgs.trim().toLowerCase();
+    const targetSuffix = targetChatJid ? ` (\`${effectiveChat}\`)` : "";
     if (!sub) {
-      const chatCfg = db.getChatSettings(msg.chatJid);
+      const chatCfg = db.getChatSettings(effectiveChat);
       const effective = chatCfg.groupStatusPolicy || config.defaultGroupStatusPolicy;
       await reply(
-        `📢 *Kebijakan Story Grup Chat Ini:* \`${effective}\` ${chatCfg.groupStatusPolicy ? "_(khusus grup ini)_" : "_(default global)_"}\nGunakan: \`${prefix}groupstatus members\`, \`${prefix}groupstatus admins\`, \`${prefix}groupstatus off\`, atau \`${prefix}groupstatus reset\`.`
+        `📢 *Kebijakan Story Grup${targetSuffix}:* \`${effective}\` ${chatCfg.groupStatusPolicy ? "_(khusus grup ini)_" : "_(default global)_"}\nGunakan: \`${prefix}groupstatus [--chat <jid>] members|admins|off|reset\`.`
       );
       return;
     }
     if (sub === "reset" || sub === "default") {
-      db.upsertChatSettings(msg.chatJid, { groupStatusPolicy: null });
+      db.upsertChatSettings(effectiveChat, { groupStatusPolicy: null });
+      auditCommand(msg, roleInfo, { targetChatJid: effectiveChat, action: "groupstatus_reset" });
       await reply(
-        `🔄 Kebijakan Story Grup dikembalikan ke default global: \`${config.defaultGroupStatusPolicy}\`.`
+        `🔄 Kebijakan Story Grup${targetSuffix} dikembalikan ke default global: \`${config.defaultGroupStatusPolicy}\`.`
       );
       return;
     }
@@ -424,22 +911,36 @@ async function handleBuiltinCommand(msg, route) {
       await reply(`ℹ️ Pilihan tidak valid. Gunakan: \`members\`, \`admins\`, \`off\`, atau \`reset\`.`);
       return;
     }
-    db.upsertChatSettings(msg.chatJid, { groupStatusPolicy: mapped });
-    await reply(`✅ Kebijakan Story Grup untuk chat ini diubah ke *${mapped}*.`);
+    db.upsertChatSettings(effectiveChat, { groupStatusPolicy: mapped });
+    auditCommand(msg, roleInfo, { targetChatJid: effectiveChat, action: "groupstatus_set", paramsSummary: { policy: mapped } });
+    await reply(`✅ Kebijakan Story Grup${targetSuffix} diubah ke *${mapped}*.`);
     return;
   }
 
   if (command === "memory") {
-    const parts = args.trim().split(/\s+/).filter(Boolean);
+    const { targetChatJid, restArgs, invalidChatArg } = extractChatFlag(args);
+    if (invalidChatArg) {
+      await reply(`ℹ️ Format \`--chat\` tidak valid: \`${invalidChatArg}\`.`);
+      return;
+    }
+    if (targetChatJid && !isOwner && !isMod) {
+      await reply(`🔒 Mengelola memori lintas-chat hanya diizinkan untuk Mod Bot atau Owner Bot.`);
+      return;
+    }
+    const effectiveChat = targetChatJid || msg.chatJid;
+    if (targetChatJid && !(await checkModScopeForTarget(effectiveChat))) return;
+
+    const targetSuffix = targetChatJid ? ` (\`${effectiveChat}\`)` : "";
+    const parts = restArgs.trim().split(/\s+/).filter(Boolean);
     const sub = (parts[0] || "list").toLowerCase();
 
     if (sub === "list") {
-      const items = db.listChatMemories(msg.chatJid, { limit: 40 });
+      const items = db.listChatMemories(effectiveChat, { limit: 40 });
       if (items.length === 0) {
-        await reply(`🧠 Belum ada memori tersimpan untuk chat ini.`);
+        await reply(`🧠 Belum ada memori tersimpan${targetSuffix || " untuk chat ini"}.`);
         return;
       }
-      const lines = [`*🧠 Memori Tersimpan di Chat Ini (${items.length}/${config.maxMemoriesPerChat}):*`];
+      const lines = [`*🧠 Memori Tersimpan${targetSuffix} (${items.length}/${config.maxMemoriesPerChat}):*`];
       for (const m of items) {
         const lock = m.protected ? "🔒 " : "";
         const trigs = m.triggers.length > 0 ? ` _(${m.triggers.slice(0, 3).join(", ")})_` : "";
@@ -450,20 +951,35 @@ async function handleBuiltinCommand(msg, route) {
     }
 
     if (sub === "clear") {
-      if (!msg.isOwner) {
-        await reply(`🔒 Hanya Owner Bot yang dapat menjalankan \`${prefix}memory clear\`.`);
+      if (!isOwner && !isMod) {
+        await reply(`🔒 Hanya Mod Bot atau Owner Bot yang dapat menjalankan \`${prefix}memory clear\`.`);
         return;
       }
-      const removed = db.clearChatMemories(msg.chatJid);
-      await reply(`🧹 *${removed} memori di chat ini telah dihapus bersih.*`);
+      if (!(await checkModScopeForTarget(effectiveChat))) return;
+      const removed = db.clearChatMemories(effectiveChat);
+      auditCommand(msg, roleInfo, { targetChatJid: effectiveChat, action: "memory_clear", paramsSummary: { removed } });
+      if (isMod) {
+        ownerAlerts.notify({
+          category: "mod_ops",
+          severity: "warning",
+          title: `Mod menghapus bersih memori (${removed} entri)`,
+          actorName: msg.senderName,
+          actorJid: msg.senderJid,
+          actorRole: "mod",
+          sourceChatJid: msg.chatJid,
+          targetChatJid: effectiveChat
+        });
+      }
+      await reply(`🧹 *${removed} memori${targetSuffix || " di chat ini"} telah dihapus bersih.*`);
       return;
     }
 
     if (sub === "del" || sub === "delete" || sub === "rm") {
-      if (!msg.isOwner) {
-        await reply(`🔒 Untuk menghapus memori tertentu, kamu bisa langsung minta AI (mis. \`!agent lupakan ...\`) atau minta Owner.`);
+      if (!isOwner && !isMod) {
+        await reply(`🔒 Untuk menghapus memori tertentu, kamu bisa langsung minta AI (mis. \`!agent lupakan ...\`) atau minta Mod/Owner.`);
         return;
       }
+      if (!(await checkModScopeForTarget(effectiveChat))) return;
       const target = parts.slice(1).join(" ").trim();
       if (!target) {
         await reply(`ℹ️ Sertakan key atau ID memori, contoh: \`${prefix}memory del person:andri\`.`);
@@ -471,22 +987,38 @@ async function handleBuiltinCommand(msg, route) {
       }
       const isNum = /^\d+$/.test(target);
       const deleted = db.deleteChatMemory({
-        chatJid: msg.chatJid,
+        chatJid: effectiveChat,
         key: isNum ? null : target.toLowerCase(),
         id: isNum ? Number(target) : null
       });
-      await reply(deleted ? `✅ Memori \`${target}\` berhasil dihapus.` : `ℹ️ Memori \`${target}\` tidak ditemukan di chat ini.`);
+      if (deleted) {
+        auditCommand(msg, roleInfo, { targetChatJid: effectiveChat, action: "memory_del", paramsSummary: { target } });
+      }
+      await reply(deleted ? `✅ Memori \`${target}\`${targetSuffix} berhasil dihapus.` : `ℹ️ Memori \`${target}\` tidak ditemukan${targetSuffix || " di chat ini"}.`);
       return;
     }
 
     await reply(
-      `ℹ️ Penggunaan: \`${prefix}memory list\`${msg.isOwner ? `, \`${prefix}memory del <key|id>\`, atau \`${prefix}memory clear\`` : ""}.`
+      `ℹ️ Penggunaan: \`${prefix}memory [--chat <jid>] list\`${isOwner || isMod ? `, \`del <key|id>\`, atau \`clear\`` : ""}.`
     );
     return;
   }
 
   if (command === "schedules") {
-    const parts = args.trim().split(/\s+/).filter(Boolean);
+    const { targetChatJid, restArgs, invalidChatArg } = extractChatFlag(args);
+    if (invalidChatArg) {
+      await reply(`ℹ️ Format \`--chat\` tidak valid: \`${invalidChatArg}\`.`);
+      return;
+    }
+    if (targetChatJid && !isOwner && !isMod) {
+      await reply(`🔒 Mengelola jadwal lintas-chat hanya diizinkan untuk Mod Bot atau Owner Bot.`);
+      return;
+    }
+    const effectiveChat = targetChatJid || msg.chatJid;
+    if (targetChatJid && !(await checkModScopeForTarget(effectiveChat))) return;
+
+    const targetSuffix = targetChatJid ? ` (\`${effectiveChat}\`)` : "";
+    const parts = restArgs.trim().split(/\s+/).filter(Boolean);
     const sub = (parts[0] || "list").toLowerCase();
 
     if (sub === "cancel" || sub === "del") {
@@ -496,28 +1028,35 @@ async function handleBuiltinCommand(msg, route) {
         return;
       }
       const existing = db.getScheduledMessage(targetId);
-      if (!existing || existing.chatJid !== msg.chatJid || existing.status !== "pending") {
-        await reply(`ℹ️ Jadwal \`${targetId}\` tidak ditemukan atau sudah tidak aktif di chat ini.`);
+      if (!existing || existing.status !== "pending") {
+        await reply(`ℹ️ Jadwal \`${targetId}\` tidak ditemukan atau sudah tidak aktif.`);
         return;
       }
+      if (!isOwner && !isMod && existing.chatJid !== msg.chatJid) {
+        await reply(`ℹ️ Jadwal \`${targetId}\` tidak ditemukan di chat ini.`);
+        return;
+      }
+      if (isMod && !(await checkModScopeForTarget(existing.chatJid))) return;
+
       const isCreator =
         existing.createdByJid === String(msg.senderJid || "").toLowerCase() ||
         existing.createdByJid === String(msg.senderLid || "").toLowerCase();
-      if (!msg.isOwner && !isCreator) {
-        await reply(`🔒 Hanya pembuat jadwal atau Owner yang bisa membatalkan jadwal \`${targetId}\`.`);
+      if (!isOwner && !isMod && !isCreator) {
+        await reply(`🔒 Hanya pembuat jadwal, Mod Bot, atau Owner yang bisa membatalkan jadwal \`${targetId}\`.`);
         return;
       }
-      db.cancelScheduledMessage(targetId, msg.chatJid);
+      db.cancelScheduledMessage(targetId, existing.chatJid);
+      auditCommand(msg, roleInfo, { targetChatJid: existing.chatJid, action: "schedule_cancel", paramsSummary: { targetId } });
       await reply(`🛑 Pengingat \`${targetId}\` telah dibatalkan.`);
       return;
     }
 
-    const items = db.listScheduledMessages(msg.chatJid, { status: "pending", limit: 20 });
+    const items = db.listScheduledMessages(effectiveChat, { status: "pending", limit: 20 });
     if (items.length === 0) {
-      await reply(`⏰ Belum ada pengingat terjadwal aktif di chat ini.`);
+      await reply(`⏰ Belum ada pengingat terjadwal aktif${targetSuffix || " di chat ini"}.`);
       return;
     }
-    const lines = [`*⏰ Pengingat Terjadwal Aktif (${items.length}):*`];
+    const lines = [`*⏰ Pengingat Terjadwal Aktif${targetSuffix} (${items.length}):*`];
     for (const s of items) {
       const when = new Date(s.runAt).toLocaleString("id-ID", { timeZone: "Asia/Jakarta" });
       const rec = s.recurrence !== "once" ? ` _(${s.recurrence})_` : "";
@@ -528,16 +1067,27 @@ async function handleBuiltinCommand(msg, route) {
   }
 
   if (command === "trigger") {
-    await handleTriggerCommand({ args, prefix, msg, db, gatewayCall, reply });
+    await handleTriggerCommand({ args, prefix, msg, db, config, gatewayCall, reply });
     return;
   }
 
   if (command === "flush") {
+    const isDryRun = /\b(--dry-run|dry-run|preview)\b/i.test(args);
+    const activeIds = sessionManager.getActiveConversationIds();
+    const uncleaned = db.listUncleanedBotAgySessions();
+    if (isDryRun) {
+      const eligible = uncleaned.filter((s) => !activeIds.includes(s.conversationId)).length;
+      await reply(
+        `🔍 *Flush Dry-Run Preview:*\n• Sesi agy bot siap dibersihkan: ${eligible}\n• Sesi aktif (dilindungi): ${activeIds.length}\nJalankan \`${prefix}flush\` tanpa \`dry-run\` untuk mengeksekusi.`
+      );
+      return;
+    }
+
     const disposedStandby = agyPool.disposeStandby();
     await new Promise((r) => setTimeout(r, 400));
-    const activeIds = sessionManager.getActiveConversationIds();
     const stats = historyCleaner.flushAll({ excludeConversationIds: activeIds });
     if (!sessionManager.isPaused()) agyPool.prewarm("both");
+    auditCommand(msg, roleInfo, { action: "flush", paramsSummary: stats });
 
     await reply(
       `🧹 *Agy History Flush Selesai!*\n• Standby ditutup: ${disposedStandby}\n• Sesi bot dihapus: ${stats.flushedSessions} (${stats.removedArtifacts} artefak)\n• Sesi aktif dilewati: ${stats.skippedActive}\n• Sisa tercatat: ${stats.remainingTracked}\n_Chat agy pribadimu tidak disentuh._`
@@ -590,6 +1140,28 @@ ipcClient.on("event", async (eventName, payload) => {
     }
 
     if (route.action === "reject_owner_only") {
+      db.recordAuditLog({
+        actorJid: msg.senderJid || msg.senderLid,
+        actorName: msg.senderName,
+        actorRole: route.actorRole || "user",
+        sourceChatJid: msg.chatJid,
+        targetChatJid: msg.chatJid,
+        channel: "command",
+        action: "trigger_escalation_denied",
+        paramsSummary: { reason: route.reason, text: String(msg.text || "").slice(0, 80) },
+        outcome: "denied",
+        reason: route.reason
+      });
+      ownerAlerts.notify({
+        category: "security",
+        severity: "warning",
+        title: "Percobaan eskalasi hak akses ditolak",
+        actorName: msg.senderName,
+        actorJid: msg.senderJid || msg.senderLid,
+        actorRole: route.actorRole || "user",
+        sourceChatJid: msg.chatJid,
+        detail: `${route.reason}: "${String(msg.text || "").slice(0, 80)}"`
+      });
       gatewayCall("send_reaction", {
         to: msg.chatJid,
         messageId: msg.id,
@@ -600,7 +1172,6 @@ ipcClient.on("event", async (eventName, payload) => {
     }
 
     if (route.action === "expired_once") {
-      // One-shot ❌ reaction (router already atomically unbound all listeners for this session!)
       logger.info(
         { sessionId: route.session?.sessionId, chatJid: msg.chatJid },
         "[agent-daemon] Expired session replied once -> sending 1x ❌ and listener unbound"
@@ -615,7 +1186,8 @@ ipcClient.on("event", async (eventName, payload) => {
     }
 
     if (route.action === "start_session") {
-      const waitSec = sessionManager.checkCooldown(msg.senderJid, msg.isOwner);
+      const exemptCooldown = Boolean(route.roleInfo?.isOwner || route.roleInfo?.isMod || msg.isOwner);
+      const waitSec = sessionManager.checkCooldown(msg.senderJid, exemptCooldown);
       if (waitSec > 0) {
         gatewayCall("send_reaction", {
           to: msg.chatJid,
@@ -629,7 +1201,8 @@ ipcClient.on("event", async (eventName, payload) => {
       await sessionManager.startNewSession(msg, {
         promptText: route.promptText,
         isElevated: route.isElevated,
-        ownerOnly: route.ownerOnly
+        ownerOnly: route.ownerOnly,
+        sessionTier: route.sessionTier
       });
       return;
     }
@@ -697,7 +1270,6 @@ process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 (async () => {
-  // Startup cleanup of stale sandbox/sessions dirs left over from previous crash
   historyCleaner.cleanupStaleSessionDirs([]);
   await bridgeServer.start();
   scheduler.start();

@@ -251,20 +251,23 @@ export function buildTurnMemoryContext(db, chatJid, { promptText = "", quotedTex
 /**
  * Full-collaborative permission rule for modifying/deleting an existing memory:
  * - Non-protected memories can be added, updated, or deleted by any chat member.
- * - Protected memories can only be created, updated, or deleted by WhatsApp Group Admins or the Bot Owner.
+ * - Protected memories can only be created, updated, or deleted by WhatsApp Group Admins, Mod Bots, or the Bot Owner.
  */
-export function canModifyMemory(existingRow, { isOwner = false, isGroupAdmin = false, wantsProtected = false } = {}) {
-  const isPrivileged = Boolean(isOwner || isGroupAdmin);
+export function canModifyMemory(
+  existingRow,
+  { isOwner = false, isMod = false, isGroupAdmin = false, wantsProtected = false } = {}
+) {
+  const isPrivileged = Boolean(isOwner || isMod || isGroupAdmin);
   if (wantsProtected && !isPrivileged) {
     return {
       ok: false,
-      error: "Hanya Admin Grup atau Owner Bot yang dapat menandai memory sebagai protected."
+      error: "Hanya Admin Grup, Mod Bot, atau Owner Bot yang dapat menandai memory sebagai protected."
     };
   }
   if (existingRow?.protected && !isPrivileged) {
     return {
       ok: false,
-      error: `Memory '${existingRow.key}' bersifat protected (dikunci Admin/Owner) dan tidak dapat diubah atau dihapus oleh member biasa.`
+      error: `Memory '${existingRow.key}' bersifat protected (dikunci Admin/Mod/Owner) dan tidak dapat diubah atau dihapus oleh member biasa.`
     };
   }
   return { ok: true };

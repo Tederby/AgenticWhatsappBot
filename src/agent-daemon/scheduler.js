@@ -163,6 +163,25 @@ export class MessageScheduler {
       for (const item of due) {
         if (this.isPausedFn()) break;
         try {
+          // Enforce mute & blocked-user invariants at dispatch time (MED-04)
+          const chatSettings = this.db.getChatSettings?.(item.chatJid);
+          if (chatSettings?.muted) {
+            this.db.cancelScheduledMessage(item.id, item.chatJid);
+            this.logger.info?.(
+              { scheduleId: item.id, chatJid: item.chatJid },
+              "[scheduler] Cancelled scheduled message because target chat is muted"
+            );
+            continue;
+          }
+          if (item.createdByJid && this.db.isUserBlocked?.(item.createdByJid)) {
+            this.db.cancelScheduledMessage(item.id, item.chatJid);
+            this.logger.info?.(
+              { scheduleId: item.id, chatJid: item.chatJid, createdByJid: item.createdByJid },
+              "[scheduler] Cancelled scheduled message because creator is blocked"
+            );
+            continue;
+          }
+
           await this.gatewayCall("send_message", {
             to: item.chatJid,
             text: item.text,

@@ -453,6 +453,34 @@ async function startSocket() {
 
       broadcastState();
 
+      // Non-blocking background sync of participating groups into SQLite `chats` directory
+      if (!PAIR_ONLY && db && typeof sock?.groupFetchAllParticipating === "function") {
+        sock
+          .groupFetchAllParticipating()
+          .then((groups) => {
+            const botIds = new Set(
+              [normalizeJid(sock?.user?.id), normalizeJid(sock?.user?.lid)].filter(Boolean)
+            );
+            for (const meta of Object.values(groups || {})) {
+              if (!meta?.id) continue;
+              const participants = Array.isArray(meta.participants) ? meta.participants : [];
+              const botIsAdmin = participants.some((p) => {
+                const pIds = [p.id, p.phoneNumber, p.lid].map((x) => normalizeJid(x)).filter(Boolean);
+                const isAdmin = p.admin === "admin" || p.admin === "superadmin";
+                return isAdmin && pIds.some((id) => botIds.has(id));
+              });
+              db.upsertChat({
+                chatJid: meta.id,
+                isGroup: true,
+                name: meta.subject || null,
+                participantCount: participants.length,
+                botIsAdmin
+              });
+            }
+          })
+          .catch(() => {});
+      }
+
       if (PAIR_ONLY) {
         console.log("\n[wa-gateway] Pairing berhasil! Menyimpan kredensial ke SQLite...");
         isShuttingDown = true;
@@ -637,6 +665,16 @@ async function startSocket() {
           timestamp
         });
 
+        // Update chat directory metadata for wa_list_chats / wa_list_groups discovery
+        db?.upsertChat({
+          chatJid,
+          chatAlt: chatResolved.lid || chatResolved.pn,
+          isGroup,
+          name: !isGroup && !fromMe ? msg.pushName || null : null,
+          lastMessageAt: timestamp,
+          lastSenderName: msg.pushName || null
+        });
+
         // Also cache synthetic quoted message if it carried media not in DB yet
         if (quoted?.id && quoted.hasMedia && contextInfo?.quotedMessage && !messageStore.has(quoted.id)) {
           recordMessage(quoted.id, {
@@ -674,6 +712,22 @@ async function startSocket() {
       }
     }
   });
+
+  // Group subject / metadata updates -> keep `chats` directory fresh
+  const upsertGroupMetaList = (groups) => {
+    if (!db || !Array.isArray(groups)) return;
+    for (const g of groups) {
+      if (!g?.id) continue;
+      db.upsertChat({
+        chatJid: g.id,
+        isGroup: true,
+        name: g.subject || null,
+        participantCount: Array.isArray(g.participants) ? g.participants.length : null
+      });
+    }
+  };
+  sock.ev.on("groups.upsert", upsertGroupMetaList);
+  sock.ev.on("groups.update", upsertGroupMetaList);
 
   // Group participant join/leave/promote/demote events -> IPC broadcast
   sock.ev.on("group-participants.update", async (event) => {

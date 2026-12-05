@@ -480,8 +480,9 @@ server.tool(
 // 24. wa_memory_recall
 server.tool(
   "wa_memory_recall",
-  "Recall specific isolated memories for THIS chat only (search via FTS5 query, filter by category, or fetch exact keys). Never leaks across chats.",
+  "Recall specific isolated memories for this chat (or another chat via chatJid for Owner / Mod Bot within scope). Never leaks across chats for sandboxed users.",
   {
+    chatJid: z.string().optional().describe("Optional target chat JID (Owner / Mod Bot in scope only; auto-locked to current chat in sandboxed mode)"),
     query: z.string().optional().describe("Keywords to search across this chat's memories"),
     keys: z.array(z.string()).optional().describe("Exact memory keys to retrieve (e.g. ['person:andri', 'joke:kopi-susu'])"),
     category: z.enum(["person", "inside_joke", "preference", "fact", "rule"]).optional().describe("Optional category filter"),
@@ -496,8 +497,9 @@ server.tool(
 // 25. wa_memory_list
 server.tool(
   "wa_memory_list",
-  "List all saved memory keys, categories, triggers, and short previews isolated to THIS chat",
+  "List all saved memory keys, categories, triggers, and short previews isolated to this chat (or target chatJid for Owner / Mod Bot)",
   {
+    chatJid: z.string().optional().describe("Optional target chat JID (Owner / Mod Bot in scope only)"),
     limit: z.number().int().min(1).max(100).default(60).describe("Maximum entries to list")
   },
   async (params) => {
@@ -509,8 +511,9 @@ server.tool(
 // 26. wa_memory_save
 server.tool(
   "wa_memory_save",
-  "Save or update (upsert) a concise memory isolated strictly to THIS chat (e.g. member personality, inside joke, chat preference). Never store secrets or one-off noise.",
+  "Save or update (upsert) a concise memory isolated strictly to a chat (defaults to current chat; Owner / Mod Bot in scope may specify chatJid). Never store secrets or one-off noise.",
   {
+    chatJid: z.string().optional().describe("Optional target chat JID (Owner / Mod Bot in scope only)"),
     key: z.string().min(2).max(64).describe("Unique slug per chat, e.g. 'person:andri', 'joke:kopi-susu', 'pref:bahasa'"),
     category: z.enum(["person", "inside_joke", "preference", "fact", "rule"]).default("fact").describe("Memory category"),
     triggers: z
@@ -521,7 +524,7 @@ server.tool(
     protected: z
       .boolean()
       .optional()
-      .describe("Optional lock flag (Admin Grup / Owner only) preventing regular members from editing/deleting this memory")
+      .describe("Optional lock flag (Admin Grup / Mod Bot / Owner only) preventing regular members from editing/deleting this memory")
   },
   async (params) => {
     const res = await callBridge("/memory-save", "POST", params);
@@ -532,8 +535,9 @@ server.tool(
 // 27. wa_memory_delete
 server.tool(
   "wa_memory_delete",
-  "Delete a saved memory from THIS chat by key or numeric id (protected entries require Group Admin or Owner)",
+  "Delete a saved memory by key or numeric id (defaults to current chat; Owner / Mod Bot in scope may specify chatJid)",
   {
+    chatJid: z.string().optional().describe("Optional target chat JID (Owner / Mod Bot in scope only)"),
     key: z.string().optional().describe("Memory slug key to delete (e.g. 'joke:kopi-susu')"),
     id: z.number().int().optional().describe("Numeric memory ID to delete")
   },
@@ -577,13 +581,139 @@ server.tool(
 // 30. wa_cancel_schedule
 server.tool(
   "wa_cancel_schedule",
-  "Cancel a pending scheduled reminder/message by scheduleId (allowed for creator, Group Admin, or Owner)",
+  "Cancel a pending scheduled reminder/message by scheduleId (allowed for creator, Group Admin, Mod Bot in scope, or Owner)",
   {
     scheduleId: z.string().describe("Schedule ID (e.g. 'sch_xxxx')")
   },
   async (params) => {
     const res = await callBridge("/cancel-schedule", "POST", params);
     return mcpResult(res, "Failed to cancel schedule");
+  }
+);
+
+// 31. wa_list_chats (Owner / Mod Bot discovery)
+server.tool(
+  "wa_list_chats",
+  "Discover known WhatsApp chats & groups with JIDs, names, mute/whitelist status, model override, and last activity (Owner Bot sees all; Mod Bot sees scoped chats with Owner private DM excluded)",
+  {
+    type: z.enum(["all", "group", "dm"]).default("all").describe("Filter by chat type"),
+    query: z.string().optional().describe("Optional substring filter matching chat name or JID"),
+    onlyMuted: z.boolean().optional().describe("Filter only muted chats"),
+    onlyWhitelisted: z.boolean().optional().describe("Filter only whitelisted chats"),
+    limit: z.number().int().min(1).max(100).default(40).describe("Max chats to return")
+  },
+  async (params) => {
+    const res = await callBridge("/list-chats", "POST", params);
+    return mcpResult(res, "Failed to list chats");
+  }
+);
+
+// 32. wa_list_groups (Owner / Mod Bot group directory)
+server.tool(
+  "wa_list_groups",
+  "List WhatsApp groups participating with the bot (subject, JID, member count, whether bot is admin, mute/whitelist state). Available to Owner Bot and Mod Bot (within scope).",
+  {
+    query: z.string().optional().describe("Optional substring filter matching group name or JID"),
+    refresh: z.boolean().default(true).describe("Whether to refresh live participating groups from WhatsApp before listing"),
+    onlyMuted: z.boolean().optional().describe("Filter only muted groups"),
+    onlyWhitelisted: z.boolean().optional().describe("Filter only whitelisted groups"),
+    limit: z.number().int().min(1).max(100).default(50).describe("Max groups to return")
+  },
+  async (params) => {
+    const res = await callBridge("/list-groups", "POST", params, 25000);
+    return mcpResult(res, "Failed to list groups");
+  }
+);
+
+// 33. wa_admin_settings (Owner / Mod Bot Control Plane)
+server.tool(
+  "wa_admin_settings",
+  "Manage bot operational & moderation settings from DM or any chat (Mod Bot: mute/unmute, blockuser/unblockuser, list_blocked, set_groupstatus, get_trigger/set_trigger/reset_trigger within scope; Owner Bot: all of the above + set_model/reset_model, set_access_mode, whitelist_allow/disallow, set_ttl, set_alerts)",
+  {
+    action: z.enum([
+      "mute",
+      "unmute",
+      "blockuser",
+      "unblockuser",
+      "list_blocked",
+      "set_groupstatus",
+      "get_trigger",
+      "set_trigger",
+      "reset_trigger",
+      "set_model",
+      "reset_model",
+      "set_access_mode",
+      "whitelist_allow",
+      "whitelist_disallow",
+      "set_ttl",
+      "set_alerts"
+    ]),
+    chatJid: z.string().optional().describe("Target chat/group JID (defaults to current chat)"),
+    userJid: z.string().optional().describe("Target user phone/JID (for blockuser/unblockuser)"),
+    reason: z.string().optional().describe("Optional reason (for blockuser)"),
+    policy: z.enum(["members", "admins", "disabled", "off", "reset"]).optional().describe("Group status policy"),
+    welcomeEnabled: z.boolean().optional().describe("Enable/disable welcome trigger"),
+    welcomeTemplate: z.string().optional().describe("Welcome message template"),
+    goodbyeEnabled: z.boolean().optional().describe("Enable/disable goodbye trigger"),
+    goodbyeTemplate: z.string().optional().describe("Goodbye message template"),
+    model: z.string().optional().describe("Model name or shortcut (low/medium/high) for set_model (Owner-only)"),
+    effort: z.string().optional().describe("Optional effort level for base model (Owner-only)"),
+    mode: z.enum(["open", "whitelist"]).optional().describe("Global access mode (Owner-only)"),
+    ttl: z.string().optional().describe("TTL duration string e.g. 'off', '30m', '2h', 'reset' (Owner-only)"),
+    enabled: z.boolean().optional().describe("Boolean toggle for set_alerts (Owner-only)")
+  },
+  async (params) => {
+    const res = await callBridge("/admin-settings", "POST", params);
+    return mcpResult(res, "Failed to update admin settings");
+  }
+);
+
+// 34. wa_admin_sessions (Owner / Mod Bot session management)
+server.tool(
+  "wa_admin_sessions",
+  "List active parallel AI sessions across chats or terminate a specific sessionId (Mod Bot cannot terminate Owner Elevated sessions)",
+  {
+    action: z.enum(["list", "end"]).default("list").describe("List active sessions or terminate a session"),
+    sessionId: z.string().optional().describe("Target sessionId to terminate (required when action='end')")
+  },
+  async (params) => {
+    const res = await callBridge("/admin-sessions", "POST", params);
+    return mcpResult(res, "Failed to manage sessions");
+  }
+);
+
+// 35. wa_admin_roles (Owner-Only Mod Bot RBAC management)
+server.tool(
+  "wa_admin_roles",
+  "Owner-only tool to list, add, scope, or revoke Mod Bot roles stored in SQLite (Owner root of trust remains immutable in .env)",
+  {
+    action: z.enum(["list", "add_mod", "set_scope", "remove_mod"]).default("list"),
+    userJid: z.string().optional().describe("Target Mod phone number or JID"),
+    scopeType: z.enum(["global", "chats"]).optional().describe("Mod scope: 'global' (all chats except Owner private DM) or 'chats' (specific list)"),
+    allowedChats: z.array(z.string()).optional().describe("Allowed chat JIDs when scopeType='chats'"),
+    note: z.string().optional().describe("Optional note for the Mod entry")
+  },
+  async (params) => {
+    const res = await callBridge("/admin-roles", "POST", params);
+    return mcpResult(res, "Failed to manage bot roles");
+  }
+);
+
+// 36. wa_admin_audit (Owner full audit / Mod own audit)
+server.tool(
+  "wa_admin_audit",
+  "Inspect structured audit trail of cross-chat actions, moderation commands, and security hook denials (Owner sees all; Mod sees own entries)",
+  {
+    actorJid: z.string().optional().describe("Filter by actor JID (Owner-only)"),
+    actorRole: z.enum(["owner", "mod", "group_admin", "user"]).optional().describe("Filter by actor role (Owner-only)"),
+    action: z.string().optional().describe("Filter by action substring (e.g. 'mute', 'hook_deny', 'cross_chat')"),
+    outcome: z.enum(["allowed", "denied", "error"]).optional().describe("Filter by outcome"),
+    targetChatJid: z.string().optional().describe("Filter by target chat JID"),
+    limit: z.number().int().min(1).max(100).default(25).describe("Maximum entries to return")
+  },
+  async (params) => {
+    const res = await callBridge("/admin-audit", "POST", params);
+    return mcpResult(res, "Failed to read audit logs");
   }
 );
 

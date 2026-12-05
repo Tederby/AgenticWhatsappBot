@@ -118,6 +118,7 @@ export class BotDatabase {
         is_owner_initiator INTEGER NOT NULL DEFAULT 0,
         is_elevated INTEGER NOT NULL DEFAULT 0,
         owner_only INTEGER NOT NULL DEFAULT 0,
+        session_tier TEXT NOT NULL DEFAULT 'sandboxed',
         model TEXT,
         effort TEXT,
         agy_conversation_id TEXT,
@@ -269,12 +270,64 @@ export class BotDatabase {
         cleaned_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_bot_agy_cleaned ON bot_agy_sessions(cleaned_at, last_used_at);
+
+      CREATE TABLE IF NOT EXISTS chats (
+        chat_jid TEXT PRIMARY KEY,
+        chat_alt TEXT,
+        is_group INTEGER NOT NULL DEFAULT 0,
+        name TEXT,
+        participant_count INTEGER,
+        bot_is_admin INTEGER NOT NULL DEFAULT 0,
+        last_message_at INTEGER,
+        last_sender_name TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chats_recent ON chats(is_group, last_message_at DESC);
+
+      CREATE TABLE IF NOT EXISTS bot_roles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_jid TEXT NOT NULL UNIQUE,
+        user_lid TEXT,
+        role TEXT NOT NULL DEFAULT 'mod',
+        scope_type TEXT NOT NULL DEFAULT 'global',
+        allowed_chats_json TEXT,
+        permissions_json TEXT,
+        added_by TEXT NOT NULL,
+        note TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        revoked_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_roles_active ON bot_roles(role, revoked_at);
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp INTEGER NOT NULL,
+        actor_jid TEXT,
+        actor_name TEXT,
+        actor_role TEXT NOT NULL,
+        source_chat_jid TEXT,
+        target_chat_jid TEXT,
+        channel TEXT NOT NULL,
+        action TEXT NOT NULL,
+        params_summary TEXT,
+        outcome TEXT NOT NULL,
+        reason TEXT,
+        session_id TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_logs(actor_jid, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_logs(target_chat_jid, timestamp DESC);
     `);
 
     // Idempotent non-destructive migration for existing v2.0 databases
     const chatSettingsCols = this.db.prepare(`PRAGMA table_info(chat_settings)`).all();
     if (!chatSettingsCols.some((c) => c.name === "group_status_policy")) {
       this.db.exec(`ALTER TABLE chat_settings ADD COLUMN group_status_policy TEXT`);
+    }
+    const sessionCols = this.db.prepare(`PRAGMA table_info(sessions)`).all();
+    if (!sessionCols.some((c) => c.name === "session_tier")) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN session_tier TEXT NOT NULL DEFAULT 'sandboxed'`);
     }
   }
 
@@ -640,14 +693,17 @@ export class BotDatabase {
   // ---------------------------------------------------------------------------
   createSession(session) {
     const now = Date.now();
+    const sessionTier =
+      session.sessionTier ||
+      (session.isElevated ? (session.ownerOnly ? "owner_admin" : "owner_shared") : "sandboxed");
     this.db
       .prepare(
         `INSERT INTO sessions (
           session_id, chat_jid, initiator_jid, initiator_name,
-          is_owner_initiator, is_elevated, owner_only,
+          is_owner_initiator, is_elevated, owner_only, session_tier,
           model, effort, agy_conversation_id, sandbox_dir,
           status, turn_count, created_at, last_active_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)`
       )
       .run(
         session.sessionId,
@@ -657,6 +713,7 @@ export class BotDatabase {
         session.isOwnerInitiator ? 1 : 0,
         session.isElevated ? 1 : 0,
         session.ownerOnly ? 1 : 0,
+        sessionTier,
         session.model || null,
         session.effort || null,
         session.agyConversationId || null,
@@ -797,6 +854,9 @@ export class BotDatabase {
       isOwnerInitiator: Boolean(row.is_owner_initiator),
       isElevated: Boolean(row.is_elevated),
       ownerOnly: Boolean(row.owner_only),
+      sessionTier:
+        row.session_tier ||
+        (row.is_elevated ? (row.owner_only ? "owner_admin" : "owner_shared") : "sandboxed"),
       model: row.model,
       effort: row.effort,
       agyConversationId: row.agy_conversation_id,
@@ -862,9 +922,20 @@ export class BotDatabase {
   // Per-Chat Settings (Mute/Block, Whitelist, Per-Chat Model) & System Settings
   // ---------------------------------------------------------------------------
   getChatSettings(chatJid) {
-    const row = this.db
-      .prepare(`SELECT * FROM chat_settings WHERE chat_jid = ? LIMIT 1`)
+    let row = this.db
+      .prepare(`SELECT * FROM chat_settings WHERE lower(chat_jid) = lower(?) LIMIT 1`)
       .get(String(chatJid));
+    if (!row) {
+      const eq = [...this.resolveEquivalentChatJids(chatJid)];
+      if (eq.length > 1) {
+        const placeholders = eq.map(() => "?").join(",");
+        row = this.db
+          .prepare(
+            `SELECT * FROM chat_settings WHERE lower(chat_jid) IN (${placeholders}) ORDER BY updated_at DESC LIMIT 1`
+          )
+          .get(...eq);
+      }
+    }
     if (!row) {
       return {
         chatJid: String(chatJid),
@@ -1439,22 +1510,471 @@ export class BotDatabase {
   }
 
   unblockUser(userJid) {
+    const eq = [...this.resolveEquivalentChatJids(userJid)];
+    const targets = eq.length > 0 ? eq : [String(userJid).toLowerCase()];
+    const placeholders = targets.map(() => "?").join(",");
     const res = this.db
-      .prepare(`DELETE FROM blocked_users WHERE user_jid = ?`)
-      .run(String(userJid).toLowerCase());
+      .prepare(`DELETE FROM blocked_users WHERE lower(user_jid) IN (${placeholders})`)
+      .run(...targets);
     return Number(res.changes || 0) > 0;
   }
 
   isUserBlocked(jids = []) {
-    const list = (Array.isArray(jids) ? jids : [jids])
+    const rawList = (Array.isArray(jids) ? jids : [jids])
       .filter(Boolean)
       .map((j) => String(j).toLowerCase());
-    if (list.length === 0) return false;
+    if (rawList.length === 0) return false;
+    const expanded = new Set();
+    for (const j of rawList) {
+      expanded.add(j);
+      for (const eq of this.resolveEquivalentChatJids(j)) {
+        expanded.add(eq);
+      }
+    }
+    const list = [...expanded];
     const placeholders = list.map(() => "?").join(",");
     const row = this.db
-      .prepare(`SELECT 1 AS hit FROM blocked_users WHERE user_jid IN (${placeholders}) LIMIT 1`)
+      .prepare(`SELECT 1 AS hit FROM blocked_users WHERE lower(user_jid) IN (${placeholders}) LIMIT 1`)
       .get(...list);
     return Boolean(row);
+  }
+
+  listBlockedUsers(limit = 50) {
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 200));
+    return this.db
+      .prepare(
+        `SELECT user_jid AS userJid, reason, created_at AS createdAt
+         FROM blocked_users
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .all(safeLimit);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Chat Directory (Discovery for wa_list_chats / wa_list_groups & Control Plane)
+  // ---------------------------------------------------------------------------
+  upsertChat({
+    chatJid,
+    chatAlt = null,
+    isGroup = null,
+    name = null,
+    participantCount = null,
+    botIsAdmin = null,
+    lastMessageAt = null,
+    lastSenderName = null
+  }) {
+    if (!chatJid) return null;
+    const normJid = String(chatJid).trim().toLowerCase();
+    if (!normJid) return null;
+    const now = Date.now();
+    const inferredGroup = isGroup !== null && isGroup !== undefined ? (isGroup ? 1 : 0) : normJid.endsWith("@g.us") ? 1 : 0;
+
+    this.db
+      .prepare(
+        `INSERT INTO chats (
+           chat_jid, chat_alt, is_group, name, participant_count,
+           bot_is_admin, last_message_at, last_sender_name, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(chat_jid) DO UPDATE SET
+           chat_alt = COALESCE(excluded.chat_alt, chats.chat_alt),
+           is_group = excluded.is_group,
+           name = COALESCE(NULLIF(excluded.name, ''), chats.name),
+           participant_count = COALESCE(excluded.participant_count, chats.participant_count),
+           bot_is_admin = CASE WHEN ? IS NOT NULL THEN excluded.bot_is_admin ELSE chats.bot_is_admin END,
+           last_message_at = MAX(COALESCE(chats.last_message_at, 0), COALESCE(excluded.last_message_at, 0)),
+           last_sender_name = COALESCE(NULLIF(excluded.last_sender_name, ''), chats.last_sender_name),
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        normJid,
+        chatAlt ? String(chatAlt).trim().toLowerCase() : null,
+        inferredGroup,
+        name ? String(name).trim() : null,
+        participantCount !== null && participantCount !== undefined ? Number(participantCount) : null,
+        botIsAdmin ? 1 : 0,
+        lastMessageAt ? Number(lastMessageAt) : null,
+        lastSenderName ? String(lastSenderName).trim() : null,
+        now,
+        botIsAdmin !== null && botIsAdmin !== undefined ? 1 : null
+      );
+    return this.getChat(normJid);
+  }
+
+  getChat(chatJid) {
+    if (!chatJid) return null;
+    const row = this.db
+      .prepare(
+        `SELECT c.*, cs.muted, cs.allowed, cs.model, cs.effort, cs.group_status_policy
+         FROM chats c
+         LEFT JOIN chat_settings cs ON lower(cs.chat_jid) = lower(c.chat_jid)
+         WHERE lower(c.chat_jid) = lower(?)
+         LIMIT 1`
+      )
+      .get(String(chatJid));
+    if (!row) return null;
+    return this._formatChatRow(row);
+  }
+
+  _formatChatRow(row) {
+    return {
+      chatJid: row.chat_jid,
+      chatAlt: row.chat_alt || null,
+      isGroup: Boolean(row.is_group),
+      name: row.name || null,
+      participantCount: row.participant_count ?? null,
+      botIsAdmin: Boolean(row.bot_is_admin),
+      lastMessageAt: row.last_message_at || null,
+      lastSenderName: row.last_sender_name || null,
+      muted: Boolean(row.muted),
+      allowed: Boolean(row.allowed),
+      model: row.model || null,
+      effort: row.effort || null,
+      groupStatusPolicy: row.group_status_policy || null,
+      updatedAt: row.updated_at
+    };
+  }
+
+  listChats({
+    type = "all",
+    query = "",
+    onlyMuted = false,
+    onlyWhitelisted = false,
+    excludeChatJids = [],
+    allowedChatJids = null,
+    limit = 40
+  } = {}) {
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 40, 200));
+
+    // Union chats table with distinct chats from messages & chat_settings so legacy DBs work immediately
+    const rows = this.db
+      .prepare(
+        `WITH all_jids AS (
+           SELECT lower(chat_jid) AS jid FROM chats
+           UNION
+           SELECT lower(chat_jid) AS jid FROM messages WHERE chat_jid IS NOT NULL AND chat_jid != ''
+           UNION
+           SELECT lower(chat_jid) AS jid FROM chat_settings
+         )
+         SELECT
+           a.jid AS chat_jid,
+           c.chat_alt AS chat_alt,
+           COALESCE(c.is_group, CASE WHEN a.jid LIKE '%@g.us' THEN 1 ELSE 0 END) AS is_group,
+           COALESCE(c.name, (
+             SELECT m.sender_name FROM messages m
+             WHERE lower(m.chat_jid) = a.jid AND m.is_group = 0 AND m.from_me = 0 AND m.sender_name IS NOT NULL
+             ORDER BY m.timestamp DESC LIMIT 1
+           )) AS name,
+           c.participant_count AS participant_count,
+           COALESCE(c.bot_is_admin, 0) AS bot_is_admin,
+           COALESCE(c.last_message_at, (
+             SELECT MAX(m.timestamp) FROM messages m WHERE lower(m.chat_jid) = a.jid
+           )) AS last_message_at,
+           c.last_sender_name AS last_sender_name,
+           COALESCE(cs.muted, 0) AS muted,
+           COALESCE(cs.allowed, 0) AS allowed,
+           cs.model AS model,
+           cs.effort AS effort,
+           cs.group_status_policy AS group_status_policy,
+           COALESCE(c.updated_at, cs.updated_at, 0) AS updated_at
+         FROM all_jids a
+         LEFT JOIN chats c ON lower(c.chat_jid) = a.jid
+         LEFT JOIN chat_settings cs ON lower(cs.chat_jid) = a.jid
+         ORDER BY COALESCE(last_message_at, 0) DESC, a.jid ASC`
+      )
+      .all();
+
+    const excludeSet = new Set(
+      (excludeChatJids || []).flatMap((j) => [...this.resolveEquivalentChatJids(j)])
+    );
+    const allowSet =
+      Array.isArray(allowedChatJids)
+        ? new Set(allowedChatJids.flatMap((j) => [...this.resolveEquivalentChatJids(j)]))
+        : null;
+    const q = String(query || "").trim().toLowerCase();
+
+    const filtered = [];
+    for (const r of rows) {
+      const formatted = this._formatChatRow(r);
+      const eqJids = this.resolveEquivalentChatJids(formatted.chatJid);
+      if (formatted.chatAlt) eqJids.add(formatted.chatAlt.toLowerCase());
+
+      if ([...eqJids].some((j) => excludeSet.has(j))) continue;
+      if (allowSet && ![...eqJids].some((j) => allowSet.has(j))) continue;
+      if (type === "group" && !formatted.isGroup) continue;
+      if (type === "dm" && formatted.isGroup) continue;
+      if (onlyMuted && !formatted.muted) continue;
+      if (onlyWhitelisted && !formatted.allowed) continue;
+      if (q) {
+        const hay = `${formatted.chatJid} ${formatted.chatAlt || ""} ${formatted.name || ""} ${formatted.lastSenderName || ""}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      filtered.push(formatted);
+      if (filtered.length >= safeLimit) break;
+    }
+
+    return filtered;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Bot Roles (Mod Bot RBAC Persistence)
+  // ---------------------------------------------------------------------------
+  _formatBotRoleRow(row) {
+    if (!row) return null;
+    let allowedChats = [];
+    if (row.allowed_chats_json) {
+      try {
+        const parsed = JSON.parse(row.allowed_chats_json);
+        if (Array.isArray(parsed)) allowedChats = parsed;
+      } catch {}
+    }
+    let permissions = null;
+    if (row.permissions_json) {
+      try {
+        permissions = JSON.parse(row.permissions_json);
+      } catch {}
+    }
+    return {
+      id: row.id,
+      userJid: row.user_jid,
+      userLid: row.user_lid || null,
+      role: row.role,
+      scopeType: row.scope_type || "global",
+      allowedChats,
+      permissions,
+      addedBy: row.added_by,
+      note: row.note || null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      revokedAt: row.revoked_at || null
+    };
+  }
+
+  upsertBotRole({
+    userJid,
+    userLid = null,
+    role = "mod",
+    scopeType = "global",
+    allowedChats = [],
+    permissions = null,
+    addedBy = "owner",
+    note = null
+  }) {
+    const normJid = String(userJid || "").trim().toLowerCase();
+    if (!normJid) throw new Error("userJid is required");
+    const normLid = userLid ? String(userLid).trim().toLowerCase() : null;
+    const normScope = scopeType === "chats" ? "chats" : "global";
+    const normAllowed = Array.isArray(allowedChats)
+      ? [...new Set(allowedChats.map((c) => String(c || "").trim().toLowerCase()).filter(Boolean))]
+      : [];
+    const now = Date.now();
+
+    this.db
+      .prepare(
+        `INSERT INTO bot_roles (
+           user_jid, user_lid, role, scope_type, allowed_chats_json,
+           permissions_json, added_by, note, created_at, updated_at, revoked_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+         ON CONFLICT(user_jid) DO UPDATE SET
+           user_lid = COALESCE(excluded.user_lid, bot_roles.user_lid),
+           role = excluded.role,
+           scope_type = excluded.scope_type,
+           allowed_chats_json = excluded.allowed_chats_json,
+           permissions_json = COALESCE(excluded.permissions_json, bot_roles.permissions_json),
+           added_by = excluded.added_by,
+           note = COALESCE(excluded.note, bot_roles.note),
+           updated_at = excluded.updated_at,
+           revoked_at = NULL`
+      )
+      .run(
+        normJid,
+        normLid,
+        String(role || "mod").toLowerCase(),
+        normScope,
+        normAllowed.length > 0 ? JSON.stringify(normAllowed) : null,
+        permissions ? JSON.stringify(permissions) : null,
+        String(addedBy || "owner"),
+        note ? String(note).slice(0, 200) : null,
+        now,
+        now
+      );
+
+    return this.getActiveBotRoleByJids([normJid, normLid].filter(Boolean));
+  }
+
+  updateBotRoleScope(userJid, { scopeType = "global", allowedChats = [] } = {}) {
+    const eq = [...this.resolveEquivalentChatJids(userJid)];
+    const candidates = eq.length > 0 ? eq : [String(userJid || "").trim().toLowerCase()];
+    const existing = this.getActiveBotRoleByJids(candidates);
+    if (!existing) return null;
+    const normScope = scopeType === "chats" ? "chats" : "global";
+    const normAllowed = Array.isArray(allowedChats)
+      ? [...new Set(allowedChats.map((c) => String(c || "").trim().toLowerCase()).filter(Boolean))]
+      : [];
+    this.db
+      .prepare(
+        `UPDATE bot_roles
+         SET scope_type = ?, allowed_chats_json = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        normScope,
+        normAllowed.length > 0 ? JSON.stringify(normAllowed) : null,
+        Date.now(),
+        existing.id
+      );
+    return this.getActiveBotRoleByJids([existing.userJid]);
+  }
+
+  revokeBotRole(userJid) {
+    const eq = [...this.resolveEquivalentChatJids(userJid)];
+    const targets = eq.length > 0 ? eq : [String(userJid || "").trim().toLowerCase()];
+    const placeholders = targets.map(() => "?").join(",");
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE bot_roles
+         SET revoked_at = ?, updated_at = ?
+         WHERE revoked_at IS NULL
+           AND (lower(user_jid) IN (${placeholders}) OR lower(COALESCE(user_lid, '')) IN (${placeholders}))`
+      )
+      .run(now, now, ...targets, ...targets);
+    return Number(res.changes || 0) > 0;
+  }
+
+  getActiveBotRoleByJids(jids = []) {
+    const rawList = (Array.isArray(jids) ? jids : [jids])
+      .filter(Boolean)
+      .map((j) => String(j).trim().toLowerCase());
+    if (rawList.length === 0) return null;
+
+    const expanded = new Set();
+    for (const j of rawList) {
+      expanded.add(j);
+      for (const eq of this.resolveEquivalentChatJids(j)) {
+        expanded.add(eq);
+      }
+    }
+    const list = [...expanded];
+    const placeholders = list.map(() => "?").join(",");
+    const row = this.db
+      .prepare(
+        `SELECT * FROM bot_roles
+         WHERE revoked_at IS NULL
+           AND (lower(user_jid) IN (${placeholders}) OR lower(COALESCE(user_lid, '')) IN (${placeholders}))
+         ORDER BY updated_at DESC
+         LIMIT 1`
+      )
+      .get(...list, ...list);
+    return this._formatBotRoleRow(row);
+  }
+
+  listActiveBotRoles(role = null) {
+    const rows = role
+      ? this.db
+          .prepare(`SELECT * FROM bot_roles WHERE revoked_at IS NULL AND role = ? ORDER BY created_at ASC`)
+          .all(String(role).toLowerCase())
+      : this.db
+          .prepare(`SELECT * FROM bot_roles WHERE revoked_at IS NULL ORDER BY created_at ASC`)
+          .all();
+    return rows.map((r) => this._formatBotRoleRow(r));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Audit Logs (Cross-Chat, Moderation & Security Enforcement Trail)
+  // ---------------------------------------------------------------------------
+  recordAuditLog({
+    actorJid = null,
+    actorName = null,
+    actorRole = "user",
+    sourceChatJid = null,
+    targetChatJid = null,
+    channel = "mcp",
+    action = "unknown",
+    paramsSummary = null,
+    outcome = "allowed",
+    reason = null,
+    sessionId = null
+  }) {
+    const summaryStr =
+      paramsSummary === null || paramsSummary === undefined
+        ? null
+        : typeof paramsSummary === "string"
+        ? paramsSummary.slice(0, 400)
+        : JSON.stringify(paramsSummary).slice(0, 400);
+
+    this.db
+      .prepare(
+        `INSERT INTO audit_logs (
+           timestamp, actor_jid, actor_name, actor_role,
+           source_chat_jid, target_chat_jid, channel, action,
+           params_summary, outcome, reason, session_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        Date.now(),
+        actorJid ? String(actorJid).toLowerCase() : null,
+        actorName ? String(actorName).slice(0, 80) : null,
+        String(actorRole || "user").toLowerCase(),
+        sourceChatJid ? String(sourceChatJid).toLowerCase() : null,
+        targetChatJid ? String(targetChatJid).toLowerCase() : null,
+        String(channel || "mcp").toLowerCase(),
+        String(action || "unknown").slice(0, 80),
+        summaryStr,
+        String(outcome || "allowed").toLowerCase(),
+        reason ? String(reason).slice(0, 300) : null,
+        sessionId || null
+      );
+  }
+
+  listAuditLogs({
+    actorJid = null,
+    actorRole = null,
+    action = null,
+    outcome = null,
+    targetChatJid = null,
+    limit = 25
+  } = {}) {
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 25, 100));
+    const conditions = [];
+    const params = [];
+
+    if (actorJid) {
+      const eq = [...this.resolveEquivalentChatJids(actorJid)];
+      const list = eq.length > 0 ? eq : [String(actorJid).toLowerCase()];
+      conditions.push(`lower(actor_jid) IN (${list.map(() => "?").join(",")})`);
+      params.push(...list);
+    }
+    if (actorRole) {
+      conditions.push(`actor_role = ?`);
+      params.push(String(actorRole).toLowerCase());
+    }
+    if (action) {
+      conditions.push(`lower(action) LIKE ?`);
+      params.push(`%${String(action).toLowerCase()}%`);
+    }
+    if (outcome) {
+      conditions.push(`outcome = ?`);
+      params.push(String(outcome).toLowerCase());
+    }
+    if (targetChatJid) {
+      conditions.push(`lower(target_chat_jid) = ?`);
+      params.push(String(targetChatJid).toLowerCase());
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    return this.db
+      .prepare(
+        `SELECT
+           id, timestamp, actor_jid AS actorJid, actor_name AS actorName, actor_role AS actorRole,
+           source_chat_jid AS sourceChatJid, target_chat_jid AS targetChatJid,
+           channel, action, params_summary AS paramsSummary, outcome, reason, session_id AS sessionId
+         FROM audit_logs
+         ${where}
+         ORDER BY timestamp DESC, id DESC
+         LIMIT ?`
+      )
+      .all(...params, safeLimit);
   }
 
   getSystemSetting(key, defaultValue = null) {
@@ -1544,6 +2064,13 @@ export class BotDatabase {
     const memories = this.db.prepare(`SELECT COUNT(*) AS c FROM chat_memories`).get()?.c || 0;
     const pendingSchedules =
       this.db.prepare(`SELECT COUNT(*) AS c FROM scheduled_messages WHERE status = 'pending'`).get()?.c || 0;
+    const chats = this.db.prepare(`SELECT COUNT(*) AS c FROM chats`).get()?.c || 0;
+    const activeMods =
+      this.db.prepare(`SELECT COUNT(*) AS c FROM bot_roles WHERE role = 'mod' AND revoked_at IS NULL`).get()?.c || 0;
+    const blockedUsers =
+      this.db.prepare(`SELECT COUNT(*) AS c FROM blocked_users`).get()?.c || 0;
+    const auditLogs =
+      this.db.prepare(`SELECT COUNT(*) AS c FROM audit_logs`).get()?.c || 0;
     return {
       messages,
       activeSessions,
@@ -1552,7 +2079,11 @@ export class BotDatabase {
       trackedAgy,
       mutedChats,
       memories,
-      pendingSchedules
+      pendingSchedules,
+      chats,
+      activeMods,
+      blockedUsers,
+      auditLogs
     };
   }
 }

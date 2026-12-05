@@ -1,20 +1,23 @@
 export const NORMAL_SESSION_FOOTER = "> Balas chat ini untuk melanjutkan sesi chat";
 export const ELEVATED_SESSION_FOOTER = "> 🔒 Sesi Elevated (Owner-only) • Balas chat ini untuk melanjutkan";
 export const SHARED_ELEVATED_SESSION_FOOTER = "> 🔓 Sesi Elevated (Terbuka) • Balas chat ini untuk melanjutkan";
+export const MOD_SHARED_SESSION_FOOTER = "> 🛡️ Sesi Mod Elevated (Terbuka • Non-Dapur) • Balas chat ini untuk melanjutkan";
 
-export function getSessionFooter(isElevated = false, ownerOnly = true) {
+export function getSessionFooter(isElevated = false, ownerOnly = true, sessionTier = null) {
+  if (sessionTier === "mod_shared") return MOD_SHARED_SESSION_FOOTER;
   if (!isElevated) return NORMAL_SESSION_FOOTER;
   return ownerOnly ? ELEVATED_SESSION_FOOTER : SHARED_ELEVATED_SESSION_FOOTER;
 }
 
-export function appendSessionFooter(text, isElevated = false, ownerOnly = true) {
+export function appendSessionFooter(text, isElevated = false, ownerOnly = true, sessionTier = null) {
   const clean = String(text || "").trim();
-  const footer = getSessionFooter(isElevated, ownerOnly);
+  const footer = getSessionFooter(isElevated, ownerOnly, sessionTier);
   if (!clean) return footer;
   if (
     clean.includes(NORMAL_SESSION_FOOTER) ||
     clean.includes(ELEVATED_SESSION_FOOTER) ||
-    clean.includes(SHARED_ELEVATED_SESSION_FOOTER)
+    clean.includes(SHARED_ELEVATED_SESSION_FOOTER) ||
+    clean.includes(MOD_SHARED_SESSION_FOOTER)
   ) {
     return clean;
   }
@@ -43,6 +46,7 @@ export class TurnFeedbackController {
     turnId,
     isElevated = false,
     ownerOnly = isElevated,
+    sessionTier = null,
     timeoutMs = 900000,
     inactivityTimeoutMs = 300000
   }) {
@@ -56,6 +60,7 @@ export class TurnFeedbackController {
     this.turnId = turnId;
     this.isElevated = Boolean(isElevated);
     this.ownerOnly = Boolean(ownerOnly);
+    this.sessionTier = sessionTier || (this.isElevated ? (this.ownerOnly ? "owner_admin" : "owner_shared") : "sandboxed");
     this.timeoutMs = timeoutMs;
     this.inactivityTimeoutMs = inactivityTimeoutMs;
 
@@ -289,7 +294,7 @@ export class TurnFeedbackController {
     // SUCCESS CASE A: Agent did NOT send outbound messages via MCP -> deliver stdout cleanly
     if (this.mcpMessages.length === 0) {
       if (cleanStdout) {
-        const finalText = appendSessionFooter(cleanStdout, this.isElevated, this.ownerOnly);
+        const finalText = appendSessionFooter(cleanStdout, this.isElevated, this.ownerOnly, this.sessionTier);
         if (this.statusMsgId && finalText.length <= 3600) {
           // Seamless in-place edit of thinking bubble into final answer!
           const edited = await this.gatewayCall("edit_message", {
@@ -331,7 +336,7 @@ export class TurnFeedbackController {
       const lastMsg = this.mcpMessages[this.mcpMessages.length - 1];
       if (cleanStdout && !this._isDuplicateOfLastText(cleanStdout, lastMsg)) {
         // Agent sent intermediate messages or media and returned a concluding summary in stdout
-        const finalText = appendSessionFooter(cleanStdout, this.isElevated, this.ownerOnly);
+        const finalText = appendSessionFooter(cleanStdout, this.isElevated, this.ownerOnly, this.sessionTier);
         const sent = await this.gatewayCall("send_message", {
           to: this.chatJid,
           text: finalText,
@@ -340,7 +345,7 @@ export class TurnFeedbackController {
         this._bindResultIds(sent);
       } else if (lastMsg?.kind === "text" && lastMsg.text) {
         // Append footer cleanly to the agent's final MCP text message via edit
-        const updatedText = appendSessionFooter(lastMsg.text, this.isElevated, this.ownerOnly);
+        const updatedText = appendSessionFooter(lastMsg.text, this.isElevated, this.ownerOnly, this.sessionTier);
         if (updatedText !== lastMsg.text && updatedText.length <= 3800) {
           await this.gatewayCall("edit_message", {
             to: this.chatJid,
@@ -352,7 +357,7 @@ export class TurnFeedbackController {
         // Agent only sent media/sticker/poll with no trailing text -> send minimal 1-line continuation cue
         const sent = await this.gatewayCall("send_message", {
           to: this.chatJid,
-          text: getSessionFooter(this.isElevated, this.ownerOnly)
+          text: getSessionFooter(this.isElevated, this.ownerOnly, this.sessionTier)
         }).catch(() => null);
         this._bindResultIds(sent);
       }

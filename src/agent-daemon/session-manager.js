@@ -9,6 +9,13 @@ import {
 import { buildTurnMemoryContext } from "./memory-engine.js";
 import { TurnFeedbackController } from "./feedback-controller.js";
 import { resolveChatModel } from "../shared/config.js";
+import {
+  areEquivalentChats,
+  expandEquivalentJids,
+  isChatInModScope,
+  normalizeSessionTier,
+  resolveSenderRole
+} from "../shared/rbac.js";
 
 /**
  * Copies lazy-downloaded media into the session's own isolated `inbox/` folder
@@ -98,8 +105,8 @@ export class SessionManager {
     return this.paused;
   }
 
-  checkCooldown(senderJid, isOwner) {
-    if (isOwner || !this.config.userCooldownMs) return 0;
+  checkCooldown(senderJid, isOwnerOrMod) {
+    if (isOwnerOrMod || !this.config.userCooldownMs) return 0;
     const last = this.userLastStart.get(senderJid) || 0;
     const elapsed = Date.now() - last;
     if (elapsed < this.config.userCooldownMs) {
@@ -109,15 +116,21 @@ export class SessionManager {
     return 0;
   }
 
-  async startNewSession(msg, { promptText, isElevated = false, ownerOnly = false }) {
+  async startNewSession(msg, { promptText, isElevated = false, ownerOnly = false, sessionTier = null }) {
     if (this.paused) {
       return { ok: false, reason: "paused" };
     }
 
-    if (this.sessions.size >= this.config.maxActiveSessions) {
+    const roleInfo = resolveSenderRole(msg, { config: this.config, db: this.db });
+    const resolvedTier = normalizeSessionTier(sessionTier, { isElevated, ownerOnly });
+    const effectiveCap = roleInfo.isOwner
+      ? this.config.maxActiveSessions + (this.config.ownerReservedSessionSlots ?? 1)
+      : this.config.maxActiveSessions;
+
+    if (this.sessions.size >= effectiveCap) {
       // Try evicting the oldest idle session first if capacity is reached
       const evicted = await this._evictOldestIdleIfPossible();
-      if (!evicted && this.sessions.size >= this.config.maxActiveSessions) {
+      if (!evicted && this.sessions.size >= effectiveCap) {
         await this.gatewayCall("send_message", {
           to: msg.chatJid,
           text: `⏳ *Semua slot sesi aktif sedang penuh (${this.sessions.size}/${this.config.maxActiveSessions}).* Coba lagi sebentar atau akhiri sesi lama dengan \`!end\`.`,
@@ -134,8 +147,10 @@ export class SessionManager {
     const proc = this.agyPool.claim({
       sessionId,
       chatJid: msg.chatJid,
-      isOwner: Boolean(msg.isOwner),
+      isOwner: Boolean(roleInfo.isOwner),
       isElevated: Boolean(isElevated),
+      ownerOnly: Boolean(ownerOnly),
+      sessionTier: resolvedTier,
       model,
       effort
     });
@@ -144,10 +159,13 @@ export class SessionManager {
       sessionId,
       chatJid: msg.chatJid,
       initiatorJid: msg.senderJid,
+      initiatorLid: msg.senderLid || null,
       initiatorName: msg.senderName || msg.senderJid,
-      isOwnerInitiator: Boolean(msg.isOwner),
+      initiatorRole: roleInfo.role,
+      isOwnerInitiator: Boolean(roleInfo.isOwner),
       isElevated: Boolean(isElevated),
       ownerOnly: Boolean(ownerOnly),
+      sessionTier: resolvedTier,
       model,
       effort,
       proc,
@@ -168,9 +186,10 @@ export class SessionManager {
       chatJid: msg.chatJid,
       initiatorJid: msg.senderJid,
       initiatorName: msg.senderName || null,
-      isOwnerInitiator: Boolean(msg.isOwner),
+      isOwnerInitiator: Boolean(roleInfo.isOwner),
       isElevated: Boolean(isElevated),
       ownerOnly: Boolean(ownerOnly),
+      sessionTier: resolvedTier,
       model,
       effort,
       agyConversationId: proc.conversationId || null,
@@ -179,7 +198,7 @@ export class SessionManager {
 
     this._resetTtlTimer(runtime);
     this._enqueueTurn(runtime, { msg, promptText, isFirstTurn: true });
-    return { ok: true, sessionId };
+    return { ok: true, sessionId, sessionTier: resolvedTier };
   }
 
   async continueSession(sessionId, msg, { promptText }) {
@@ -226,14 +245,48 @@ export class SessionManager {
     return { ok: true, sessionId, queued: runtime.running, queuePosition: runtime.queue.length };
   }
 
-  async cancelOrEndSession({ sessionId = null, senderJid, chatJid, isOwner = false }) {
+  async cancelOrEndSession({
+    sessionId = null,
+    senderJid,
+    senderLid = null,
+    chatJid,
+    isOwner = false,
+    actorRole = null,
+    modScope = null
+  }) {
+    const resolvedRole = actorRole || (isOwner ? "owner" : "user");
+    const senderSet = expandEquivalentJids([senderJid, senderLid], this.db);
+
+    const isInitiator = (s) => {
+      const initSet = expandEquivalentJids([s.initiatorJid, s.initiatorLid], this.db);
+      for (const id of senderSet) {
+        if (initSet.has(id)) return true;
+      }
+      return s.initiatorJid === senderJid;
+    };
+
+    const canTerminate = (s) => {
+      if (resolvedRole === "owner") return true;
+      if (isInitiator(s)) return true;
+      if (resolvedRole === "mod") {
+        // Mod Bot cannot terminate Owner Elevated sessions!
+        if (s.sessionTier === "owner_admin" || s.sessionTier === "owner_shared") return false;
+        const sc = isChatInModScope(modScope || { scopeType: "global", allowedChats: [] }, s.chatJid, {
+          config: this.config,
+          db: this.db
+        });
+        return sc.ok;
+      }
+      return false;
+    };
+
     const targets = [];
     if (sessionId) {
       const s = this.sessions.get(sessionId);
-      if (s && (isOwner || s.initiatorJid === senderJid)) targets.push(s);
+      if (s && canTerminate(s)) targets.push(s);
     } else {
       for (const s of this.sessions.values()) {
-        if (s.chatJid === chatJid && (isOwner || s.initiatorJid === senderJid)) {
+        if (areEquivalentChats(s.chatJid, chatJid, this.db) && canTerminate(s)) {
           targets.push(s);
         }
       }
@@ -274,6 +327,19 @@ export class SessionManager {
       : this.config.sandboxedTurnTimeoutMs;
     const inactivityTimeoutMs = this.config.turnInactivityTimeoutMs ?? 300000;
 
+    const turnRoleInfo = resolveSenderRole(msg, { config: this.config, db: this.db });
+    const turnSenderPayload = {
+      senderJid: msg.senderJid,
+      senderLid: msg.senderLid,
+      senderName: msg.senderName,
+      isOwner: Boolean(turnRoleInfo.isOwner),
+      isMod: Boolean(turnRoleInfo.isMod),
+      botRole: turnRoleInfo.role,
+      modScope: turnRoleInfo.isMod
+        ? { scopeType: turnRoleInfo.scopeType, allowedChats: turnRoleInfo.allowedChats }
+        : null
+    };
+
     const feedback = new TurnFeedbackController({
       gatewayCall: this.gatewayCall,
       db: this.db,
@@ -285,17 +351,13 @@ export class SessionManager {
       turnId,
       isElevated: runtime.isElevated,
       ownerOnly: runtime.ownerOnly,
+      sessionTier: runtime.sessionTier,
       timeoutMs,
       inactivityTimeoutMs
     });
 
     this.bridgeServer.setTokenFeedback(runtime.proc.processToken, feedback);
-    this.bridgeServer.setTokenTurnSender(runtime.proc.processToken, {
-      senderJid: msg.senderJid,
-      senderLid: msg.senderLid,
-      senderName: msg.senderName,
-      isOwner: Boolean(msg.isOwner)
-    });
+    this.bridgeServer.setTokenTurnSender(runtime.proc.processToken, turnSenderPayload);
     await feedback.start();
 
     try {
@@ -352,17 +414,14 @@ export class SessionManager {
           chatJid: runtime.chatJid,
           isOwner: runtime.isOwnerInitiator,
           isElevated: runtime.isElevated,
+          ownerOnly: runtime.ownerOnly,
+          sessionTier: runtime.sessionTier,
           model: runtime.model,
           effort: runtime.effort
         });
         runtime.sandboxDir = runtime.proc.sandboxDir;
         this.bridgeServer.setTokenFeedback(runtime.proc.processToken, feedback);
-        this.bridgeServer.setTokenTurnSender(runtime.proc.processToken, {
-          senderJid: msg.senderJid,
-          senderLid: msg.senderLid,
-          senderName: msg.senderName,
-          isOwner: Boolean(msg.isOwner)
-        });
+        this.bridgeServer.setTokenTurnSender(runtime.proc.processToken, turnSenderPayload);
       }
 
       // Build isolated per-chat Active Memory context (thin index on Turn 1 + real-time triggered entries + intent cues)
@@ -372,6 +431,13 @@ export class SessionManager {
         isFirstTurn
       });
 
+      const msgWithRole = {
+        ...msg,
+        isOwner: turnRoleInfo.isOwner,
+        isMod: turnRoleInfo.isMod,
+        botRole: turnRoleInfo.role
+      };
+
       let prompt;
       if (isFirstTurn) {
         const recentOverviews = this.db.getRecentOverviews(
@@ -380,7 +446,7 @@ export class SessionManager {
           24 * 60 * 60 * 1000
         );
         prompt = buildInitialSessionPrompt({
-          msg,
+          msg: msgWithRole,
           promptText,
           session: runtime,
           attachedMedia,
@@ -392,7 +458,7 @@ export class SessionManager {
         });
       } else {
         prompt = buildFollowUpPrompt({
-          msg,
+          msg: msgWithRole,
           promptText,
           session: runtime,
           attachedMedia,
@@ -569,7 +635,7 @@ export class SessionManager {
     for (const s of this.sessions.values()) {
       if (s.sandboxDir) dirs.push(s.sandboxDir);
     }
-    for (const profile of ["sandboxed", "elevated"]) {
+    for (const profile of ["sandboxed", "mod_elevated", "elevated"]) {
       const p = this.agyPool.standby?.[profile];
       if (p?.sandboxDir) dirs.push(p.sandboxDir);
     }
@@ -583,8 +649,10 @@ export class SessionManager {
         sessionId: s.sessionId,
         chatJid: s.chatJid,
         initiatorName: s.initiatorName,
+        initiatorRole: s.initiatorRole || (s.isOwnerInitiator ? "owner" : "user"),
         isElevated: s.isElevated,
         ownerOnly: s.ownerOnly,
+        sessionTier: s.sessionTier || (s.isElevated ? (s.ownerOnly ? "owner_admin" : "owner_shared") : "sandboxed"),
         model: s.model,
         effort: s.effort,
         running: s.running,

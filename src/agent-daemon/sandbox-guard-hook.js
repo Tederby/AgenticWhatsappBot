@@ -1,12 +1,19 @@
 #!/usr/bin/env node
 /**
- * AgenticWhatsappBot v2.1 - Deterministic PreToolUse Security Guard Hook
+ * AgenticWhatsappBot v2.2 - Deterministic Per-Turn PreToolUse Security Guard Hook
  *
- * Enforces "Broad Read-Only + Strict Denylist & Sandbox-Only Writes" for group sandboxed sessions:
- * - No-op ALLOW when AGY_SESSION_MODE !== "sandboxed" (never impacts Owner elevated or personal agy chats).
- * - Resolves symlinks via fs.realpathSync (including walking up missing leaf files) to stop symlink escapes.
- * - Blocks ALL reads/writes/shell access to sensitive secrets, host credentials, other sessions, and temp/media/.
- * - Restricts ALL file write/edit/delete operations strictly to AGY_SANDBOX_DIR (with path.sep boundary).
+ * Enforces deterministic RBAC & filesystem boundaries across ALL bot sessions:
+ * - Queries BridgeServer `GET /internal/turn-policy` using `AGY_SESSION_TOKEN` so
+ *   Elevated Shared (`!eai`) turns from non-owner `[User]` or `[Mod Bot]` are
+ *   DETERMINISTICALLY downgraded per-turn (no longer reliant on LLM prompt compliance!).
+ * - Fail-closed to `sandboxed` whenever `AGY_SESSION_TOKEN` is set and bridge query fails.
+ * - Bot Kitchen Protection (`src/`, `.agents/`, `AGENTS.md`, `package.json`, `ecosystem.config.*`,
+ *   `test/`, `.git/`, `logs/`, `.env*`, `data/`, `auth_info/`, `temp/media/`):
+ *   100% DENIED (read, write, shell) for both `sandboxed` AND `mod` tiers!
+ * - Broad Read-Only outside sandbox (non-secret, non-kitchen) remains ALLOWED for both `sandboxed` & `mod`.
+ * - In `owner_shared` sessions (where process cwd is botRoot), non-owner turns (`user` / `mod`)
+ *   have `SHELL_TOOLS` and out-of-sandbox `WRITE_TOOLS` strictly DENIED to stop interpreter bypasses.
+ * - Reports denials asynchronously to BridgeServer `POST /internal/hook-audit` for audit logs & Owner DM alerts.
  */
 
 import fs from "node:fs";
@@ -83,7 +90,6 @@ export function resolveRealPathSafe(rawPath, cwd = process.cwd()) {
   try {
     return fs.realpathSync(abs);
   } catch {
-    // Walk up until an existing ancestor is found, resolve its realpath, then append the missing tail
     const tailParts = [];
     let cursor = abs;
     while (true) {
@@ -102,20 +108,68 @@ export function resolveRealPathSafe(rawPath, cwd = process.cwd()) {
   }
 }
 
-export function isDeniedPath(candidatePath, { botRoot, sandboxDir, homeDir = os.homedir() }) {
+/**
+ * Checks whether a candidate path targets the "Bot Kitchen" (bot source code,
+ * agent rules/hooks, package manifests, tests, git metadata, or runtime logs).
+ * Both `sandboxed` (User) and `mod` (Mod Bot) are 100% forbidden from accessing these!
+ * Public `docs/` and non-sensitive paths outside botRoot remain readable.
+ */
+export function isBotKitchenPath(candidatePath, { botRoot }) {
+  if (!candidatePath || !botRoot) return null;
+  const norm = path.resolve(candidatePath);
+  const resolvedBotRoot = path.resolve(botRoot);
+  if (!isPathInside(norm, resolvedBotRoot)) return null;
+
+  // Block listing or inspecting botRoot itself (prevents enumerating kitchen files)
+  if (norm === resolvedBotRoot) {
+    return "Akses langsung ke root direktori kode bot dilarang (proteksi dapur bot).";
+  }
+
+  const kitchenDirs = [
+    path.join(resolvedBotRoot, "src"),
+    path.join(resolvedBotRoot, ".agents"),
+    path.join(resolvedBotRoot, "test"),
+    path.join(resolvedBotRoot, ".git"),
+    path.join(resolvedBotRoot, "logs")
+  ];
+  for (const dir of kitchenDirs) {
+    if (isPathInside(norm, dir)) {
+      return `Akses ke direktori dapur/kode bot ('${path.basename(dir)}/') dilarang secara deterministik.`;
+    }
+  }
+
+  const kitchenFiles = new Set([
+    "agents.md",
+    "package.json",
+    "package-lock.json",
+    "ecosystem.config.cjs",
+    "ecosystem.config.js",
+    ".gitignore"
+  ]);
+  if (path.dirname(norm) === resolvedBotRoot && kitchenFiles.has(path.basename(norm).toLowerCase())) {
+    return `Akses ke berkas konfigurasi/dapur bot ('${path.basename(norm)}') dilarang secara deterministik.`;
+  }
+
+  return null;
+}
+
+export function isDeniedPath(
+  candidatePath,
+  { botRoot, sandboxDir, homeDir = os.homedir(), denyBotKitchen = true } = {}
+) {
   if (!candidatePath) return null;
   const norm = path.resolve(candidatePath);
   const base = path.basename(norm).toLowerCase();
 
   // 1. Sensitive basenames & secret files anywhere
   if (base === ".env" || base.startsWith(".env.") || base.endsWith(".env")) {
-    return "Akses ke file .env dilarang pada mode sandboxed.";
+    return "Akses ke file .env dilarang pada mode non-owner.";
   }
   if (SENSITIVE_BASENAMES.has(base)) {
-    return `Akses ke file sensitif '${base}' dilarang pada mode sandboxed.`;
+    return `Akses ke file sensitif '${base}' dilarang pada mode non-owner.`;
   }
   if (base.endsWith(".pem") || base.endsWith(".key")) {
-    return `Akses ke private key/certificate '${base}' dilarang pada mode sandboxed.`;
+    return `Akses ke private key/certificate '${base}' dilarang pada mode non-owner.`;
   }
 
   // 2. Host credentials & personal agy data
@@ -133,17 +187,17 @@ export function isDeniedPath(candidatePath, { botRoot, sandboxDir, homeDir = os.
   ];
   for (const dir of deniedHostDirs) {
     if (isPathInside(norm, dir)) {
-      return `Akses ke direktori sensitif '${dir}' dilarang pada mode sandboxed.`;
+      return `Akses ke direktori sensitif '${dir}' dilarang pada mode non-owner.`;
     }
   }
   if (norm === "/etc/shadow" || norm === "/etc/gshadow" || norm === "/etc/sudoers") {
-    return `Akses ke '${norm}' dilarang pada mode sandboxed.`;
+    return `Akses ke '${norm}' dilarang pada mode non-owner.`;
   }
   if (/^\/proc\/[^/]+\/environ$/i.test(norm)) {
-    return "Akses ke /proc/*/environ dilarang pada mode sandboxed.";
+    return "Akses ke /proc/*/environ dilarang pada mode non-owner.";
   }
 
-  // 3. Bot runtime data, auth_info, raw temp/media (cross-chat), and OTHER sessions' sandboxes
+  // 3. Bot runtime data, auth_info, raw temp/media (cross-chat), OTHER sessions' sandboxes, & Bot Kitchen
   if (botRoot) {
     const resolvedBotRoot = path.resolve(botRoot);
     const botDeniedDirs = [
@@ -153,18 +207,22 @@ export function isDeniedPath(candidatePath, { botRoot, sandboxDir, homeDir = os.
     ];
     for (const dir of botDeniedDirs) {
       if (isPathInside(norm, dir)) {
-        return "Akses ke data runtime / kredensial / media mentah bot dilarang pada mode sandboxed.";
+        return "Akses ke data runtime / kredensial / media mentah bot dilarang pada mode non-owner.";
       }
+    }
+
+    if (denyBotKitchen) {
+      const kitchenDeny = isBotKitchenPath(norm, { botRoot: resolvedBotRoot });
+      if (kitchenDeny) return kitchenDeny;
     }
 
     const sessionsRoot = path.join(resolvedBotRoot, "sandbox", "sessions");
     if (isPathInside(norm, sessionsRoot)) {
-      // Allow reading/writing strictly inside OWN sandboxDir; block listing sessionsRoot or peeking other sessions
       if (norm === sessionsRoot) {
-        return "Listing direktori sandbox/sessions (sesi grup lain) dilarang pada mode sandboxed.";
+        return "Listing direktori sandbox/sessions (sesi grup lain) dilarang pada mode non-owner.";
       }
       if (!sandboxDir || !isPathInside(norm, sandboxDir)) {
-        return "Akses ke direktori sandbox milik sesi/grup lain dilarang pada mode sandboxed.";
+        return "Akses ke direktori sandbox milik sesi/grup lain dilarang pada mode non-owner.";
       }
     }
   }
@@ -199,21 +257,26 @@ function extractPathsFromArgs(args) {
   return found;
 }
 
-function evaluateShellCommand(commandLine, { cwd, botRoot, sandboxDir, bridgePort = "39173" }) {
+function evaluateShellCommand(
+  commandLine,
+  { cwd, botRoot, sandboxDir, bridgePort = "39173", denyBotKitchen = true }
+) {
   const cmd = String(commandLine || "").trim();
   if (!cmd) return { decision: "allow" };
 
   // 1. Block env / token exfiltration commands
   if (
-    /(^|[;&|]\s*)(env|printenv)(\s|$|[;&|])/.test(cmd) ||
+    /(^|[;&|]\s*)(env|printenv|set)(\s|$|[;&|])/.test(cmd) ||
     /\bexport\s+-p\b/.test(cmd) ||
     /\/proc\/[^/\s]+\/environ\b/i.test(cmd) ||
     /\bAGY_SESSION_TOKEN\b/.test(cmd) ||
-    /\bIPC_SHARED_SECRET\b/.test(cmd)
+    /\bIPC_SHARED_SECRET\b/.test(cmd) ||
+    /\bprocess\.env\b/.test(cmd) ||
+    /\bos\.environ\b/.test(cmd)
   ) {
     return {
       decision: "deny",
-      reason: "Membaca environment/token proses dilarang pada mode sandboxed."
+      reason: "Membaca environment/token proses dilarang pada mode non-owner."
     };
   }
 
@@ -228,16 +291,16 @@ function evaluateShellCommand(commandLine, { cwd, botRoot, sandboxDir, bridgePor
     if (pat.test(cmd)) {
       return {
         decision: "deny",
-        reason: "Akses jaringan ke localhost / layanan internal host diblokir pada mode sandboxed."
+        reason: "Akses jaringan ke localhost / layanan internal host diblokir pada mode non-owner."
       };
     }
   }
 
-  // 2. Block symlinks (prevents symlink escape to .env / data/)
+  // 2. Block symlinks (prevents symlink escape to .env / data/ / src/)
   if (/\bln\s+-[a-zA-Z]*s\b/.test(cmd)) {
     return {
       decision: "deny",
-      reason: "Pembuatan symlink (ln -s) dilarang pada mode sandboxed."
+      reason: "Pembuatan symlink (ln -s) dilarang pada mode non-owner."
     };
   }
 
@@ -263,21 +326,52 @@ function evaluateShellCommand(commandLine, { cwd, botRoot, sandboxDir, bridgePor
     if (pat.test(cmd)) {
       return {
         decision: "deny",
-        reason: "Perintah shell mencoba mengakses path/file rahasia yang diblokir pada mode sandboxed."
+        reason: "Perintah shell mencoba mengakses path/file rahasia yang diblokir pada mode non-owner."
       };
     }
   }
 
-  // Block accessing botRoot/data directly
+  // 3b. Block Bot Kitchen paths (source code, rules, hooks, git, logs, manifests)
+  if (denyBotKitchen && botRoot) {
+    const resolvedBotRoot = path.resolve(botRoot);
+    const kitchenDirs = ["src", ".agents", "test", ".git", "logs", "data", "auth_info"];
+    for (const kd of kitchenDirs) {
+      const fullKitchen = path.join(resolvedBotRoot, kd);
+      if (cmd.includes(fullKitchen)) {
+        return {
+          decision: "deny",
+          reason: `Akses shell ke dapur bot ('${kd}/') dilarang secara deterministik.`
+        };
+      }
+    }
+    const kitchenRelativePatterns = [
+      /(^|[\s/'"])(?:\.\.\/)+src(\/|$|\s)/,
+      /(^|[\s/'"])(?:\.\.\/)+\.agents(\/|$|\s)/,
+      /(^|[\s/'"])(?:\.\.\/)+data(\/|$|\s)/,
+      /(^|[\s/'"])(?:\.\.\/)+logs(\/|$|\s)/,
+      /(^|[\s/'"])(?:\.\.\/)+\.git(\/|$|\s)/,
+      /\bAGENTS\.md\b/,
+      /\becosystem\.config\.(cjs|js)\b/
+    ];
+    for (const pat of kitchenRelativePatterns) {
+      if (pat.test(cmd)) {
+        return {
+          decision: "deny",
+          reason: "Akses shell ke kode/konfigurasi dapur bot dilarang secara deterministik."
+        };
+      }
+    }
+  }
+
+  // Block accessing botRoot/data directly & peeking other sandbox sessions
   if (botRoot) {
     const dataPath = path.join(path.resolve(botRoot), "data");
     if (cmd.includes(dataPath) || /(^|[\s/'"])\.\.\/.*data(\/|$|\s)/.test(cmd)) {
       return {
         decision: "deny",
-        reason: "Akses ke direktori data/ bot dilarang pada mode sandboxed."
+        reason: "Akses ke direktori data/ bot dilarang pada mode non-owner."
       };
     }
-    // Block peeking other sandbox sessions
     const sessionsMatch = cmd.match(/sandbox\/sessions\/([a-zA-Z0-9_-]+)/g);
     if (sessionsMatch && sandboxDir) {
       const ownBase = path.basename(path.resolve(sandboxDir));
@@ -286,7 +380,7 @@ function evaluateShellCommand(commandLine, { cwd, botRoot, sandboxDir, bridgePor
         if (targetSession !== ownBase) {
           return {
             decision: "deny",
-            reason: "Akses ke folder sandbox milik sesi lain dilarang pada mode sandboxed."
+            reason: "Akses ke folder sandbox milik sesi lain dilarang pada mode non-owner."
           };
         }
       }
@@ -298,14 +392,14 @@ function evaluateShellCommand(commandLine, { cwd, botRoot, sandboxDir, bridgePor
     /\b(pm2|systemctl|service|apt|apt-get|dpkg|shutdown|reboot|mkfs|dd|shred|wipefs|iptables|ufw)\b/,
     /\b(chmod|chown|chgrp|useradd|usermod|passwd)\b/,
     /\b(kill|pkill|killall)\b/,
-    /\bgit\s+(push|reset\s+--hard|clean\s+-[a-zA-Z]*f)/,
+    /\bgit\s+(push|commit|checkout|reset|clean|rebase|merge|pull)\b/,
     /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\s+\/(?!tmp\/)/
   ];
   for (const pat of blockedAdminPatterns) {
     if (pat.test(cmd)) {
       return {
         decision: "deny",
-        reason: "Perintah administratif/destruktif dilarang pada mode sandboxed."
+        reason: "Perintah administratif/destruktif dilarang pada mode non-owner."
       };
     }
   }
@@ -323,12 +417,12 @@ function evaluateShellCommand(commandLine, { cwd, botRoot, sandboxDir, bridgePor
     ) {
       return {
         decision: "deny",
-        reason: `Menulis/redirect ke '${rawTarget}' di luar sandbox sesi dilarang pada mode sandboxed.`
+        reason: `Menulis/redirect ke '${rawTarget}' di luar sandbox sesi dilarang pada mode non-owner.`
       };
     }
   }
 
-  // 6. Block mutating file commands (rm/mv/cp/touch/mkdir/sed -i) with explicit absolute or parent-escape target outside sandbox
+  // 6. Block mutating file commands (rm/mv/cp/touch/mkdir/sed -i) with explicit target outside sandbox
   const mutatingCmdPattern = /\b(rm|mv|cp|touch|mkdir|rmdir|truncate)\b|\bsed\s+-[a-zA-Z]*i/;
   if (mutatingCmdPattern.test(cmd)) {
     const tokens = cmd.match(/(?:[^\s'"]+|'[^']*'|"[^"]*")+/g) || [];
@@ -336,13 +430,12 @@ function evaluateShellCommand(commandLine, { cwd, botRoot, sandboxDir, bridgePor
       const clean = tok.replace(/^['"]|['"]$/g, "");
       if (clean.startsWith("-") || !clean.includes("/")) continue;
       if (clean === "/dev/null" || clean.startsWith("/tmp/")) continue;
-      // For `cp <src> <dest>`, reading from outside sandbox into sandbox is fine — only block if dest (or target) is outside
       if (/\bcp\b/.test(cmd) && tok !== tokens[tokens.length - 1]) continue;
       const realTarget = resolveRealPathSafe(clean, cwd);
       if (realTarget && !isPathInside(realTarget, sandboxDir) && !isPathInside(realTarget, "/tmp")) {
         return {
           decision: "deny",
-          reason: `Operasi modifikasi file '${clean}' di luar sandbox sesi dilarang pada mode sandboxed.`
+          reason: `Operasi modifikasi file '${clean}' di luar sandbox sesi dilarang pada mode non-owner.`
         };
       }
     }
@@ -353,19 +446,57 @@ function evaluateShellCommand(commandLine, { cwd, botRoot, sandboxDir, bridgePor
 
 /**
  * Pure policy evaluator for PreToolUse hook payloads.
+ *
+ * Accepts an optional `livePolicy` fetched dynamically from BridgeServer `/internal/turn-policy`:
+ *   { effectiveTier: "owner" | "mod" | "sandboxed", sessionTier, sandboxDir, botRoot, allowShell, denyBotKitchen }
  */
-export function evaluateToolPolicy(payload, env = process.env) {
-  const mode = String(env.AGY_SESSION_MODE || "").trim().toLowerCase();
-  // No-op allow for elevated Owner sessions and regular non-bot agy CLI usage
-  if (mode !== "sandboxed") {
+export function evaluateToolPolicy(payload, env = process.env, livePolicy = null) {
+  const rawMode = String(env.AGY_SESSION_MODE || "").trim().toLowerCase();
+
+  // Regular personal `agy` CLI usage outside the bot (no AGY_SESSION_MODE and no AGY_SESSION_TOKEN)
+  if (!livePolicy && !rawMode && !env.AGY_SESSION_TOKEN) {
+    return { decision: "allow" };
+  }
+
+  let effectiveTier;
+  let sessionTier;
+  if (livePolicy && livePolicy.effectiveTier) {
+    effectiveTier = String(livePolicy.effectiveTier).toLowerCase();
+    sessionTier = String(livePolicy.sessionTier || effectiveTier).toLowerCase();
+  } else if (rawMode === "elevated") {
+    // Direct unit-test invocation without AGY_SESSION_TOKEN; CLI entrypoint always queries bridge (fail-closed)
+    effectiveTier = env.AGY_SESSION_TOKEN ? "sandboxed" : "owner";
+    sessionTier = "owner_admin";
+  } else if (rawMode === "mod_elevated") {
+    effectiveTier = "mod";
+    sessionTier = "mod_shared";
+  } else if (rawMode === "sandboxed") {
+    effectiveTier = "sandboxed";
+    sessionTier = "sandboxed";
+  } else {
+    // Unknown mode with AGY_SESSION_TOKEN -> fail-closed
+    effectiveTier = env.AGY_SESSION_TOKEN ? "sandboxed" : "owner";
+    sessionTier = effectiveTier;
+  }
+
+  // Only verified Owner turn in an Owner elevated session gets full unrestricted host access
+  if (effectiveTier === "owner") {
     return { decision: "allow" };
   }
 
   const toolName = String(payload?.toolCall?.name || "").trim().toLowerCase();
   const args = payload?.toolCall?.args || {};
-  const cwd = payload?.cwd || env.AGY_SANDBOX_DIR || process.cwd();
-  const sandboxDir = env.AGY_SANDBOX_DIR ? path.resolve(env.AGY_SANDBOX_DIR) : path.resolve(cwd);
-  const botRoot = env.AGY_BOT_ROOT ? path.resolve(env.AGY_BOT_ROOT) : null;
+  const sandboxDir = livePolicy?.sandboxDir
+    ? path.resolve(livePolicy.sandboxDir)
+    : env.AGY_SANDBOX_DIR
+    ? path.resolve(env.AGY_SANDBOX_DIR)
+    : path.resolve(payload?.cwd || process.cwd());
+  const cwd = payload?.cwd || sandboxDir;
+  const botRoot = livePolicy?.botRoot
+    ? path.resolve(livePolicy.botRoot)
+    : env.AGY_BOT_ROOT
+    ? path.resolve(env.AGY_BOT_ROOT)
+    : null;
   const roMode = String(env.AGY_RO_MODE || "broad").trim().toLowerCase();
   const roPaths = String(env.AGY_RO_PATHS || "")
     .split(",")
@@ -373,41 +504,62 @@ export function evaluateToolPolicy(payload, env = process.env) {
     .filter(Boolean)
     .map((p) => path.resolve(p));
   const homeDir = env.HOME || os.homedir();
+  const denyBotKitchen = livePolicy?.denyBotKitchen !== false;
 
-  // 1. Write / Edit / Delete tools -> strictly inside AGY_SANDBOX_DIR
+  // CRITICAL: Inside an Owner Shared (`owner_shared` / `!eai`) process (whose cwd is botRoot),
+  // non-owner turns MUST NEVER execute shell commands or write files (prevents interpreter escape
+  // and enforces deterministic Owner-Approval Gate!).
+  if (sessionTier === "owner_shared") {
+    if (SHELL_TOOLS.has(toolName)) {
+      return {
+        decision: "deny",
+        reason:
+          "Owner-Approval Gate (Deterministik): Eksekusi perintah shell diblokir pada turn non-owner di sesi Elevated Shared. Tunggu persetujuan eksplisit dari [Owner Bot]."
+      };
+    }
+    if (WRITE_TOOLS.has(toolName) && effectiveTier === "sandboxed") {
+      return {
+        decision: "deny",
+        reason:
+          "Owner-Approval Gate (Deterministik): Penulisan/edit file diblokir pada turn [User] di sesi Elevated Shared. Tunggu persetujuan eksplisit dari [Owner Bot]."
+      };
+    }
+  }
+
+  // 1. Write / Edit / Delete tools -> strictly inside sandboxDir (never bot kitchen / outside sandbox)
   if (WRITE_TOOLS.has(toolName)) {
     const paths = extractPathsFromArgs(args);
     if (paths.length === 0) {
       return {
         decision: "deny",
-        reason: "Target path tidak terdeteksi untuk operasi tulis pada mode sandboxed."
+        reason: "Target path tidak terdeteksi untuk operasi tulis pada mode non-owner."
       };
     }
     for (const raw of paths) {
       const real = resolveRealPathSafe(raw, cwd);
-      const denied = isDeniedPath(real, { botRoot, sandboxDir, homeDir });
+      const denied = isDeniedPath(real, { botRoot, sandboxDir, homeDir, denyBotKitchen });
       if (denied) return { decision: "deny", reason: denied };
       if (!isPathInside(real, sandboxDir)) {
         return {
           decision: "deny",
-          reason: `Mode sandboxed hanya mengizinkan penulisan di dalam folder sandbox sesi (${sandboxDir}).`
+          reason: `Mode ${effectiveTier} hanya mengizinkan penulisan di dalam folder sandbox sesi (${sandboxDir}).`
         };
       }
     }
     return { decision: "allow" };
   }
 
-  // 2. Read / List / Find / Grep tools -> Broad Read-Only (or Curated) + Strict Denylist
+  // 2. Read / List / Find / Grep tools -> Broad Read-Only (outside sandbox OK!) + Strict Secrets & Bot Kitchen Denylist
   if (READ_TOOLS.has(toolName)) {
     const paths = extractPathsFromArgs(args);
     for (const raw of paths) {
       const absCandidate = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(cwd, raw);
       const real = resolveRealPathSafe(raw, cwd);
 
-      const deniedAbs = isDeniedPath(absCandidate, { botRoot, sandboxDir, homeDir });
+      const deniedAbs = isDeniedPath(absCandidate, { botRoot, sandboxDir, homeDir, denyBotKitchen });
       if (deniedAbs) return { decision: "deny", reason: deniedAbs };
 
-      const deniedReal = isDeniedPath(real, { botRoot, sandboxDir, homeDir });
+      const deniedReal = isDeniedPath(real, { botRoot, sandboxDir, homeDir, denyBotKitchen });
       if (deniedReal) return { decision: "deny", reason: deniedReal };
 
       if (roMode === "curated") {
@@ -428,17 +580,77 @@ export function evaluateToolPolicy(payload, env = process.env) {
 
   // 3. Shell / Command execution
   if (SHELL_TOOLS.has(toolName)) {
+    if (livePolicy?.allowShell === false) {
+      return {
+        decision: "deny",
+        reason: "Eksekusi shell dinonaktifkan untuk turn ini berdasarkan kebijakan keamanan."
+      };
+    }
     const commandLine = args.CommandLine || args.command || args.cmd || "";
     return evaluateShellCommand(commandLine, {
       cwd,
       botRoot,
       sandboxDir,
-      bridgePort: env.INTERNAL_BRIDGE_PORT || "39173"
+      bridgePort: env.INTERNAL_BRIDGE_PORT || "39173",
+      denyBotKitchen
     });
   }
 
-  // 4. All other tools (e.g. MCP tools enforced server-side by BridgeServer, search_web, etc.)
+  // 4. All other tools (MCP tools enforced server-side by BridgeServer, search_web, etc.)
   return { decision: "allow" };
+}
+
+async function fetchLiveTurnPolicy(env) {
+  const token = String(env.AGY_SESSION_TOKEN || "").trim();
+  if (!token) return null;
+  const port = String(env.INTERNAL_BRIDGE_PORT || "39173").replace(/\D/g, "") || "39173";
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 400);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/internal/turn-policy`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.ok ? data : null;
+  } catch {
+    clearTimeout(timer);
+    return null;
+  }
+}
+
+async function reportHookDenial(env, payload, result) {
+  const token = String(env.AGY_SESSION_TOKEN || "").trim();
+  if (!token) return;
+  const port = String(env.INTERNAL_BRIDGE_PORT || "39173").replace(/\D/g, "") || "39173";
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 250);
+  try {
+    const toolName = String(payload?.toolCall?.name || "unknown");
+    const args = payload?.toolCall?.args || {};
+    const targetSummary =
+      args.Path || args.path || args.TargetFile || args.CommandLine || args.command || "";
+    await fetch(`http://127.0.0.1:${port}/internal/hook-audit`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        toolName,
+        target: String(targetSummary).slice(0, 180),
+        reason: result.reason || "denied_by_hook"
+      }),
+      signal: controller.signal
+    });
+  } catch {
+    // Never block hook output on audit reporting failures
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // CLI Entrypoint when invoked by agy PreToolUse hook
@@ -451,14 +663,32 @@ if (isMain) {
   process.stdin.on("data", (chunk) => {
     raw += chunk;
   });
-  process.stdin.on("end", () => {
+  process.stdin.on("end", async () => {
     try {
       const payload = raw.trim() ? JSON.parse(raw) : {};
-      const result = evaluateToolPolicy(payload, process.env);
+      let livePolicy = null;
+      if (process.env.AGY_SESSION_TOKEN) {
+        livePolicy = await fetchLiveTurnPolicy(process.env);
+        if (!livePolicy) {
+          // Fail-closed: if bridge policy query fails on a bot process, force strictest sandboxed mode
+          livePolicy = {
+            effectiveTier: "sandboxed",
+            sessionTier: "sandboxed",
+            denyBotKitchen: true,
+            allowShell: true
+          };
+        }
+      }
+      const result = evaluateToolPolicy(payload, process.env, livePolicy);
+      if (result.decision === "deny" && process.env.AGY_SESSION_TOKEN) {
+        await reportHookDenial(process.env, payload, result);
+      }
       process.stdout.write(JSON.stringify(result) + "\n");
     } catch (err) {
-      // Fail-closed in sandboxed mode on malformed hook input; allow otherwise
-      if (String(process.env.AGY_SESSION_MODE || "").toLowerCase() === "sandboxed") {
+      if (
+        process.env.AGY_SESSION_TOKEN ||
+        ["sandboxed", "mod_elevated"].includes(String(process.env.AGY_SESSION_MODE || "").toLowerCase())
+      ) {
         process.stdout.write(
           JSON.stringify({ decision: "deny", reason: `Sandbox guard hook error: ${err.message}` }) + "\n"
         );
