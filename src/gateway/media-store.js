@@ -2,9 +2,12 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { downloadMediaMessage, getContentType } from "@whiskeysockets/baileys";
+import { DEF_MEDIA_HOST, downloadMediaMessage, getContentType } from "@whiskeysockets/baileys";
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MB safety limit
+const DEFAULT_MEDIA_HOST = DEF_MEDIA_HOST || "mmg.whatsapp.net";
+const PLACEHOLDER_MEDIA_HOSTS = new Set(["a.whatsapp.net"]);
+const REUPLOAD_STATUS_CODES = new Set([404, 410]);
 
 export const MIME_BY_EXT = {
   // Documents & Office
@@ -250,11 +253,111 @@ export function extractQuotedDetails(contextInfo) {
   };
 }
 
+export function extractMediaHost(url) {
+  if (!url || typeof url !== "string") return null;
+  try {
+    return new URL(url).host || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * WhatsApp Web / linked devices (typically `3EB0...` message IDs) often send
+ * a bare stub URL such as `https://a.whatsapp.net` alongside a valid `directPath`.
+ * Baileys extracts `a.whatsapp.net` as the download host, causing `fetch failed` (ENOTFOUND).
+ */
+export function isPlaceholderMediaUrl(url) {
+  if (!url || typeof url !== "string") return true;
+  try {
+    const parsed = new URL(url);
+    const host = (parsed.hostname || "").toLowerCase();
+    if (!host || PLACEHOLDER_MEDIA_HOSTS.has(host)) return true;
+    const hasPath = parsed.pathname && parsed.pathname !== "/";
+    if (!hasPath && !parsed.search) return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export function extractErrorCauseSummary(err) {
+  if (!err || typeof err !== "object") return null;
+  const cause = err.cause;
+  if (!cause) return null;
+  if (typeof cause === "string") return cause;
+  const parts = [];
+  if (cause.code) parts.push(String(cause.code));
+  if (cause.message && (!cause.code || !String(cause.message).includes(String(cause.code)))) {
+    parts.push(String(cause.message));
+  } else if (cause.message) {
+    return String(cause.message);
+  }
+  if (parts.length > 0) return parts.join(": ");
+  return String(cause);
+}
+
+export function getMediaErrorStatusCode(err) {
+  if (!err || typeof err !== "object") return null;
+  if (typeof err.output?.statusCode === "number") return err.output.statusCode;
+  if (typeof err.status === "number") return err.status;
+  if (typeof err.statusCode === "number") return err.statusCode;
+  return null;
+}
+
+export function formatMediaDownloadError(err) {
+  if (!err) return "Unknown media download error";
+  const base = err instanceof Error ? err.message : String(err);
+  const statusCode = getMediaErrorStatusCode(err);
+  const causeSummary = extractErrorCauseSummary(err);
+  const extras = [];
+  if (statusCode && !base.includes(String(statusCode))) {
+    extras.push(`HTTP ${statusCode}`);
+  }
+  if (causeSummary && !base.includes(causeSummary)) {
+    extras.push(causeSummary);
+  }
+  return extras.length > 0 ? `${base} (${extras.join("; ")})` : base;
+}
+
+export function createBaileysMediaLogger(logger = console) {
+  if (logger && typeof logger.child === "function") {
+    try {
+      const child = logger.child({ module: "baileys-media" });
+      if (child && typeof child.info === "function") return child;
+    } catch {}
+  }
+  const base = logger || console;
+  const noop = () => {};
+  return {
+    level: base.level || "info",
+    info: typeof base.info === "function" ? base.info.bind(base) : console.info.bind(console),
+    warn: typeof base.warn === "function" ? base.warn.bind(base) : console.warn.bind(console),
+    error: typeof base.error === "function" ? base.error.bind(base) : console.error.bind(console),
+    debug: typeof base.debug === "function" ? base.debug.bind(base) : noop,
+    trace: typeof base.trace === "function" ? base.trace.bind(base) : noop,
+    child() {
+      return this;
+    }
+  };
+}
+
+function getUnwrappedMediaObj(msg) {
+  const unwrapped = unwrapMessageContent(msg?.message);
+  if (!unwrapped) return null;
+  const ct = getContentType(unwrapped);
+  return ct ? unwrapped[ct] || null : null;
+}
+
 /**
  * Lazy on-demand media downloader: only downloads bytes when requested
  * (for a triggered/active session or via wa_get_media).
  */
-export async function downloadMessageMedia(sock, msg, { tempMediaDir, rootDir, logger = console }) {
+export async function downloadMessageMedia(
+  sock,
+  msg,
+  { tempMediaDir, rootDir, logger = console, downloader = downloadMediaMessage }
+) {
   if (!msg?.message) return null;
   const messageContent = unwrapMessageContent(msg.message);
   if (!messageContent) return null;
@@ -275,12 +378,153 @@ export async function downloadMessageMedia(sock, msg, { tempMediaDir, rootDir, l
     fs.mkdirSync(tempMediaDir, { recursive: true });
   }
 
-  const buffer = await downloadMediaMessage(
-    msg,
-    "buffer",
-    {},
-    { logger: undefined, reuploadRequest: sock?.updateMediaMessage }
-  );
+  const messageId = msg.key?.id || "";
+  const mediaUrl = mediaObj.url || null;
+  const directPath = mediaObj.directPath || null;
+  const rawHost = extractMediaHost(mediaUrl);
+  const hasDirectPath = Boolean(directPath);
+  const useDefaultHostFirst = hasDirectPath && isPlaceholderMediaUrl(mediaUrl);
+  const primaryOpts = useDefaultHostFirst ? { host: DEFAULT_MEDIA_HOST } : {};
+  let usedDefaultHost = useDefaultHostFirst || rawHost === DEFAULT_MEDIA_HOST;
+
+  const baileysLogger = createBaileysMediaLogger(logger);
+  let reuploadAttempted = false;
+  const reuploadRequest =
+    typeof sock?.updateMediaMessage === "function"
+      ? async (targetMsg) => {
+          reuploadAttempted = true;
+          return sock.updateMediaMessage(targetMsg);
+        }
+      : undefined;
+  const baileysCtx = {
+    logger: baileysLogger,
+    reuploadRequest
+  };
+
+  if (useDefaultHostFirst) {
+    logger.debug?.(
+      {
+        messageId,
+        contentType,
+        originalUrl: mediaUrl,
+        overrideHost: DEFAULT_MEDIA_HOST
+      },
+      "[media-store] Placeholder media URL detected; forcing default WhatsApp media host"
+    );
+  }
+
+  let buffer;
+  let lastErr = null;
+  let attemptedHost = useDefaultHostFirst ? DEFAULT_MEDIA_HOST : rawHost || DEFAULT_MEDIA_HOST;
+
+  try {
+    buffer = await downloader(msg, "buffer", primaryOpts, baileysCtx);
+  } catch (err) {
+    lastErr = err;
+    logger.warn?.(
+      {
+        messageId,
+        contentType,
+        mediaUrl,
+        directPath,
+        attemptedHost,
+        statusCode: getMediaErrorStatusCode(err),
+        cause: extractErrorCauseSummary(err),
+        error: formatMediaDownloadError(err)
+      },
+      "[media-store] Initial media download attempt failed"
+    );
+
+    // Fallback 1: retry against DEFAULT_MEDIA_HOST (mmg.whatsapp.net) when directPath is available
+    // and the first attempt used another host from mediaObj.url.
+    if (!usedDefaultHost && hasDirectPath) {
+      usedDefaultHost = true;
+      attemptedHost = DEFAULT_MEDIA_HOST;
+      try {
+        logger.info?.(
+          { messageId, contentType, fallbackHost: DEFAULT_MEDIA_HOST, originalHost: rawHost },
+          "[media-store] Retrying media download with default WhatsApp media host"
+        );
+        buffer = await downloader(msg, "buffer", { host: DEFAULT_MEDIA_HOST }, baileysCtx);
+        lastErr = null;
+      } catch (fallbackErr) {
+        lastErr = fallbackErr;
+        logger.warn?.(
+          {
+            messageId,
+            contentType,
+            mediaUrl,
+            directPath,
+            attemptedHost,
+            statusCode: getMediaErrorStatusCode(fallbackErr),
+            cause: extractErrorCauseSummary(fallbackErr),
+            error: formatMediaDownloadError(fallbackErr)
+          },
+          "[media-store] Fallback host media download attempt failed"
+        );
+      }
+    }
+
+    // Fallback 2: request media re-upload via sock.updateMediaMessage on HTTP 404/410
+    // (also covers Baileys 7 where Boom sets output.statusCode instead of error.status)
+    // or persistent network failure when directPath/url may be stale.
+    if (lastErr && reuploadRequest && !reuploadAttempted) {
+      const statusCode = getMediaErrorStatusCode(lastErr);
+      const isReuploadStatus = statusCode !== null && REUPLOAD_STATUS_CODES.has(statusCode);
+      const isNetworkFailure = statusCode === null;
+      if (isReuploadStatus || isNetworkFailure) {
+        try {
+          logger.info?.(
+            { messageId, contentType, statusCode, reason: formatMediaDownloadError(lastErr) },
+            "[media-store] Requesting media re-upload via sock.updateMediaMessage"
+          );
+          const refreshedMsg = (await reuploadRequest(msg)) || msg;
+          const refreshedMedia = getUnwrappedMediaObj(refreshedMsg) || mediaObj;
+          const retryOpts =
+            refreshedMedia?.directPath && isPlaceholderMediaUrl(refreshedMedia?.url)
+              ? { host: DEFAULT_MEDIA_HOST }
+              : {};
+          attemptedHost =
+            retryOpts.host || extractMediaHost(refreshedMedia?.url) || DEFAULT_MEDIA_HOST;
+          buffer = await downloader(refreshedMsg, "buffer", retryOpts, baileysCtx);
+          lastErr = null;
+        } catch (reuploadErr) {
+          logger.warn?.(
+            {
+              messageId,
+              contentType,
+              mediaUrl,
+              directPath,
+              attemptedHost,
+              statusCode: getMediaErrorStatusCode(reuploadErr),
+              cause: extractErrorCauseSummary(reuploadErr),
+              error: formatMediaDownloadError(reuploadErr)
+            },
+            "[media-store] Media re-upload retry failed"
+          );
+          lastErr = reuploadErr;
+        }
+      }
+    }
+  }
+
+  if (lastErr) {
+    const detailedMessage = formatMediaDownloadError(lastErr);
+    logger.error?.(
+      {
+        messageId,
+        contentType,
+        mediaUrl,
+        directPath,
+        attemptedHost,
+        statusCode: getMediaErrorStatusCode(lastErr),
+        cause: extractErrorCauseSummary(lastErr),
+        error: detailedMessage
+      },
+      "[media-store] Media download failed after all retries"
+    );
+    throw new Error(detailedMessage, { cause: lastErr });
+  }
 
   if (!buffer || buffer.length === 0) return null;
   if (buffer.length > MAX_FILE_BYTES) {
@@ -303,7 +547,7 @@ export async function downloadMessageMedia(sock, msg, { tempMediaDir, rootDir, l
 
   return {
     mediaId,
-    messageId: msg.key?.id || "",
+    messageId,
     mediaType: contentType.replace("Message", ""),
     mimetype,
     fileName: sanitizedFileName,

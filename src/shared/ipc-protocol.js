@@ -3,6 +3,29 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 
+export function formatRpcError(err) {
+  if (!(err instanceof Error)) return String(err);
+  const base = err.message || err.name || "RPC error";
+  const cause = err.cause;
+  if (!cause) return base;
+  let causeText = "";
+  if (typeof cause === "string") {
+    causeText = cause;
+  } else if (typeof cause === "object") {
+    const code = cause.code ? String(cause.code) : "";
+    const msg = cause.message ? String(cause.message) : "";
+    if (code && msg && !msg.includes(code)) {
+      causeText = `${code}: ${msg}`;
+    } else {
+      causeText = msg || code || String(cause);
+    }
+  } else {
+    causeText = String(cause);
+  }
+  if (!causeText || base.includes(causeText)) return base;
+  return `${base} (${causeText})`;
+}
+
 /**
  * Authenticated NDJSON-framed Unix Domain Socket IPC Server (hosted by wa-gateway).
  * Handles RPC requests from agent-daemon and broadcasts gateway events.
@@ -135,7 +158,7 @@ export class IpcServer extends EventEmitter {
           kind: "rpc_res",
           id,
           ok: false,
-          error: err instanceof Error ? err.message : String(err)
+          error: formatRpcError(err)
         });
       }
       return;

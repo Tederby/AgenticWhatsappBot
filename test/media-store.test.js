@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
-import { injectWebpStickerExif, inspectMessageContent } from "../src/gateway/media-store.js";
+import {
+  downloadMessageMedia,
+  formatMediaDownloadError,
+  injectWebpStickerExif,
+  inspectMessageContent,
+  isPlaceholderMediaUrl
+} from "../src/gateway/media-store.js";
+import { formatRpcError } from "../src/shared/ipc-protocol.js";
 
 test("inspectMessageContent preserves first-time group messages piggybacking senderKeyDistributionMessage", () => {
   // 1. Plain conversation + senderKeyDistributionMessage (typical 1st group message from a new user)
@@ -105,4 +115,193 @@ test("injectWebpStickerExif injects VP8X + EXIF packName/author metadata cleanly
   const asUtf8 = enriched.toString("utf-8");
   assert.ok(asUtf8.includes('"sticker-pack-name":"Grup Keren"'));
   assert.ok(asUtf8.includes('"sticker-pack-publisher":"Andri"'));
+});
+
+test("isPlaceholderMediaUrl identifies WhatsApp Web stub URLs like https://a.whatsapp.net", () => {
+  assert.equal(isPlaceholderMediaUrl("https://a.whatsapp.net"), true);
+  assert.equal(isPlaceholderMediaUrl("https://a.whatsapp.net/"), true);
+  assert.equal(isPlaceholderMediaUrl("https://mmg.whatsapp.net"), true);
+  assert.equal(isPlaceholderMediaUrl(""), true);
+  assert.equal(isPlaceholderMediaUrl("not-a-url"), true);
+  assert.equal(
+    isPlaceholderMediaUrl(
+      "https://mmg.whatsapp.net/v/t62.15575-24/798438106_n.enc?ccb=11-4&oh=01_abc"
+    ),
+    false
+  );
+  assert.equal(
+    isPlaceholderMediaUrl(
+      "https://media.fcgk10-1.fna.whatsapp.net/v/t62.15575-24/12345_n.enc?oh=01_xyz"
+    ),
+    false
+  );
+});
+
+test("downloadMessageMedia overrides placeholder a.whatsapp.net host to mmg.whatsapp.net and passes valid logger", async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "media-store-test-"));
+  try {
+    const calls = [];
+    const fakeDownloader = async (msg, type, opts, ctx) => {
+      calls.push({ type, opts, hasLoggerInfo: typeof ctx?.logger?.info === "function" });
+      return Buffer.from("RIFF\x10\x00\x00\x00WEBPVP8 ", "binary");
+    };
+
+    const msg = {
+      key: { id: "3EB047C3336E6FA5E2D75B", remoteJid: "628111@s.whatsapp.net", fromMe: true },
+      message: {
+        stickerMessage: {
+          url: "https://a.whatsapp.net",
+          directPath: "/v/t62.15575-24/944350354_n.enc?ccb=11-4",
+          mimetype: "image/webp",
+          fileLength: "16"
+        }
+      }
+    };
+
+    const res = await downloadMessageMedia(
+      { updateMediaMessage: async (m) => m },
+      msg,
+      { tempMediaDir: tempDir, rootDir: tempDir, logger: { warn() {}, error() {}, info() {}, debug() {} }, downloader: fakeDownloader }
+    );
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].opts.host, "mmg.whatsapp.net");
+    assert.equal(calls[0].hasLoggerInfo, true);
+    assert.equal(res.mediaType, "sticker");
+    assert.equal(res.messageId, "3EB047C3336E6FA5E2D75B");
+    assert.ok(fs.existsSync(res.absolutePath));
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("downloadMessageMedia retries with mmg.whatsapp.net when non-default host throws fetch failed", async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "media-store-retry-"));
+  try {
+    const attempts = [];
+    const fakeDownloader = async (_msg, _type, opts) => {
+      attempts.push(opts);
+      if (!opts.host) {
+        const cause = Object.assign(new Error("getaddrinfo ENOTFOUND media.bad.whatsapp.net"), {
+          code: "ENOTFOUND"
+        });
+        throw new TypeError("fetch failed", { cause });
+      }
+      return Buffer.from("decrypted-webp-bytes");
+    };
+
+    const msg = {
+      key: { id: "3EB0RETRY1", remoteJid: "628111@s.whatsapp.net" },
+      message: {
+        imageMessage: {
+          url: "https://media.bad.whatsapp.net/v/t62.7118-24/sample.enc?oh=1",
+          directPath: "/v/t62.7118-24/sample.enc?oh=1",
+          mimetype: "image/jpeg",
+          fileLength: "20"
+        }
+      }
+    };
+
+    const logs = { warn: [], info: [], error: [] };
+    const logger = {
+      warn: (meta, text) => logs.warn.push({ meta, text }),
+      info: (meta, text) => logs.info.push({ meta, text }),
+      error: (meta, text) => logs.error.push({ meta, text }),
+      debug: () => {}
+    };
+
+    const res = await downloadMessageMedia({}, msg, {
+      tempMediaDir: tempDir,
+      rootDir: tempDir,
+      logger,
+      downloader: fakeDownloader
+    });
+
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].host, undefined);
+    assert.equal(attempts[1].host, "mmg.whatsapp.net");
+    assert.equal(res.sizeBytes, Buffer.byteLength("decrypted-webp-bytes"));
+    assert.equal(logs.warn.length, 1);
+    assert.ok(logs.warn[0].meta.cause.includes("ENOTFOUND"));
+    assert.equal(logs.warn[0].meta.directPath, "/v/t62.7118-24/sample.enc?oh=1");
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("downloadMessageMedia triggers sock.updateMediaMessage on Boom HTTP 404/410 and preserves cause on final failure", async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "media-store-reupload-"));
+  try {
+    let reuploadCalls = 0;
+    let downloadCalls = 0;
+    const sock = {
+      updateMediaMessage: async (m) => {
+        reuploadCalls++;
+        return {
+          ...m,
+          message: {
+            stickerMessage: {
+              ...m.message.stickerMessage,
+              url: "https://mmg.whatsapp.net/v/t62.15575-24/refreshed.enc?oh=2",
+              directPath: "/v/t62.15575-24/refreshed.enc?oh=2"
+            }
+          }
+        };
+      }
+    };
+
+    const fakeDownloader = async (m) => {
+      downloadCalls++;
+      if (downloadCalls === 1) {
+        const boomLike = new Error("Failed to fetch stream");
+        boomLike.output = { statusCode: 410 };
+        throw boomLike;
+      }
+      assert.equal(m.message.stickerMessage.directPath, "/v/t62.15575-24/refreshed.enc?oh=2");
+      return Buffer.from("refreshed-sticker");
+    };
+
+    const msg = {
+      key: { id: "3EB0REUPLOAD1", remoteJid: "628111@s.whatsapp.net" },
+      message: {
+        stickerMessage: {
+          url: "https://mmg.whatsapp.net/v/t62.15575-24/expired.enc?oh=1",
+          directPath: "/v/t62.15575-24/expired.enc?oh=1",
+          mimetype: "image/webp"
+        }
+      }
+    };
+
+    const res = await downloadMessageMedia(sock, msg, {
+      tempMediaDir: tempDir,
+      rootDir: tempDir,
+      logger: { warn() {}, info() {}, error() {}, debug() {} },
+      downloader: fakeDownloader
+    });
+
+    assert.equal(reuploadCalls, 1);
+    assert.equal(downloadCalls, 2);
+    assert.equal(res.sizeBytes, Buffer.byteLength("refreshed-sticker"));
+
+    // Verify error cause formatting when all retries fail
+    const rootCause = Object.assign(new Error("connect ETIMEDOUT 1.2.3.4:443"), { code: "ETIMEDOUT" });
+    const fetchErr = new TypeError("fetch failed", { cause: rootCause });
+    assert.ok(formatMediaDownloadError(fetchErr).includes("ETIMEDOUT"));
+    assert.ok(formatRpcError(fetchErr).includes("ETIMEDOUT"));
+
+    await assert.rejects(
+      () =>
+        downloadMessageMedia({}, msg, {
+          tempMediaDir: tempDir,
+          rootDir: tempDir,
+          logger: { warn() {}, info() {}, error() {}, debug() {} },
+          downloader: async () => {
+            throw fetchErr;
+          }
+        }),
+      /fetch failed.*ETIMEDOUT/
+    );
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 });
