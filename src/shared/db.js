@@ -318,6 +318,27 @@ export class BotDatabase {
       CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_logs(actor_jid, timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_logs(target_chat_jid, timestamp DESC);
+
+      CREATE TABLE IF NOT EXISTS approval_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        slot_no INTEGER,
+        status TEXT NOT NULL DEFAULT 'pending',
+        requester_jid TEXT,
+        requester_role TEXT NOT NULL,
+        source_chat_jid TEXT,
+        source_session_id TEXT,
+        action_type TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        veto_reason TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_approval_status_exp
+        ON approval_requests(status, expires_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_approval_source_chat
+        ON approval_requests(source_chat_jid, status);
     `);
 
     // Idempotent non-destructive migration for existing v2.0 databases
@@ -329,6 +350,53 @@ export class BotDatabase {
     if (!sessionCols.some((c) => c.name === "session_tier")) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN session_tier TEXT NOT NULL DEFAULT 'sandboxed'`);
     }
+    const approvalCols = this.db.prepare(`PRAGMA table_info(approval_requests)`).all();
+    if (!approvalCols.some((c) => c.name === "slot_no")) {
+      this.db.exec(`ALTER TABLE approval_requests ADD COLUMN slot_no INTEGER`);
+    }
+    const nowMigrate = Date.now();
+    this.db
+      .prepare(
+        `UPDATE approval_requests
+         SET status = 'expired', resolved_at = COALESCE(resolved_at, ?)
+         WHERE status = 'pending' AND expires_at <= ?`
+      )
+      .run(nowMigrate, nowMigrate);
+    const activeWithoutSlot = this.db
+      .prepare(
+        `SELECT id FROM approval_requests
+         WHERE status IN ('pending', 'granted') AND slot_no IS NULL
+         ORDER BY id ASC`
+      )
+      .all();
+    if (activeWithoutSlot.length > 0) {
+      const usedRows = this.db
+        .prepare(
+          `SELECT slot_no FROM approval_requests
+           WHERE status IN ('pending', 'granted') AND slot_no IS NOT NULL`
+        )
+        .all();
+      const usedSlots = new Set(usedRows.map((r) => Number(r.slot_no)));
+      let nextSlot = 1;
+      const updSlot = this.db.prepare(`UPDATE approval_requests SET slot_no = ? WHERE id = ?`);
+      for (const r of activeWithoutSlot) {
+        while (usedSlots.has(nextSlot)) nextSlot++;
+        updSlot.run(nextSlot, r.id);
+        usedSlots.add(nextSlot);
+        nextSlot++;
+      }
+    }
+    this.db.exec(`
+      UPDATE approval_requests
+      SET slot_no = id
+      WHERE slot_no IS NULL AND status NOT IN ('pending', 'granted');
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_approval_active_slot
+        ON approval_requests(slot_no)
+        WHERE status IN ('pending', 'granted');
+      CREATE INDEX IF NOT EXISTS idx_approval_slot_latest
+        ON approval_requests(slot_no, id DESC);
+    `);
   }
 
   close() {
@@ -1977,6 +2045,248 @@ export class BotDatabase {
       .all(...params, safeLimit);
   }
 
+  // ---------------------------------------------------------------------------
+  // Owner Approval Gate (`approval_requests`) — Immutable Snapshot & Atomic Claim
+  // ---------------------------------------------------------------------------
+  _formatApprovalRow(row) {
+    if (!row) return null;
+    let payload = null;
+    if (row.payload_json) {
+      try {
+        payload = JSON.parse(row.payload_json);
+      } catch {}
+    }
+    return {
+      id: Number(row.id),
+      slotNo:
+        row.slot_no !== null && row.slot_no !== undefined ? Number(row.slot_no) : Number(row.id),
+      status: row.status,
+      requesterJid: row.requester_jid || null,
+      requesterRole: row.requester_role,
+      sourceChatJid: row.source_chat_jid || null,
+      sourceSessionId: row.source_session_id || null,
+      actionType: row.action_type,
+      summary: row.summary,
+      payloadJson: row.payload_json,
+      payload,
+      vetoReason: row.veto_reason || null,
+      createdAt: Number(row.created_at),
+      expiresAt: Number(row.expires_at),
+      resolvedAt: row.resolved_at !== null && row.resolved_at !== undefined ? Number(row.resolved_at) : null
+    };
+  }
+
+  /**
+   * Allocates the smallest positive sequential slot number (1, 2, 3...) not currently
+   * occupied by any active (`pending` or in-flight `granted`) approval request.
+   * Once a request becomes `executed`, `failed`, `vetoed`, or `expired`, its slot is freed.
+   */
+  _allocateApprovalSlotNo(now = Date.now()) {
+    this.expireStaleApprovals(now);
+    const rows = this.db
+      .prepare(
+        `SELECT slot_no FROM approval_requests
+         WHERE status IN ('pending', 'granted') AND slot_no IS NOT NULL`
+      )
+      .all();
+    const used = new Set(rows.map((r) => Number(r.slot_no)));
+    let slot = 1;
+    while (used.has(slot)) slot++;
+    return slot;
+  }
+
+  createApprovalRequest({
+    requesterJid = null,
+    requesterRole = "agent",
+    sourceChatJid = null,
+    sourceSessionId = null,
+    actionType,
+    summary,
+    payload = null,
+    payloadJson = null,
+    ttlMs = 20 * 60 * 1000,
+    now = Date.now(),
+    expiresAt = null
+  }) {
+    const validRoles = new Set(["mod", "user", "agent"]);
+    const normRole = String(requesterRole || "agent").trim().toLowerCase();
+    if (!validRoles.has(normRole)) {
+      throw new Error(`Invalid requester_role: '${requesterRole}'`);
+    }
+    const cleanActionType = String(actionType || "").trim();
+    if (!cleanActionType) {
+      throw new Error("actionType is required");
+    }
+    const cleanSummary = String(summary || "").trim().slice(0, 300);
+    if (!cleanSummary) {
+      throw new Error("summary is required");
+    }
+    const serializedPayload =
+      typeof payloadJson === "string"
+        ? payloadJson
+        : JSON.stringify(payload !== null && payload !== undefined ? payload : {});
+    const createdAt = Number(now) || Date.now();
+    const effectiveExpiresAt =
+      expiresAt !== null && expiresAt !== undefined
+        ? Number(expiresAt)
+        : createdAt + Math.max(1000, Number(ttlMs) || 20 * 60 * 1000);
+
+    const slotNo = this._allocateApprovalSlotNo(createdAt);
+
+    const res = this.db
+      .prepare(
+        `INSERT INTO approval_requests (
+           slot_no, status, requester_jid, requester_role, source_chat_jid, source_session_id,
+           action_type, summary, payload_json, veto_reason, created_at, expires_at, resolved_at
+         ) VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)`
+      )
+      .run(
+        slotNo,
+        requesterJid ? String(requesterJid).trim().toLowerCase() : null,
+        normRole,
+        sourceChatJid ? String(sourceChatJid).trim().toLowerCase() : null,
+        sourceSessionId ? String(sourceSessionId).trim() : null,
+        cleanActionType,
+        cleanSummary,
+        serializedPayload,
+        createdAt,
+        effectiveExpiresAt
+      );
+
+    return this.getApprovalRequest(Number(res.lastInsertRowid));
+  }
+
+  getApprovalRequest(id) {
+    const numId = Number.parseInt(String(id), 10);
+    if (!Number.isFinite(numId) || numId <= 0) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM approval_requests WHERE id = ? LIMIT 1`)
+      .get(numId);
+    return this._formatApprovalRow(row);
+  }
+
+  getApprovalRequestBySlot(slotNo) {
+    const numSlot = Number.parseInt(String(slotNo), 10);
+    if (!Number.isFinite(numSlot) || numSlot <= 0) return null;
+    const active = this.db
+      .prepare(
+        `SELECT * FROM approval_requests
+         WHERE slot_no = ? AND status IN ('pending', 'granted')
+         ORDER BY id DESC
+         LIMIT 1`
+      )
+      .get(numSlot);
+    if (active) return this._formatApprovalRow(active);
+
+    const latest = this.db
+      .prepare(
+        `SELECT * FROM approval_requests
+         WHERE slot_no = ?
+         ORDER BY id DESC
+         LIMIT 1`
+      )
+      .get(numSlot);
+    return this._formatApprovalRow(latest);
+  }
+
+  listPendingApprovals(now = Date.now(), { limit = 50 } = {}) {
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 200));
+    const nowTs = Number(now) || Date.now();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM approval_requests
+         WHERE status = 'pending' AND expires_at > ?
+         ORDER BY COALESCE(slot_no, id) ASC, id ASC
+         LIMIT ?`
+      )
+      .all(nowTs, safeLimit);
+    return rows.map((r) => this._formatApprovalRow(r));
+  }
+
+  countPendingApprovals({ sourceChatJid = null, requesterJid = null, now = Date.now() } = {}) {
+    const nowTs = Number(now) || Date.now();
+    const conditions = ["status = 'pending'", "expires_at > ?"];
+    const params = [nowTs];
+    if (sourceChatJid) {
+      conditions.push("lower(source_chat_jid) = ?");
+      params.push(String(sourceChatJid).trim().toLowerCase());
+    }
+    if (requesterJid) {
+      conditions.push("lower(requester_jid) = ?");
+      params.push(String(requesterJid).trim().toLowerCase());
+    }
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM approval_requests WHERE ${conditions.join(" AND ")}`)
+      .get(...params);
+    return Number(row?.cnt || 0);
+  }
+
+  /**
+   * Atomically claims a pending, non-expired approval request by its active sequential slotNo.
+   * Prevents double-execution when Owner sends `!gate <no> grant` twice.
+   */
+  claimApprovalForGrant(slotNo, now = Date.now()) {
+    const numSlot = Number.parseInt(String(slotNo), 10);
+    if (!Number.isFinite(numSlot) || numSlot <= 0) return null;
+    const nowTs = Number(now) || Date.now();
+    const row = this.db
+      .prepare(
+        `UPDATE approval_requests
+         SET status = 'granted', resolved_at = ?
+         WHERE slot_no = ? AND status = 'pending' AND expires_at > ?
+         RETURNING *`
+      )
+      .get(nowTs, numSlot, nowTs);
+    return this._formatApprovalRow(row);
+  }
+
+  vetoApprovalRequest(slotNo, reason = null, now = Date.now()) {
+    const numSlot = Number.parseInt(String(slotNo), 10);
+    if (!Number.isFinite(numSlot) || numSlot <= 0) return null;
+    const nowTs = Number(now) || Date.now();
+    const cleanReason = reason ? String(reason).trim().slice(0, 300) : null;
+    const row = this.db
+      .prepare(
+        `UPDATE approval_requests
+         SET status = 'vetoed', veto_reason = ?, resolved_at = ?
+         WHERE slot_no = ? AND status = 'pending' AND expires_at > ?
+         RETURNING *`
+      )
+      .get(cleanReason, nowTs, numSlot, nowTs);
+    return this._formatApprovalRow(row);
+  }
+
+  markApprovalResult(id, status, now = Date.now()) {
+    const numId = Number.parseInt(String(id), 10);
+    if (!Number.isFinite(numId) || numId <= 0) return null;
+    const normStatus = String(status || "").trim().toLowerCase();
+    if (normStatus !== "executed" && normStatus !== "failed") {
+      throw new Error(`Invalid terminal approval status: '${status}' (expected 'executed' or 'failed')`);
+    }
+    const nowTs = Number(now) || Date.now();
+    const row = this.db
+      .prepare(
+        `UPDATE approval_requests
+         SET status = ?, resolved_at = ?
+         WHERE id = ? AND status = 'granted'
+         RETURNING *`
+      )
+      .get(normStatus, nowTs, numId);
+    return this._formatApprovalRow(row);
+  }
+
+  expireStaleApprovals(now = Date.now()) {
+    const nowTs = Number(now) || Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE approval_requests
+         SET status = 'expired', resolved_at = ?
+         WHERE status = 'pending' AND expires_at <= ?`
+      )
+      .run(nowTs, nowTs);
+    return Number(res.changes || 0);
+  }
+
   getSystemSetting(key, defaultValue = null) {
     const row = this.db
       .prepare(`SELECT value FROM system_settings WHERE key = ? LIMIT 1`)
@@ -2071,6 +2381,10 @@ export class BotDatabase {
       this.db.prepare(`SELECT COUNT(*) AS c FROM blocked_users`).get()?.c || 0;
     const auditLogs =
       this.db.prepare(`SELECT COUNT(*) AS c FROM audit_logs`).get()?.c || 0;
+    const pendingApprovals =
+      this.db
+        .prepare(`SELECT COUNT(*) AS c FROM approval_requests WHERE status = 'pending' AND expires_at > ?`)
+        .get(Date.now())?.c || 0;
     return {
       messages,
       activeSessions,
@@ -2083,7 +2397,8 @@ export class BotDatabase {
       chats,
       activeMods,
       blockedUsers,
-      auditLogs
+      auditLogs,
+      pendingApprovals
     };
   }
 }

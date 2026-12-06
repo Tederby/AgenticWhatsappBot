@@ -40,6 +40,12 @@ import { AgyProcessPool } from "./agy-pool.js";
 import { SessionManager } from "./session-manager.js";
 import { MessageScheduler } from "./scheduler.js";
 import { OwnerAlertNotifier } from "./owner-alerts.js";
+import {
+  ApprovalGate,
+  formatApprovalDetailMessage,
+  formatPendingApprovalsMessage,
+  parseGateCommandArgs
+} from "./approval-gate.js";
 import { routeIncomingMessage } from "./router.js";
 import {
   handleGroupParticipantsUpdate,
@@ -119,6 +125,17 @@ const scheduler = new MessageScheduler({
   logger
 });
 
+const approvalGate = new ApprovalGate({
+  db,
+  config,
+  gatewayCall,
+  ownerAlerts,
+  getSessionManager: () => sessionManager,
+  scheduler,
+  isPausedFn: () => (sessionManager ? sessionManager.isPaused() : true),
+  logger
+});
+
 const bridgeServer = new BridgeServer({
   config,
   db,
@@ -127,6 +144,7 @@ const bridgeServer = new BridgeServer({
   scheduler,
   getSessionManager: () => sessionManager,
   ownerAlerts,
+  approvalGate,
   logger
 });
 
@@ -248,6 +266,7 @@ async function handleBuiltinCommand(msg, route) {
       lines.push(`• ${sharedCmds} \`<prompt>\` — Sesi elevated terbuka (🔓, per-turn enforcement deterministik untuk non-owner).`);
       lines.push(`• \`${p}chats [group|dm|muted|whitelisted|query]\` / \`${p}groups [query]\` — Direktori JID semua chat & grup.`);
       lines.push(`• \`${p}mod [list|add <nomor/@tag> [global|<jid,...>]|scope <nomor> <global|jid,...>|remove <nomor>]\` — Kelola Mod Bot.`);
+      lines.push(`• \`${p}gate [<id> grant|<id> veto [alasan]|<id>]\` — Owner Approval Gate untuk permintaan eskalasi Mod/Agent.`);
       lines.push(`• \`${p}audit [limit] [denied|<aksi>]\` & \`${p}alerts [on|off]\` — Jejak audit & alert proaktif ke DM Owner.`);
       lines.push(`• \`${p}model [--chat <jid>] [nama|low|medium|high|reset|list]\` — Atur model per chat.`);
       lines.push(`• \`${p}ttl [off|<durasi>|reset]\` — Atur TTL idle sesi secara live.`);
@@ -491,6 +510,75 @@ async function handleBuiltinCommand(msg, route) {
     return;
   }
 
+  if (command === "gate") {
+    if (!isOwner) return;
+    const parsedGate = parseGateCommandArgs(args);
+
+    if (parsedGate.subcommand === "list") {
+      const pending = approvalGate.listPending();
+      await reply(formatPendingApprovalsMessage(pending, { prefix }));
+      return;
+    }
+
+    if (parsedGate.subcommand === "info") {
+      const req = approvalGate.getRequest(parsedGate.id);
+      if (!req) {
+        await reply(`ℹ️ Request #${parsedGate.id} tidak ditemukan.`);
+        return;
+      }
+      await reply(formatApprovalDetailMessage(req, { prefix }));
+      return;
+    }
+
+    if (parsedGate.subcommand === "grant") {
+      const res = approvalGate.grantRequest(parsedGate.id, {
+        ownerJid: msg.senderJid || msg.senderLid,
+        ownerName: msg.senderName,
+        ownerChatJid: msg.chatJid
+      });
+      if (!res.ok) {
+        await reply(`⚠️ ${res.error}`);
+        return;
+      }
+      const displayNo = res.request.slotNo ?? res.request.id;
+      await reply(
+        `✅ *Request #${displayNo} disetujui!*\n• *Tipe:* \`${res.request.actionType}\`\n• *Ringkasan:* ${res.request.summary}\n_Eksekusi sedang berjalan secara async di background..._`
+      );
+      return;
+    }
+
+    if (parsedGate.subcommand === "veto") {
+      const res = await approvalGate.vetoRequest(parsedGate.id, {
+        reason: parsedGate.reason,
+        ownerJid: msg.senderJid || msg.senderLid,
+        ownerName: msg.senderName,
+        ownerChatJid: msg.chatJid
+      });
+      if (!res.ok) {
+        await reply(`⚠️ ${res.error}`);
+        return;
+      }
+      const displayNo = res.request.slotNo ?? res.request.id;
+      await reply(
+        `🛑 *Request #${displayNo} ditolak (veto).*${
+          parsedGate.reason ? `\n• *Alasan:* ${parsedGate.reason}` : ""
+        }`
+      );
+      return;
+    }
+
+    await reply(
+      [
+        `ℹ️ *Penggunaan Owner Approval Gate (\`${prefix}gate\`):*`,
+        `• \`${prefix}gate\` — Daftar request \`pending\` yang masih aktif`,
+        `• \`${prefix}gate <id>\` — Lihat detail & snapshot payload request`,
+        `• \`${prefix}gate <id> grant\` — Setujui & eksekusi async di background`,
+        `• \`${prefix}gate <id> veto [alasan]\` — Tolak request & beri notifikasi ke asal`
+      ].join("\n")
+    );
+    return;
+  }
+
   if (command === "alerts") {
     const sub = args.trim().toLowerCase();
     if (!sub || sub === "status") {
@@ -577,7 +665,7 @@ async function handleBuiltinCommand(msg, route) {
         `• *Standby Pool:* Sandboxed=${st.daemon.pool.sandboxedStandbyReady ? "🔥 Ready" : "idle"} | Mod=${st.daemon.pool.modStandbyReady ? "🔥 Ready" : "idle"} | Elevated=${st.daemon.pool.elevatedStandbyReady ? "🔥 Ready" : "idle"}`
       );
       lines.push(
-        `• *Agy History & Alerts:* mode=${config.agyHistoryMode} | tracked=${st.daemon.trackedAgySessions} | msg=${st.database.messages} | alerts=${st.daemon.ownerAlertsEnabled ? "ON" : "OFF"}`
+        `• *Agy History & Alerts:* mode=${config.agyHistoryMode} | tracked=${st.daemon.trackedAgySessions} | msg=${st.database.messages} | alerts=${st.daemon.ownerAlertsEnabled ? "ON" : "OFF"} | gatePending=${st.database.pendingApprovals || 0}`
       );
     }
 
@@ -1232,6 +1320,7 @@ ipcClient.on("event", async (eventName, payload) => {
 const maintenanceInterval = setInterval(() => {
   try {
     const gcCount = db.gcExpiredSessions(config.expiredRetentionMs);
+    const expiredGates = approvalGate.expireStale();
     const prunedRaw = db.pruneOldRawPayloads();
     const activeIds = sessionManager.getActiveConversationIds();
     const pruned =
@@ -1240,9 +1329,15 @@ const maintenanceInterval = setInterval(() => {
         : { prunedCount: 0 };
     const staleDirs = historyCleaner.cleanupStaleSessionDirs(sessionManager.getActiveSandboxDirs());
 
-    if (gcCount > 0 || prunedRaw > 0 || pruned.prunedCount > 0 || staleDirs > 0) {
+    if (gcCount > 0 || expiredGates > 0 || prunedRaw > 0 || pruned.prunedCount > 0 || staleDirs > 0) {
       logger.info(
-        { gcExpired: gcCount, prunedRawPayloads: prunedRaw, prunedAgy: pruned.prunedCount, staleSandboxDirs: staleDirs },
+        {
+          gcExpired: gcCount,
+          expiredApprovals: expiredGates,
+          prunedRawPayloads: prunedRaw,
+          prunedAgy: pruned.prunedCount,
+          staleSandboxDirs: staleDirs
+        },
         "[agent-daemon] 24/7 hygiene sweep completed"
       );
     }
@@ -1259,7 +1354,9 @@ async function shutdown(signal) {
   logger.info({ signal }, "[agent-daemon] Shutting down cleanly...");
   clearInterval(maintenanceInterval);
   scheduler.stop();
+  approvalGate.stop();
   ipcClient.close();
+  await approvalGate.waitForPendingExecutions();
   await sessionManager.shutdownAll();
   await bridgeServer.close();
   db.close();
@@ -1273,6 +1370,7 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
   historyCleaner.cleanupStaleSessionDirs([]);
   await bridgeServer.start();
   scheduler.start();
+  approvalGate.start();
   ipcClient.start();
   logger.info(
     {

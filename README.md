@@ -25,8 +25,8 @@ Dirancang untuk dua tujuan utama:
   - Instan: reaksi `⏳` + indikator mengetik (`composing`) berbasis `turnId` yang tidak mati saat bot mengirim multi-pesan.
   - Respon cepat (<3 detik): langsung kirim jawaban tanpa bubble tambahan.
   - Tugas lama: muncul 1 progress bubble yang di-edit live mengikuti `step_update` `agy`. Saat selesai, bubble di-**edit jadi jawaban akhir** (jika output teks murni) atau otomatis di-**delete** (jika output berupa upload file/media atau multi-pesan). Pesan panjang (>3.800 karakter) di-chunk otomatis tanpa merusak blok kode.
-- **36 Native Baileys-Aware MCP Tools, Discovery, Control Plane, Active Memory & 24/7 Scheduler:**
-  - **Chat Discovery & Control Plane (Owner & Mod Bot):** `wa_list_chats`, `wa_list_groups`, `wa_admin_settings`, `wa_admin_sessions`, `wa_admin_roles` (Owner-only), `wa_admin_audit` — memungkinkan pengelolaan lintas-chat langsung dari DM tanpa perlu menghafal JID atau datang ke chat target.
+- **37 Native Baileys-Aware MCP Tools, Discovery, Control Plane, Owner Approval Gate, Active Memory & 24/7 Scheduler:**
+  - **Chat Discovery, Control Plane & Owner Approval Gate (Owner & Mod Bot):** `wa_list_chats`, `wa_list_groups`, `wa_admin_settings`, `wa_admin_sessions`, `wa_admin_roles` (Owner-only), `wa_admin_audit`, serta `wa_request_approval` (eskalasi async ke `!gate` dengan snapshot payload *immutable*) — memungkinkan pengelolaan lintas-chat langsung dari DM serta persetujuan atomik Owner tanpa memblokir turn.
   - **Per-Chat Isolated Active Memory:** `wa_memory_recall`, `wa_memory_list`, `wa_memory_save`, `wa_memory_delete` — memori khusus per chat/grup (dengan dukungan parameter `chatJid` lintas-chat untuk Owner & Mod dalam scope) tanpa pernah bocor lintas grup pada user sandboxed.
   - **24/7 Scheduled Reminders:** `wa_schedule_message`, `wa_list_schedules`, `wa_cancel_schedule` (`once`/`daily`/`weekly`, aman saat gateway pause, dan otomatis dibatalkan bila chat di-mute atau pembuat diblokir).
   - **Story Grup untuk Semua Member (Solusi Sub-Grup Komunitas):** `wa_send_group_status` terbuka untuk seluruh member grup (default non-caption, cooldown 3 menit/user & 6/jam/grup, dapat diubah live via `!groupstatus`).
@@ -36,7 +36,7 @@ Dirancang untuk dua tujuan utama:
   - **Sandboxed (`📦` — Default di DM & Grup):** Broad Read-Only non-sensitif (dapur bot `src/`, `.agents/`, `.env`, `data/`, `auth_info/`, `temp/media/`, `.ssh`, `.gemini` 100% DENY), Write hanya di `sandbox/sessions/<sessionId>`, dan env worker di-scrub otomatis.
   - **Mod Bot (`🛡️` — `!eai` / `!eagent`):** Dikelola Owner di SQLite via `!mod add/scope/remove` (global non-DM-Owner atau scoped per daftar chat). Dapat menjalankan moderasi harian (`!mute`, `!blockuser` user biasa, `!memory`, `!schedules`, `!trigger`, `!chats`, `!status`, `!end` sesi non-owner) dan broad read-only di luar sandbox, namun **100% dilarang deterministik menyentuh dapur/kode bot, DM pribadi Owner, `!admin`/`!sudo`/`!sadmin`, maupun setting global Owner**.
   - **Owner Bot (`🔒` `!admin` & `🔓` `!eai`/`!sadmin`/`!sudo`):** Akar kepercayaan *immutable* dari `.env`. Pada sesi Shared Elevated (`!eai`), **BridgeServer & `PreToolUse` Hook menegakkan rumus `effectiveTier = min(sessionTier, turnRole)` pada setiap turn** (non-owner otomatis turun ke `sandboxed` + shell/write diblokir deterministik; tidak lagi bergantung pada prompt LLM).
-  - **Audit Trail & Proactive DM Alerts:** Semua aksi lintas-chat, moderasi Mod Bot, blokir hook, dan upaya eskalasi dicatat ke SQLite `audit_logs` (`!audit`) serta mengirim alert ter-throttle ke DM Owner (`!alerts on|off`).
+  - **Owner Approval Gate (`!gate`) & Audit/Alerts:** Mod Bot atau Agent yang mentok boundary/RBAC dapat mengajukan permintaan bersnapshot *immutable* melalui `wa_request_approval` (`POST /request-approval`), yang mengirim alert ke DM Owner dengan nomor urut slot aktif (`#1`, `#2`, ... yang otomatis bebas kembali setelah selesai/ditolak/expired). Owner menyetujui (`!gate <no> grant`, klaim atomik + eksekusi async di background) atau menolak (`!gate <no> veto [alasan]`). Seluruh aksi lintas-chat, moderasi Mod Bot, blokir hook, upaya eskalasi, dan lifecycle approval gate dicatat ke SQLite `audit_logs` (`!audit`) serta mengirim alert ke DM Owner (`!alerts on|off`).
   - **Kontrol Live Lintas-Chat (`--chat <jid>`):** Mendukung `!mute`, `!unmute`, `!model`, `!access`, `!groupstatus`, `!memory`, `!schedules`, `!trigger` langsung dari DM. Owner tetap bisa memicu AI di chat yang di-`!mute` (konsisten dengan mode `whitelist`) dan mendapat reserved slot sesi (`+1`).
 - **Compact Overview & History `agy` Bersih 24/7:**
   - Sebelum sesi di-purge karena TTL, agent membuat ringkasan mikro (≤350 karakter) ke SQLite `session_overviews` (di-expose secara *lazy* agar tidak boros token).
@@ -130,6 +130,7 @@ Semua perintah mendukung prefix `!`, `.`, atau `/` (contoh: `!model`, `/model`, 
 | `!status` / `!sessions` | Mod (scope) / Owner | Menampilkan status gateway, sesi aktif (beserta `chatJid` & badge tier), pool, dan statistik DB. |
 | `!audit [limit] [denied\|<aksi>]` | Mod (milik sendiri) / Owner (semua) | Melihat jejak audit aksi lintas-chat, moderasi, dan blokir keamanan. |
 | `!mod [list\|add\|scope\|remove]` | Owner | Mengelola daftar dan scope Mod Bot di SQLite secara live. |
+| `!gate [<no>\|<no> grant\|<no> veto [alasan]]` | Owner | Owner Approval Gate: daftar request `pending` (nomor urut aktif), lihat snapshot payload, setujui (eksekusi async), atau tolak. |
 | `!alerts [on\|off\|status]` | Owner | Mengaktifkan/menonaktifkan alert keamanan & aksi Mod proaktif ke DM Owner. |
 | `!model [--chat <jid>] [nama\|low\|medium\|high\|reset\|list]` | Owner | Melihat/mengubah model AI **independen per chat**. |
 | `!ttl [off\|<durasi>\|reset]` | Owner | Mengatur TTL idle sesi secara live. |
@@ -154,8 +155,8 @@ npm test                    # Jalankan automated test suite (node --test)
 | :--- | :--- |
 | `src/shared/` | Konfigurasi `zod` (`config.js`), Pino logger (`logger.js`), SQLite WAL + FTS5 (`db.js`), dan protokol Unix Socket IPC (`ipc-protocol.js`). |
 | `src/gateway/` | **Process 1 (`wa-gateway`):** Baileys v7 socket, SQLite Auth Store, adaptive `bot_mode` & JID/LID resolver, lazy media + async `ffmpeg`, presence manager, RPC actions, dan logout guard. |
-| `src/agent-daemon/` | **Process 2 (`agent-daemon`):** Multi-prefix router, parallel session manager + sliding TTL, pre-warm `agy` pool, hybrid feedback controller, Bearer-token HTTP bridge, dan 24/7 history cleaner. |
-| `src/mcp/` | Stdio MCP server v2 (`wa-mcp-server.js`) dengan 30 tools Baileys-aware. |
+| `src/agent-daemon/` | **Process 2 (`agent-daemon`):** Multi-prefix router, parallel session manager + sliding TTL, pre-warm `agy` pool, hybrid feedback controller, Bearer-token HTTP bridge, Owner Approval Gate (`approval-gate.js`), dan 24/7 history cleaner. |
+| `src/mcp/` | Stdio MCP server v2 (`wa-mcp-server.js`) dengan 37 tools Baileys-aware (termasuk Control Plane & `wa_request_approval`). |
 | `src/cli/` | Utilitas CLI operasional (`relogin.js`, `doctor.js`, `flush.js`). |
 | `data/` | Data runtime terisolasi: `bot.db` (chat FTS5, sesi, setting), `wa-auth.db` (kredensial Baileys), `gateway.sock`, `ipc.secret`, dan `logged-out.json`. |
 | `sandbox/` | Workspace kerja agent: `sandbox/sessions/<sessionId>` (ephemeral per sesi) dan `sandbox/projects/` (persisten Owner). |

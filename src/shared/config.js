@@ -220,6 +220,10 @@ const ConfigSchema = z.object({
   ownerAlertsEnabled: z.boolean(),
   ownerAlertThrottleMs: z.number().int().min(1000),
 
+  approvalDefaultTtlMs: z.number().int().min(60000).max(24 * 60 * 60 * 1000),
+  approvalMaxPendingPerChat: z.number().int().min(1).max(50),
+  approvalMaxPendingGlobal: z.number().int().min(1).max(200),
+
   defaultGroupStatusPolicy: z.enum(["members", "admins", "disabled"]),
   groupStatusUserCooldownMs: z.number().int().min(0),
   groupStatusChatHourlyLimit: z.number().int().min(1),
@@ -358,6 +362,10 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
     workerGid: parseOptionalUid(env.WORKER_GID),
     ownerAlertsEnabled: parseBool(env.OWNER_ALERTS_ENABLED, true),
     ownerAlertThrottleMs: parseIntSafe(env.OWNER_ALERT_THROTTLE_MS, 15000, 1000),
+
+    approvalDefaultTtlMs: parseIntSafe(env.APPROVAL_TTL_MS, 20 * 60 * 1000, 60000),
+    approvalMaxPendingPerChat: parseIntSafe(env.APPROVAL_MAX_PENDING_PER_CHAT, 5, 1),
+    approvalMaxPendingGlobal: parseIntSafe(env.APPROVAL_MAX_PENDING_GLOBAL, 25, 1),
 
     defaultGroupStatusPolicy: ["members", "admins", "disabled"].includes(
       (env.DEFAULT_GROUP_STATUS_POLICY || "members").trim().toLowerCase()

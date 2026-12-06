@@ -717,6 +717,43 @@ server.tool(
   }
 );
 
+// 37. wa_request_approval (Async Owner Approval Gate escalation)
+server.tool(
+  "wa_request_approval",
+  "Submit an immutable approval request to the Owner Approval Gate (!gate) when a task hits RBAC or boundary limits (e.g., cross_chat_send, Owner-only tool_action, or escalated_prompt). Notifies Owner DM asynchronously and returns immediately—ALWAYS finish your current turn after calling this tool without waiting.",
+  {
+    actionType: z
+      .enum(["escalated_prompt", "cross_chat_send", "tool_action"])
+      .describe(
+        "Type of gated action: 'cross_chat_send' ({to, text, mentions?}), 'tool_action' ({tool: admin_settings|admin_roles|admin_sessions|schedule_message|group_admin, params: {...}}), or 'escalated_prompt' ({prompt, targetChatJid?, contextNote?})"
+      ),
+    summary: z
+      .string()
+      .min(3)
+      .max(300)
+      .describe("Concise human-readable summary shown in !gate list and Owner DM alert"),
+    payload: z
+      .record(z.any())
+      .describe("Structured immutable snapshot of the exact action payload to execute if Owner grants"),
+    ttlSeconds: z
+      .number()
+      .int()
+      .min(60)
+      .max(86400)
+      .optional()
+      .describe("Optional request expiration TTL in seconds (default ~20 minutes)")
+  },
+  async ({ actionType, summary, payload, ttlSeconds }) => {
+    const res = await callBridge("/request-approval", "POST", {
+      actionType,
+      summary,
+      payload,
+      ttlMs: ttlSeconds ? ttlSeconds * 1000 : undefined
+    });
+    return mcpResult(res, "Failed to submit Owner approval request");
+  }
+);
+
 async function run() {
   const transport = new StdioServerTransport();
   await server.connect(transport);

@@ -57,7 +57,8 @@ const BUILTIN_COMMANDS = new Set([
   "groups",
   "mod",
   "audit",
-  "alerts"
+  "alerts",
+  "gate"
 ]);
 
 const OWNER_ONLY_COMMANDS = new Set([
@@ -66,7 +67,8 @@ const OWNER_ONLY_COMMANDS = new Set([
   "access",
   "flush",
   "mod",
-  "alerts"
+  "alerts",
+  "gate"
 ]);
 
 const MOD_OR_OWNER_COMMANDS = new Set([

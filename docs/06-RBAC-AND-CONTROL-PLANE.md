@@ -39,7 +39,7 @@ Hak akses dibagi secara ortogonal ke dalam **dua sumbu independen**:
 | `wa_memory_*` / `!memory` (lintas-chat via `chatJid`/`--chat`) | 🟨 Chat aktif | 🟨 + `protected` di grupnya | 🟨 Chat dalam scope (+ `protected`) | ✅ Semua chat |
 | `wa_schedule_*` / `!schedules` (lintas-chat) | 🟨 Chat aktif, milik sendiri | 🟨 + cancel di grupnya | 🟨 Chat dalam scope | ✅ Semua chat |
 | `wa_group_admin` & `wa_pin_message` grup | ❌ | ✅ Grup aktif | 🟨 Lintas-grup dalam scope **HANYA jika Live Group Admin** | 🟨 Lintas-grup **HANYA jika Live Group Admin** |
-| `!model`, `!ttl`, `!access`, `!flush`, `!mod`, `!alerts`, `wa_admin_roles` | ❌ | ❌ | ❌ (Owner-only) | ✅ Full |
+| `!model`, `!ttl`, `!access`, `!flush`, `!mod`, `!alerts`, `!gate`, `wa_admin_roles` | ❌ | ❌ | ❌ (Owner-only) | ✅ Full |
 | `!audit` / `wa_admin_audit` | ❌ | ❌ | 🟨 Log miliknya sendiri | ✅ Semua log |
 
 ---
@@ -81,13 +81,21 @@ $$\text{effectiveTier} = \min(\text{sessionTier},\; \text{turnSender.botRole})$$
 - **`chats`:** Direktori chat & grup (`chat_jid`, `chat_alt`, `is_group`, `name`, `participant_count`, `bot_is_admin`, `last_message_at`, `last_sender_name`) yang disinkronkan otomatis oleh `wa-gateway`.
 - **`bot_roles`:** Registrasi Mod Bot (`user_jid`, `user_lid`, `role`, `scope_type`, `allowed_chats_json`, `added_by`, `note`, `revoked_at`).
 - **`audit_logs`:** Jejak audit (`timestamp`, `actor_jid`, `actor_name`, `actor_role`, `source_chat_jid`, `target_chat_jid`, `channel`, `action`, `params_summary`, `outcome`, `reason`, `session_id`).
+- **`approval_requests`:** Antrean Owner Approval Gate (`id`, `slot_no`, `status`, `requester_jid`, `requester_role`, `source_chat_jid`, `source_session_id`, `action_type`, `summary`, `payload_json`, `veto_reason`, `created_at`, `expires_at`, `resolved_at`) dengan snapshot payload immutable, nomor urut slot aktif reusable (`idx_approval_active_slot` pada `status IN ('pending', 'granted')`), dan klaim atomik (`claimApprovalForGrant`).
 - **`sessions.session_tier`:** Migrasi kolom non-destruktif (`sandboxed` | `mod_shared` | `owner_shared` | `owner_admin`).
 
 ---
 
-## 5. Proactive Owner DM Alerts (`OwnerAlertNotifier`)
+## 5. Proactive Owner DM Alerts (`OwnerAlertNotifier`) & Owner Approval Gate (`!gate`)
 
 Notifikasi ringkas & ter-throttle (`OWNER_ALERT_THROTTLE_MS`, default 15 detik) dikirim ke `OWNER_JIDS[0]` (toggle live via `!alerts on|off`) pada kejadian berikut:
 - `PreToolUse` hook memblokir percobaan akses dapur/rahasia/eskalasi (`POST /internal/hook-audit`).
 - Upaya eskalasi perintah (`!admin`/`!sudo`/`!eai` ditolak oleh router).
 - Mod Bot menjalankan aksi moderasi (`mute`, `unmute`, `blockuser`, `memory clear`, `wa_group_admin`) atau mengirim pesan lintas-chat.
+
+### Owner Approval Gate (`!gate` — `src/agent-daemon/approval-gate.js`)
+- **Command Owner-only:** `!gate` (daftar pending), `!gate <no>` (lihat snapshot payload), `!gate <no> grant` (klaim atomik & eksekusi async di background), `!gate <no> veto [alasan]` (tolak & beri notifikasi ke chat asal).
+- **Nomor Urut Slot Aktif (`slot_no`):** Nomor `#1`, `#2`, `#3` hanya direservasi selama request berstatus `pending` atau sedang dieksekusi (`granted`). Begitu request selesai (`executed` / `failed`), ditolak (`vetoed`), atau kedaluwarsa (`expired`), nomor slot langsung bebas untuk request baru tanpa menggeser nomor request aktif lain — sementara primary key internal `id` tetap unik untuk jejak audit.
+- **Akses Pengajuan:** Tidak terbuka via command chat user biasa; hanya dibuat oleh Mod Bot / Agent via MCP tool `wa_request_approval` (`POST /request-approval` di `BridgeServer`, rate-limit maks 2/turn) atau eskalasi internal dengan snapshot payload immutable (`cross_chat_send`, `tool_action`, `escalated_prompt`).
+- **Anti Double-Exec & Anti Self-Approval:** `claimApprovalForGrant` menggunakan atomic SQLite `UPDATE ... WHERE slot_no = ? AND status = 'pending' AND expires_at > ? RETURNING *`; `BridgeServer` tidak mengekspos endpoint grant/veto.
+- **Audit Trail:** Seluruh lifecycle (`request_created`, `request_granted`, `request_vetoed`, `request_executed`) dicatat otomatis ke `audit_logs`.

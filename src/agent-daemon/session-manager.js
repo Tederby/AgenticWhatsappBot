@@ -664,6 +664,100 @@ export class SessionManager {
     return list;
   }
 
+  /**
+   * Executes an Owner-approved immutable `escalated_prompt` snapshot asynchronously
+   * in a dedicated one-shot elevated (`owner_admin`) worker process.
+   * Never mutates or re-prompts from chat; disposes worker & revokes token cleanly on completion.
+   */
+  async executeApprovedPrompt({ request, snapshot, ownerJid = null, ownerName = null }) {
+    if (this.paused) {
+      return { ok: false, error: "SessionManager sedang paused (wa-gateway offline)." };
+    }
+    const targetChatJid = snapshot?.targetChatJid || request?.sourceChatJid || ownerJid || "owner@s.whatsapp.net";
+    const chatSettings = this.db.getChatSettings(targetChatJid);
+    const { model, effort } = resolveChatModel(chatSettings, this.config);
+
+    const sessionId = `gate_${request.id}_${Date.now()}_${crypto.randomBytes(2).toString("hex")}`;
+    const proc = this.agyPool.claim({
+      sessionId,
+      chatJid: targetChatJid,
+      isOwner: true,
+      isElevated: true,
+      ownerOnly: true,
+      sessionTier: "owner_admin",
+      model,
+      effort
+    });
+
+    const resolvedOwnerJid =
+      ownerJid || this.config?.ownerJids?.[0] || this.config?.ownerLids?.[0] || "owner@s.whatsapp.net";
+
+    this.bridgeServer.setTokenTurnSender(proc.processToken, {
+      senderJid: resolvedOwnerJid,
+      senderLid: null,
+      senderName: ownerName || "Owner (via !gate)",
+      isOwner: true,
+      isMod: false,
+      botRole: "owner",
+      modScope: null
+    });
+
+    const displayNo = request.slotNo ?? request.id;
+    const promptLines = [
+      `[OWNER-APPROVED GATE EXECUTION — Request #${displayNo}]`,
+      `- Disetujui oleh Owner: ${ownerName || resolvedOwnerJid} (${resolvedOwnerJid})`,
+      `- Pemohon Asal: ${request.requesterJid || "agent"} [${request.requesterRole}]`,
+      `- Chat Asal: ${request.sourceChatJid || "-"}`,
+      `- Chat Target: ${targetChatJid}`,
+      `- Ringkasan Disetujui: ${request.summary}`,
+      ...(snapshot?.contextNote ? [`- Catatan Konteks: ${snapshot.contextNote}`] : []),
+      ``,
+      `INSTRUKSI SNAPSHOT IMMUTABLE (KERJAKAN HANYA TUGAS INI, JANGAN MELEBAR):`,
+      `"""`,
+      snapshot.prompt,
+      `"""`,
+      ``,
+      `Kembalikan ringkasan hasil eksekusi secara singkat dan jelas dalam Bahasa Indonesia (tanpa footer sesi).`
+    ];
+
+    try {
+      const timeoutMs = this.config.turnTimeoutMs || 1800000;
+      const inactivityTimeoutMs = this.config.turnInactivityTimeoutMs ?? 300000;
+      const res = await proc.sendTurn(promptLines.join("\n"), {
+        timeoutMs,
+        inactivityTimeoutMs
+      });
+
+      if (!res?.ok) {
+        return {
+          ok: false,
+          error: res?.stderr || (res?.timedOut ? "Eksekusi gate melebihi batas waktu." : "Eksekusi agy gagal.")
+        };
+      }
+      return {
+        ok: true,
+        output: String(res.stdout || "").trim() || "Tugas berhasil dijalankan."
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    } finally {
+      const convId = proc.conversationId;
+      const sandboxToClean = proc.sandboxDir;
+      this.bridgeServer.setTokenTurnSender(proc.processToken, null);
+      this.bridgeServer.revokeToken(proc.processToken);
+      proc.dispose();
+      setTimeout(() => {
+        this.historyCleaner?.cleanupSandboxDir?.(sandboxToClean);
+        if (convId && this.config.cleanupAgyHistory && this.config.agyHistoryMode === "auto") {
+          this.historyCleaner?.deleteConversationArtifacts?.(convId);
+        }
+      }, 1500).unref?.();
+    }
+  }
+
   async shutdownAll() {
     for (const s of this.sessions.values()) {
       try {

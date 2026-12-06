@@ -4,7 +4,7 @@ description: Complete guide to all 36 Baileys-aware WhatsApp MCP tools in Agenti
 ---
 # WhatsApp & Baileys v7 Capabilities Guide (v2.2)
 
-You are running natively on WhatsApp through **Baileys v7** (not a standard WhatsApp client). Leverage these 36 MCP tools cleanly:
+You are running natively on WhatsApp through **Baileys v7** (not a standard WhatsApp client). Leverage these 37 MCP tools cleanly:
 
 ## 1. Pull-Based Chat Context & Full-Text Search
 - **`wa_chat_context`**: Pull recent messages or surround a quoted message like `git log`.
@@ -77,3 +77,8 @@ You are running natively on WhatsApp through **Baileys v7** (not a standard What
 - **`wa_admin_sessions`**: List active parallel sessions across chats or terminate a specific `sessionId` (Mod cannot kill Owner Elevated sessions).
 - **`wa_admin_roles`** *(Owner-only)*: Manage Mod Bot roles in SQLite (`list`, `add_mod`, `set_scope`, `remove_mod`).
 - **`wa_admin_audit`**: Inspect structured audit logs (`actorJid`, `actorRole`, `action`, `outcome`, `targetChatJid`, `limit`). Owner sees all entries; Mod sees only their own entries.
+
+## 12. Async Owner Approval Gate (`wa_request_approval` / `!gate`)
+- **`wa_request_approval`**: When a Mod Bot or Agent hits an RBAC or sandbox boundary and genuinely requires Owner permission (e.g. `cross_chat_send`, Owner-only `tool_action`, or `escalated_prompt`), submit an immutable structured snapshot (`actionType`, `summary`, `payload`, optional `ttlSeconds`).
+- Immediately notifies Owner DM with a short sequential slot number (`#1`, `#2`, ...) and `!gate <no> grant` / `!gate <no> veto [alasan]` instructions.
+- **Non-blocking:** Always finish the current turn right after submitting; never block or poll waiting for Owner approval. If Owner grants, `agent-daemon` executes the frozen snapshot asynchronously in the background and delivers the outcome to the source chat.

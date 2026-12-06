@@ -64,6 +64,7 @@ export class BridgeServer {
     scheduler = null,
     getSessionManager = null,
     ownerAlerts = null,
+    approvalGate = null,
     logger = console
   }) {
     this.config = config;
@@ -74,6 +75,7 @@ export class BridgeServer {
       scheduler || (db ? new MessageScheduler({ db, config, gatewayCall, logger }) : null);
     this.getSessionManager = getSessionManager;
     this.ownerAlerts = ownerAlerts;
+    this.approvalGate = approvalGate;
     this.logger = logger;
 
     this.tokens = new Map();
@@ -97,6 +99,7 @@ export class BridgeServer {
       activeFeedback: meta.activeFeedback || null,
       turnSender: null,
       reconCount: 0,
+      approvalRequestCount: 0,
       disabled: Boolean(meta.disabled)
     });
   }
@@ -135,6 +138,7 @@ export class BridgeServer {
     if (entry) {
       entry.turnSender = senderMeta || null;
       entry.reconCount = 0;
+      entry.approvalRequestCount = 0;
     }
   }
 
@@ -469,7 +473,8 @@ export class BridgeServer {
         "/cancel-schedule",
         "/admin-settings",
         "/admin-sessions",
-        "/admin-roles"
+        "/admin-roles",
+        "/request-approval"
       ]);
 
       if (ctx.disabled && outboundWriteRoutes.has(url)) {
@@ -1914,6 +1919,62 @@ export class BridgeServer {
           limit: body.limit ?? 25
         });
         return this._json(res, 200, { ok: true, count: logs.length, logs });
+      }
+
+      if (url === "/request-approval") {
+        if (!this.approvalGate) {
+          return this._json(res, 503, { error: "Owner Approval Gate tidak aktif pada daemon ini." });
+        }
+
+        // Prevent prompt-injected turns from flooding Owner DM
+        ctx.approvalRequestCount = (ctx.approvalRequestCount || 0) + 1;
+        if (ctx.approvalRequestCount > 2) {
+          this._audit(ctx, eff, {
+            action: "wa_request_approval",
+            outcome: "denied",
+            reason: "turn_rate_limit_exceeded"
+          });
+          return this._json(res, 429, {
+            error: "Rate Limit: Maksimal 2 pengajuan approval gate per turn."
+          });
+        }
+
+        const requesterRole =
+          eff.turnRole === "mod" ? "mod" : eff.turnRole === "user" ? "user" : "agent";
+        const requesterJid = eff.sender?.senderJid || eff.sender?.senderLid || null;
+        const requesterName = eff.sender?.senderName || null;
+
+        const result = await this.approvalGate.submitRequest({
+          requesterJid,
+          requesterName,
+          requesterRole,
+          sourceChatJid: ctx.chatJid,
+          sourceSessionId: ctx.sessionId,
+          actionType: body.actionType,
+          summary: body.summary,
+          payload: body.payload,
+          ttlMs: body.ttlMs ?? null
+        });
+
+        if (!result.ok) {
+          return this._json(res, result.status || 400, { error: result.error });
+        }
+
+        const displayNo = result.request.slotNo ?? result.request.id;
+        return this._json(res, 200, {
+          ok: true,
+          request: {
+            id: displayNo,
+            slotNo: displayNo,
+            requestId: result.request.id,
+            status: result.request.status,
+            actionType: result.request.actionType,
+            summary: result.request.summary,
+            expiresAt: result.request.expiresAt
+          },
+          ownerNotified: result.ownerNotified,
+          message: `Permintaan persetujuan #${displayNo} telah dikirim ke Owner DM (!gate). Selesaikan turn ini tanpa menunggu; eksekusi akan berjalan otomatis di background jika disetujui Owner.`
+        });
       }
 
       return this._json(res, 404, { error: `Unknown bridge endpoint: ${url}` });

@@ -115,6 +115,53 @@ export class OwnerAlertNotifier {
       return { sent: false, reason: "send_failed" };
     }
   }
+
+  /**
+   * Sends a concise, actionable Approval Gate (!gate) request notification to the primary Owner DM.
+   * Each request has a unique numeric ID and always bypasses routine alert throttling/muting
+   * so Owner never misses a pending authorization request.
+   */
+  async notifyApprovalRequest(request, { prefix = "!", now = Date.now(), requesterName = null } = {}) {
+    try {
+      if (!this.gatewayCall || !request) return { sent: false, reason: "unavailable" };
+      const ownerJid = this.getPrimaryOwnerJid();
+      if (!ownerJid) return { sent: false, reason: "no_owner_jid" };
+
+      const displayNo = request.slotNo ?? request.id;
+      const remainingMs = Math.max(0, Number(request.expiresAt || 0) - Number(now || Date.now()));
+      const remainingMin = Math.max(1, Math.ceil(remainingMs / 60000));
+      const requesterLabel = requesterName
+        ? `${requesterName} (\`${request.requesterJid || "?"}\`) [${request.requesterRole}]`
+        : `\`${request.requesterJid || "agent"}\` [${request.requesterRole}]`;
+
+      const lines = [
+        `🛂 *Owner Approval Gate — Request #${displayNo}*`,
+        `• *Pemohon:* ${requesterLabel}`,
+        `• *Chat Asal:* \`${request.sourceChatJid || "-"}\``,
+        `• *Tipe Aksi:* \`${request.actionType}\``,
+        `• *Ringkasan:* ${String(request.summary || "").slice(0, 260)}`,
+        `• *Sisa TTL:* ~${remainingMin} menit`,
+        ``,
+        `Balas dengan perintah:`,
+        `• \`${prefix}gate ${displayNo} grant\` — Setujui & jalankan`,
+        `• \`${prefix}gate ${displayNo} veto [alasan]\` — Tolak`,
+        `• \`${prefix}gate ${displayNo}\` — Lihat detail snapshot payload`
+      ];
+
+      await this.gatewayCall("send_message", {
+        to: ownerJid,
+        text: lines.join("\n"),
+        ephemeral: true
+      });
+      return { sent: true, to: ownerJid };
+    } catch (err) {
+      this.logger.warn?.(
+        { err: err?.message, requestId: request?.id },
+        "[owner-alerts] Failed sending approval gate DM notification"
+      );
+      return { sent: false, reason: "send_failed" };
+    }
+  }
 }
 
 export default OwnerAlertNotifier;
