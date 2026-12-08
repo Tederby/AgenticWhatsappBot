@@ -30,8 +30,7 @@ export function appendSessionFooter(text, isElevated = false, ownerOnly = true, 
  * - Fast reply (< thinkingBubbleDelayMs): no status bubble at all -> clean direct reply.
  * - Longer turn / tool execution: 1 throttled live-edited progress bubble.
  * - Completion:
- *   - Pure text output -> DELETES temporary status bubble and sends a fresh final reply + footer
- *     (prevents WhatsApp quote/retry bugs that surface pre-edit "Sedang berpikir..." text).
+ *   - Pure text output -> edits status bubble in place into final reply + footer (zero clutter).
  *   - Media upload or multi-message MCP output -> DELETES temporary status bubble cleanly
  *     (avoiding impossible text-to-file edit) and ensures footer appears once on final message.
  */
@@ -294,15 +293,40 @@ export class TurnFeedbackController {
 
     // SUCCESS CASE A: Agent did NOT send outbound messages via MCP -> deliver stdout cleanly
     if (this.mcpMessages.length === 0) {
-      await this._deleteBubbleIfPresent();
       if (cleanStdout) {
         const finalText = appendSessionFooter(cleanStdout, this.isElevated, this.ownerOnly, this.sessionTier);
-        const sent = await this.gatewayCall("send_message", {
-          to: this.chatJid,
-          text: finalText,
-          quoteMessageId: this.triggerMsgId
-        }).catch(() => null);
-        this._bindResultIds(sent);
+        if (this.statusMsgId && finalText.length <= 3600) {
+          // Seamless in-place edit of thinking bubble into final answer!
+          const edited = await this.gatewayCall("edit_message", {
+            to: this.chatJid,
+            messageId: this.statusMsgId,
+            text: finalText,
+            promoteToIndexed: true
+          }).catch(() => null);
+
+          if (edited?.ok) {
+            this.db?.bindBotMessageToSession(this.statusMsgId, this.sessionId, this.chatJid);
+          } else {
+            await this._deleteBubbleIfPresent();
+            const sent = await this.gatewayCall("send_message", {
+              to: this.chatJid,
+              text: finalText,
+              quoteMessageId: this.triggerMsgId
+            }).catch(() => null);
+            this._bindResultIds(sent);
+          }
+        } else {
+          // Too long for single edit or no bubble -> delete bubble if present & send auto-chunked reply
+          await this._deleteBubbleIfPresent();
+          const sent = await this.gatewayCall("send_message", {
+            to: this.chatJid,
+            text: finalText,
+            quoteMessageId: this.triggerMsgId
+          }).catch(() => null);
+          this._bindResultIds(sent);
+        }
+      } else {
+        await this._deleteBubbleIfPresent();
       }
     } else {
       // SUCCESS CASE B: Agent sent media/files or multi-messages via MCP tools!

@@ -620,6 +620,9 @@ export function createGatewayActions({
           recordSentMessageId(deleted.key.id);
           recordMessage(deleted.key.id, deleted);
         }
+        if (targetKey.id) {
+          messageStore.delete(targetKey.id);
+        }
         db?.deleteMessageById(targetKey.id);
         return { ok: true, messageId: targetKey.id };
       }
@@ -1321,7 +1324,10 @@ export function createGatewayActions({
             recordSentMessageId(deleted.key.id);
             recordMessage(deleted.key.id, deleted);
           }
-          db?.deleteMessageById(targetKey.id);
+          if (targetKey.id) {
+          messageStore.delete(targetKey.id);
+        }
+        db?.deleteMessageById(targetKey.id);
           return { ok: true, action, groupJid, messageId: targetKey.id };
         }
 

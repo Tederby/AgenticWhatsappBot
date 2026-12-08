@@ -43,7 +43,7 @@ test("splitLongMessage chunks cleanly and balances code fences", () => {
   }
 });
 
-test("TurnFeedbackController deletes thinking bubble & sends fresh reply on text-only output & media upload", async () => {
+test("TurnFeedbackController edits thinking bubble on text-only output & DELETES bubble on media upload", async () => {
   const db = new BotDatabase(":memory:");
   db.createSession({
     sessionId: "ses_fb",
@@ -51,7 +51,7 @@ test("TurnFeedbackController deletes thinking bubble & sends fresh reply on text
     initiatorJid: "u1@s.whatsapp.net"
   });
 
-  // Case 1: Slow text-only output -> delete temporary thinking bubble & send fresh final answer + footer
+  // Case 1: Slow text-only output -> edit bubble into final answer + footer
   const calls1 = [];
   let seq = 1;
   const gateway1 = async (method, params) => {
@@ -74,14 +74,10 @@ test("TurnFeedbackController deletes thinking bubble & sends fresh reply on text
   await new Promise((r) => setTimeout(r, 40)); // Wait for thinking bubble
   await fb1.finish({ ok: true, stdout: "Ini jawabannya!" });
 
-  const deleteCall1 = calls1.find((c) => c.method === "delete_message");
-  assert.ok(deleteCall1, "Should delete temporary thinking bubble before sending final reply");
-  assert.equal(deleteCall1.params.messageId, "bot_1");
-  const finalSend1 = calls1.filter((c) => c.method === "send_message").pop();
-  assert.ok(finalSend1, "Should send fresh final answer");
-  assert.ok(finalSend1.params.text.includes("Ini jawabannya!"));
-  assert.ok(finalSend1.params.text.includes(NORMAL_SESSION_FOOTER));
-  assert.equal(db.findSessionByBotMessageId("bot_2")?.sessionId, "ses_fb");
+  const editCall = calls1.find((c) => c.method === "edit_message");
+  assert.ok(editCall, "Should edit thinking bubble in place for text-only output");
+  assert.ok(editCall.params.text.includes("Ini jawabannya!"));
+  assert.ok(editCall.params.text.includes(NORMAL_SESSION_FOOTER));
 
   // Case 2: Media upload -> DELETE temporary thinking bubble cleanly (no edit-to-file crash!)
   const calls2 = [];
