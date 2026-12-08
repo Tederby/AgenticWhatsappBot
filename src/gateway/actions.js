@@ -214,6 +214,114 @@ export function resolveMentionsList(text = "", mentions = [], resolver = null) {
   return resolved;
 }
 
+export const DEFAULT_RETRY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Rebuilds a WhatsApp text protobuf payload after an in-place edit while preserving
+ * reply/quote metadata (`extendedTextMessage.contextInfo`) and `messageContextInfo` (`messageSecret`).
+ */
+export function buildUpdatedTextProtoMessage(existingProtoMsg, text, uniqueMentions = []) {
+  const newText = String(text ?? "");
+  const prev = existingProtoMsg && typeof existingProtoMsg === "object" ? existingProtoMsg : null;
+  const prevExt =
+    prev?.extendedTextMessage && typeof prev.extendedTextMessage === "object"
+      ? prev.extendedTextMessage
+      : null;
+  const prevCtx =
+    prevExt?.contextInfo && typeof prevExt.contextInfo === "object"
+      ? { ...prevExt.contextInfo }
+      : null;
+
+  let nextCtx = prevCtx;
+  if (Array.isArray(uniqueMentions) && uniqueMentions.length > 0) {
+    nextCtx = { ...(nextCtx || {}), mentionedJid: uniqueMentions };
+  } else if (nextCtx && "mentionedJid" in nextCtx) {
+    delete nextCtx.mentionedJid;
+    if (Object.keys(nextCtx).length === 0) nextCtx = null;
+  }
+
+  const base = {};
+  if (prev?.messageContextInfo && typeof prev.messageContextInfo === "object") {
+    base.messageContextInfo = { ...prev.messageContextInfo };
+  }
+
+  if (nextCtx) {
+    return {
+      ...base,
+      extendedTextMessage: {
+        ...(prevExt || {}),
+        text: newText,
+        contextInfo: nextCtx
+      }
+    };
+  }
+
+  return {
+    ...base,
+    conversation: newText
+  };
+}
+
+/**
+ * Resolves an outbound message payload for Baileys Signal retry receipts (`getMessage`).
+ * Guards against:
+ * - re-transmitting non-bot (`fromMe: false`) messages,
+ * - re-transmitting stale historical messages older than `maxAgeMs` (default 24h),
+ * - re-transmitting pre-edit placeholder text if `rawMsg` ever lagged behind `row.text`.
+ */
+export function resolveRetryMessage({
+  key,
+  messageStore,
+  db,
+  maxAgeMs = DEFAULT_RETRY_MAX_AGE_MS,
+  now = Date.now()
+} = {}) {
+  const id = key?.id;
+  if (!id) return undefined;
+
+  const cached = messageStore?.get(id);
+  if (cached?.message) {
+    if (cached.key?.fromMe === false) return undefined;
+    const rawCachedTs = Number(cached.timestamp || 0);
+    const rawMsgTs = Number(cached.messageTimestamp || 0);
+    const cachedTs =
+      rawCachedTs > 0
+        ? rawCachedTs
+        : rawMsgTs > 0
+        ? rawMsgTs < 1e12
+          ? rawMsgTs * 1000
+          : rawMsgTs
+        : 0;
+    if (cachedTs > 0 && maxAgeMs > 0 && now - cachedTs > maxAgeMs) {
+      return undefined;
+    }
+    return cached.message;
+  }
+
+  const row = db?.getMessageById(id);
+  if (!row?.rawMsg) return undefined;
+  if (!row.fromMe) return undefined;
+  if (row.timestamp && maxAgeMs > 0 && now - Number(row.timestamp) > maxAgeMs) {
+    return undefined;
+  }
+
+  const raw = row.rawMsg;
+  const rawText =
+    typeof raw?.conversation === "string"
+      ? raw.conversation
+      : typeof raw?.extendedTextMessage?.text === "string"
+      ? raw.extendedTextMessage.text
+      : null;
+  if (rawText !== null && row.text && rawText !== row.text) {
+    const existingMentions = Array.isArray(raw?.extendedTextMessage?.contextInfo?.mentionedJid)
+      ? raw.extendedTextMessage.contextInfo.mentionedJid
+      : [];
+    return buildUpdatedTextProtoMessage(raw, row.text, existingMentions);
+  }
+
+  return raw;
+}
+
 /**
  * Creates the Baileys RPC action dispatcher invoked by wa-gateway's IPC server.
  */
@@ -573,13 +681,13 @@ export function createGatewayActions({
           recordMessage(edited.key.id, edited);
         }
 
-        // Keep cached/indexed rawMsg in sync with edited text so Signal getMessage() retries
-        // never re-transmit stale pre-edit placeholders (e.g. "🧠 *Sedang berpikir...*").
-        const updatedProtoMsg =
-          uniqueMentions.length > 0
-            ? { extendedTextMessage: { text, contextInfo: { mentionedJid: uniqueMentions } } }
-            : { conversation: text };
+        // Keep cached, Baileys retry-manager, and indexed rawMsg in sync with edited text
+        // while preserving quote contextInfo and messageSecret so Signal retries never
+        // re-transmit stale pre-edit placeholders (e.g. "🧠 *Sedang berpikir...*").
         const cached = targetKey.id ? messageStore.get(targetKey.id) : null;
+        const existingProtoMsg =
+          cached?.message || (targetKey.id ? db?.getMessageById(targetKey.id)?.rawMsg : null) || null;
+        const updatedProtoMsg = buildUpdatedTextProtoMessage(existingProtoMsg, text, uniqueMentions);
         const updatedRecord = {
           ...(cached || { key: targetKey }),
           key: cached?.key || targetKey,
@@ -587,6 +695,15 @@ export function createGatewayActions({
         };
         if (targetKey.id && cached) {
           recordMessage(targetKey.id, updatedRecord);
+        }
+        if (targetKey.id && sock?.messageRetryManager?.addRecentMessage) {
+          const retryTargetJid = targetKey.remoteJid || to;
+          if (retryTargetJid) {
+            sock.messageRetryManager.addRecentMessage(retryTargetJid, targetKey.id, updatedProtoMsg);
+          }
+          if (to && to !== retryTargetJid) {
+            sock.messageRetryManager.addRecentMessage(to, targetKey.id, updatedProtoMsg);
+          }
         }
 
         if (db && targetKey.id) {
@@ -622,6 +739,7 @@ export function createGatewayActions({
         }
         if (targetKey.id) {
           messageStore.delete(targetKey.id);
+          sock?.messageRetryManager?.removeRecentMessage?.(targetKey.id);
         }
         db?.deleteMessageById(targetKey.id);
         return { ok: true, messageId: targetKey.id };
@@ -1325,9 +1443,10 @@ export function createGatewayActions({
             recordMessage(deleted.key.id, deleted);
           }
           if (targetKey.id) {
-          messageStore.delete(targetKey.id);
-        }
-        db?.deleteMessageById(targetKey.id);
+            messageStore.delete(targetKey.id);
+            sock?.messageRetryManager?.removeRecentMessage?.(targetKey.id);
+          }
+          db?.deleteMessageById(targetKey.id);
           return { ok: true, action, groupJid, messageId: targetKey.id };
         }
 

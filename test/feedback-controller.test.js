@@ -5,7 +5,12 @@ import path from "node:path";
 import test from "node:test";
 import { BotDatabase } from "../src/shared/db.js";
 import { PresenceManager } from "../src/gateway/presence.js";
-import { createGatewayActions, splitLongMessage } from "../src/gateway/actions.js";
+import {
+  buildUpdatedTextProtoMessage,
+  createGatewayActions,
+  resolveRetryMessage,
+  splitLongMessage
+} from "../src/gateway/actions.js";
 import {
   ELEVATED_SESSION_FOOTER,
   NORMAL_SESSION_FOOTER,
@@ -113,22 +118,55 @@ test("createGatewayActions caches edit_message and delete_message protocol packe
   const db = new BotDatabase(":memory:");
   const messageStore = new Map();
   const sentIds = new Set();
+  const retryCache = new Map();
+  const removedRetryIds = [];
   let seq = 1;
 
   const fakeSock = {
     user: { id: "628111111111@s.whatsapp.net" },
-    sendMessage: async (to, content) => {
+    messageRetryManager: {
+      addRecentMessage(to, id, message) {
+        retryCache.set(`${to}:${id}`, message);
+      },
+      removeRecentMessage(id) {
+        removedRetryIds.push(id);
+        for (const k of [...retryCache.keys()]) {
+          if (k.endsWith(`:${id}`)) retryCache.delete(k);
+        }
+      }
+    },
+    sendMessage: async (to, content, options = {}) => {
       const id = `PROTO_${seq++}`;
+      const message = content.edit
+        ? { protocolMessage: { type: 14, key: content.edit, editedMessage: { conversation: content.text } } }
+        : content.delete
+        ? { protocolMessage: { type: 0, key: content.delete } }
+        : options?.quoted
+        ? {
+            extendedTextMessage: {
+              text: content.text,
+              contextInfo: {
+                stanzaId: options.quoted.key.id,
+                participant: options.quoted.key.participant,
+                quotedMessage: options.quoted.message
+              }
+            },
+            messageContextInfo: { messageSecret: "secret-123" }
+          }
+        : { conversation: content.text, messageContextInfo: { messageSecret: "secret-123" } };
+      retryCache.set(`${to}:${id}`, message);
       return {
         key: { remoteJid: to, fromMe: true, id },
-        message: content.edit
-          ? { protocolMessage: { type: 14, key: content.edit, editedMessage: { conversation: content.text } } }
-          : content.delete
-          ? { protocolMessage: { type: 0, key: content.delete } }
-          : { conversation: content.text }
+        message
       };
     }
   };
+
+  // Seed quoted trigger message so the thinking bubble carries contextInfo
+  messageStore.set("TRIG_1", {
+    key: { remoteJid: "g1@g.us", fromMe: false, id: "TRIG_1", participant: "u1@lid" },
+    message: { conversation: ".ai halo" }
+  });
 
   const handleRpc = createGatewayActions({
     getSock: () => fakeSock,
@@ -142,17 +180,19 @@ test("createGatewayActions caches edit_message and delete_message protocol packe
     recordMessage: (id, msg) => messageStore.set(id, msg)
   });
 
-  // 1. Send ephemeral thinking bubble (PROTO_1)
+  // 1. Send ephemeral thinking bubble (PROTO_1) quoting TRIG_1
   const bubble = await handleRpc("send_message", {
     to: "g1@g.us",
     text: "🧠 *Sedang berpikir...*",
+    quoteMessageId: "TRIG_1",
     ephemeral: true
   });
   assert.equal(bubble.messageId, "PROTO_1");
   assert.ok(messageStore.has("PROTO_1"));
+  assert.equal(retryCache.get("g1@g.us:PROTO_1")?.extendedTextMessage?.text, "🧠 *Sedang berpikir...*");
 
   // 2. Edit bubble -> produces PROTO_2 protocolMessage which MUST be cached for getMessage retry,
-  //    AND updates PROTO_1's cached/DB rawMsg so getMessage() never re-sends pre-edit text.
+  //    AND updates PROTO_1 in messageStore, Baileys messageRetryManager, and DB while preserving quote + messageSecret.
   const editRes = await handleRpc("edit_message", {
     to: "g1@g.us",
     messageId: "PROTO_1",
@@ -162,10 +202,14 @@ test("createGatewayActions caches edit_message and delete_message protocol packe
   assert.equal(editRes.ok, true);
   assert.ok(sentIds.has("PROTO_2"), "edit protocolMessage id must be recorded in sentIds");
   assert.ok(messageStore.has("PROTO_2"), "edit protocolMessage must be cached in messageStore for Signal retries");
-  assert.equal(messageStore.get("PROTO_1")?.message?.conversation, "Jawaban final");
-  assert.equal(db.getMessageById("PROTO_1")?.rawMsg?.conversation, "Jawaban final");
+  assert.equal(messageStore.get("PROTO_1")?.message?.extendedTextMessage?.text, "Jawaban final");
+  assert.equal(messageStore.get("PROTO_1")?.message?.extendedTextMessage?.contextInfo?.stanzaId, "TRIG_1");
+  assert.equal(messageStore.get("PROTO_1")?.message?.messageContextInfo?.messageSecret, "secret-123");
+  assert.equal(db.getMessageById("PROTO_1")?.rawMsg?.extendedTextMessage?.text, "Jawaban final");
+  assert.equal(db.getMessageById("PROTO_1")?.rawMsg?.extendedTextMessage?.contextInfo?.stanzaId, "TRIG_1");
+  assert.equal(retryCache.get("g1@g.us:PROTO_1")?.extendedTextMessage?.text, "Jawaban final");
 
-  // 3. Delete bubble -> produces PROTO_3 protocolMessage which MUST also be cached
+  // 3. Delete bubble -> produces PROTO_3 protocolMessage AND purges PROTO_1 from messageStore, retry cache, and DB
   const delRes = await handleRpc("delete_message", {
     to: "g1@g.us",
     messageId: "PROTO_1"
@@ -173,6 +217,79 @@ test("createGatewayActions caches edit_message and delete_message protocol packe
   assert.equal(delRes.ok, true);
   assert.ok(sentIds.has("PROTO_3"), "delete protocolMessage id must be recorded in sentIds");
   assert.ok(messageStore.has("PROTO_3"), "delete protocolMessage must be cached in messageStore for Signal retries");
+  assert.equal(messageStore.has("PROTO_1"), false, "deleted target message must be purged from messageStore");
+  assert.equal(retryCache.has("g1@g.us:PROTO_1"), false, "deleted target message must be purged from Baileys retry cache");
+  assert.ok(removedRetryIds.includes("PROTO_1"));
+  assert.equal(db.getMessageById("PROTO_1"), null, "deleted target message must be removed from DB");
+
+  db.close();
+});
+
+test("resolveRetryMessage enforces fromMe, TTL age cap, and defensive rawMsg text sync", () => {
+  const db = new BotDatabase(":memory:");
+  const messageStore = new Map();
+  const now = 1_800_000_000_000;
+
+  // 1. Fresh bot message in DB whose rawMsg still has stale placeholder -> defensively synced to final text
+  db.insertMessage({
+    id: "BOT_STALE_FRESH",
+    chatJid: "g1@g.us",
+    senderJid: "bot@s.whatsapp.net",
+    fromMe: true,
+    isGroup: true,
+    text: "Jawaban final FLAC",
+    rawKey: { remoteJid: "g1@g.us", fromMe: true, id: "BOT_STALE_FRESH" },
+    rawMsg: {
+      extendedTextMessage: {
+        text: "🧠 *Sedang berpikir...*",
+        contextInfo: { stanzaId: "USER_Q1", participant: "u1@lid" }
+      },
+      messageContextInfo: { messageSecret: "sec-fresh" }
+    },
+    timestamp: now - 60_000
+  });
+
+  // 2. Old bot message (> 24h) -> MUST NOT be returned for Signal retry
+  db.insertMessage({
+    id: "BOT_OLD_2D",
+    chatJid: "g1@g.us",
+    senderJid: "bot@s.whatsapp.net",
+    fromMe: true,
+    isGroup: true,
+    text: "Jawaban 2 hari lalu",
+    rawKey: { remoteJid: "g1@g.us", fromMe: true, id: "BOT_OLD_2D" },
+    rawMsg: { conversation: "Jawaban 2 hari lalu" },
+    timestamp: now - 48 * 60 * 60 * 1000
+  });
+
+  // 3. Inbound user message (fromMe=false) -> MUST NOT be returned
+  db.insertMessage({
+    id: "INBOUND_1",
+    chatJid: "g1@g.us",
+    senderJid: "u1@s.whatsapp.net",
+    fromMe: false,
+    isGroup: true,
+    text: "Halo",
+    rawKey: { remoteJid: "g1@g.us", fromMe: false, id: "INBOUND_1" },
+    rawMsg: { conversation: "Halo" },
+    timestamp: now - 10_000
+  });
+
+  const synced = resolveRetryMessage({ key: { id: "BOT_STALE_FRESH" }, messageStore, db, now });
+  assert.equal(synced?.extendedTextMessage?.text, "Jawaban final FLAC");
+  assert.equal(synced?.extendedTextMessage?.contextInfo?.stanzaId, "USER_Q1");
+  assert.equal(synced?.messageContextInfo?.messageSecret, "sec-fresh");
+
+  assert.equal(resolveRetryMessage({ key: { id: "BOT_OLD_2D" }, messageStore, db, now }), undefined);
+  assert.equal(resolveRetryMessage({ key: { id: "INBOUND_1" }, messageStore, db, now }), undefined);
+
+  // 4. Plain non-quoted text edit cleans stale mentionedJid when mentions are removed
+  const plainEdited = buildUpdatedTextProtoMessage(
+    { extendedTextMessage: { text: "@123 hi", contextInfo: { mentionedJid: ["123@s.whatsapp.net"] } } },
+    "Hello everyone",
+    []
+  );
+  assert.deepEqual(plainEdited, { conversation: "Hello everyone" });
 
   db.close();
 });
