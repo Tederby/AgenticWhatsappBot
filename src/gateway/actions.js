@@ -573,12 +573,27 @@ export function createGatewayActions({
           recordMessage(edited.key.id, edited);
         }
 
+        // Keep cached/indexed rawMsg in sync with edited text so Signal getMessage() retries
+        // never re-transmit stale pre-edit placeholders (e.g. "🧠 *Sedang berpikir...*").
+        const updatedProtoMsg =
+          uniqueMentions.length > 0
+            ? { extendedTextMessage: { text, contextInfo: { mentionedJid: uniqueMentions } } }
+            : { conversation: text };
+        const cached = targetKey.id ? messageStore.get(targetKey.id) : null;
+        const updatedRecord = {
+          ...(cached || { key: targetKey }),
+          key: cached?.key || targetKey,
+          message: updatedProtoMsg
+        };
+        if (targetKey.id && cached) {
+          recordMessage(targetKey.id, updatedRecord);
+        }
+
         if (db && targetKey.id) {
-          const updated = db.updateMessageText(targetKey.id, text);
+          const updated = db.updateMessageText(targetKey.id, text, updatedProtoMsg);
           if (!updated && promoteToIndexed) {
-            const cached = messageStore.get(targetKey.id);
             indexOutboundMessage(sock, {
-              sent: cached || { key: targetKey, message: { conversation: text } },
+              sent: updatedRecord,
               to: to || targetKey.remoteJid,
               text
             });

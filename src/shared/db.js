@@ -455,8 +455,14 @@ export class BotDatabase {
     stmt.run(mediaPath, mediaSize, String(messageId));
   }
 
-  updateMessageText(messageId, text) {
+  updateMessageText(messageId, text, rawMsg = null) {
     if (!messageId) return false;
+    if (rawMsg !== null) {
+      const res = this.db
+        .prepare(`UPDATE messages SET text = ?, raw_msg_json = ? WHERE id = ?`)
+        .run(String(text || ""), JSON.stringify(rawMsg), String(messageId));
+      return Number(res.changes || 0) > 0;
+    }
     const res = this.db
       .prepare(`UPDATE messages SET text = ? WHERE id = ?`)
       .run(String(text || ""), String(messageId));
