@@ -53,6 +53,7 @@
 | **`!trigger [--chat <groupJid>] ...`** | Group Admin / Mod / Owner | Configures welcome/goodbye templates (supports cross-group from DM). |
 | **`!groupstatus [--chat <jid>] [members\|admins\|off\|reset]`** | Mod (scope) / Owner | Configures Group Status policy. |
 | **`!status`** / **`!sessions`** | Mod (scope) / Owner | Shows health, active sessions (with `chatJid` & tier badge), pool, and DB stats. |
+| **`!usage [refresh\|raw]`** | Mod / Owner | Displays Antigravity account quota (`agy usage --json`) with color-coded emoji block bars, WIB reset timestamps + countdown, active chat model, 30s cache, and `raw` CLI view. |
 | **`!audit [limit] [denied\|<action>]`** | Mod (own) / Owner (all) | Displays structured audit trail. |
 | **`!mod [list\|add\|scope\|remove]`** | Owner | Manages Mod Bot roles & chat scopes in SQLite. |
 | **`!alerts [on\|off\|status]`** | Owner | Toggles proactive security & Mod alerts to primary Owner DM. |

@@ -51,6 +51,11 @@ import {
   handleGroupParticipantsUpdate,
   handleTriggerCommand
 } from "./group-triggers.js";
+import {
+  AgyUsageService,
+  formatUsageMessage,
+  parseUsageCommandArgs
+} from "./usage.js";
 
 ensureDirectories(config);
 const logger = createLogger("agent-daemon");
@@ -90,6 +95,13 @@ const ownerAlerts = new OwnerAlertNotifier({
   config,
   db,
   gatewayCall,
+  logger
+});
+
+const usageService = new AgyUsageService({
+  agyBin: config.agyBin,
+  cacheTtlMs: 30_000,
+  timeoutMs: 20_000,
   logger
 });
 
@@ -250,7 +262,7 @@ async function handleBuiltinCommand(msg, route) {
       lines.push(`• \`${p}groupstatus [--chat <jid>] [members|admins|off|reset]\` — Kebijakan Story Grup.`);
       lines.push(`• \`${p}memory [--chat <jid>] [list|del|clear]\` & \`${p}schedules [--chat <jid>] [list|cancel]\` — Kelola memori & jadwal lintas-chat.`);
       lines.push(`• \`${p}trigger [--chat <groupJid>] ...\` — Atur welcome/goodbye grup dari DM/grup.`);
-      lines.push(`• \`${p}status\` / \`${p}sessions\` / \`${p}audit\` — Monitoring & jejak aksi milikmu.`);
+      lines.push(`• \`${p}status\` / \`${p}sessions\` / \`${p}usage [refresh|raw]\` / \`${p}audit\` — Monitoring, kuota agy, & jejak aksi milikmu.`);
     }
 
     if (isOwner) {
@@ -276,7 +288,7 @@ async function handleBuiltinCommand(msg, route) {
       lines.push(`• \`${p}mute [jid]\` / \`${p}unmute [jid]\` — Bisukan/aktifkan bot di chat target.`);
       lines.push(`• \`${p}blockuser <@tag|nomor>\` / \`${p}unblockuser\` — Blokir/buka user secara global.`);
       lines.push(`• \`${p}access [open|whitelist|allow [jid]|disallow [jid]]\` — Atur mode akses global/whitelist.`);
-      lines.push(`• \`${p}status\` / \`${p}sessions\` / \`${p}flush [dry-run]\` — Status, sesi aktif, dan bersihkan history agy.`);
+      lines.push(`• \`${p}status\` / \`${p}sessions\` / \`${p}usage [refresh|raw]\` / \`${p}flush [dry-run]\` — Status, sesi aktif, kuota agy, dan bersihkan history agy.`);
     }
     await reply(lines.join("\n"));
     return;
@@ -448,7 +460,7 @@ async function handleBuiltinCommand(msg, route) {
       await reply(
         `✅ *Mod Bot ditambahkan:* \`${saved.userJid}\`\n• Scope: *${saved.scopeType}*${
           saved.allowedChats.length ? ` (\`${saved.allowedChats.join(", ")}\`)` : " (semua chat kecuali DM pribadi Owner)"
-        }\n• Hak akses: \`!eai\` (non-dapur), \`!mute\`, \`!blockuser\`, \`!memory\`, \`!schedules\`, \`!trigger\`, \`!chats\`, \`!status\`. Dilarang \`!admin\` & kode bot.`
+        }\n• Hak akses: \`!eai\` (non-dapur), \`!mute\`, \`!blockuser\`, \`!memory\`, \`!schedules\`, \`!trigger\`, \`!chats\`, \`!status\`, \`!usage\`. Dilarang \`!admin\` & kode bot.`
       );
       return;
     }
@@ -688,6 +700,39 @@ async function handleBuiltinCommand(msg, route) {
       }
     }
     await reply(lines.join("\n"));
+    return;
+  }
+
+  if (command === "usage") {
+    const { forceRefresh, rawMode } = parseUsageCommandArgs(args);
+    const chatCfg = db.getChatSettings(msg.chatJid);
+    const activeModel = resolveChatModel(chatCfg, config);
+
+    try {
+      const result = await usageService.fetchUsage({ forceRefresh });
+      auditCommand(msg, roleInfo, {
+        action: "cmd_usage",
+        paramsSummary: { forceRefresh, rawMode, fromCache: result.fromCache },
+        outcome: "allowed"
+      });
+      const text = formatUsageMessage(result.data, {
+        prefix: prefix || "!",
+        activeModel,
+        fetchedAtMs: result.fetchedAtMs,
+        nowMs: Date.now(),
+        fromCache: result.fromCache,
+        rawMode
+      });
+      await reply(text);
+    } catch (err) {
+      auditCommand(msg, roleInfo, {
+        action: "cmd_usage",
+        paramsSummary: { forceRefresh, rawMode },
+        outcome: "error",
+        reason: err?.message || "usage_fetch_failed"
+      });
+      await reply(`❌ Gagal mengambil data kuota \`agy usage\`: ${err?.message || "unknown error"}`);
+    }
     return;
   }
 

@@ -34,7 +34,7 @@ Dirancang untuk dua tujuan utama:
   - **Recall & Dasar:** `wa_chat_context` & `wa_search_messages` (mencakup pesan user **dan** jawaban bot di FTS5), `wa_check_number`, `wa_send_media`, `wa_get_media`, `wa_session_history`, `wa_group_info`, `wa_send_poll`, `wa_react`, `wa_edit_message`, `wa_delete_message` (strict `fromMe`), `wa_set_presence`, `wa_send_message`, `wa_status` (Mod/Owner only).
 - **RBAC Multi-Tier (User vs Group Admin vs Mod Bot vs Owner Bot) & Enforcement Deterministik Per-Turn:**
   - **Sandboxed (`📦` — Default di DM & Grup):** Broad Read-Only non-sensitif (dapur bot `src/`, `.agents/`, `.env`, `data/`, `auth_info/`, `temp/media/`, `.ssh`, `.gemini` 100% DENY), Write hanya di `sandbox/sessions/<sessionId>`, dan env worker di-scrub otomatis.
-  - **Mod Bot (`🛡️` — `!eai` / `!eagent`):** Dikelola Owner di SQLite via `!mod add/scope/remove` (global non-DM-Owner atau scoped per daftar chat). Dapat menjalankan moderasi harian (`!mute`, `!blockuser` user biasa, `!memory`, `!schedules`, `!trigger`, `!chats`, `!status`, `!end` sesi non-owner) dan broad read-only di luar sandbox, namun **100% dilarang deterministik menyentuh dapur/kode bot, DM pribadi Owner, `!admin`/`!sudo`/`!sadmin`, maupun setting global Owner**.
+  - **Mod Bot (`🛡️` — `!eai` / `!eagent`):** Dikelola Owner di SQLite via `!mod add/scope/remove` (global non-DM-Owner atau scoped per daftar chat). Dapat menjalankan moderasi harian (`!mute`, `!blockuser` user biasa, `!memory`, `!schedules`, `!trigger`, `!chats`, `!status`, `!usage`, `!end` sesi non-owner) dan broad read-only di luar sandbox, namun **100% dilarang deterministik menyentuh dapur/kode bot, DM pribadi Owner, `!admin`/`!sudo`/`!sadmin`, maupun setting global Owner**.
   - **Owner Bot (`🔒` `!admin` & `🔓` `!eai`/`!sadmin`/`!sudo`):** Akar kepercayaan *immutable* dari `.env`. Pada sesi Shared Elevated (`!eai`), **BridgeServer & `PreToolUse` Hook menegakkan rumus `effectiveTier = min(sessionTier, turnRole)` pada setiap turn** (non-owner otomatis turun ke `sandboxed` + shell/write diblokir deterministik; tidak lagi bergantung pada prompt LLM).
   - **Owner Approval Gate (`!gate`) & Audit/Alerts:** Mod Bot atau Agent yang mentok boundary/RBAC dapat mengajukan permintaan bersnapshot *immutable* melalui `wa_request_approval` (`POST /request-approval`), yang mengirim alert ke DM Owner dengan nomor urut slot aktif (`#1`, `#2`, ... yang otomatis bebas kembali setelah selesai/ditolak/expired). Owner menyetujui (`!gate <no> grant`, klaim atomik + eksekusi async di background) atau menolak (`!gate <no> veto [alasan]`). Seluruh aksi lintas-chat, moderasi Mod Bot, blokir hook, upaya eskalasi, dan lifecycle approval gate dicatat ke SQLite `audit_logs` (`!audit`) serta mengirim alert ke DM Owner (`!alerts on|off`).
   - **Kontrol Live Lintas-Chat (`--chat <jid>`):** Mendukung `!mute`, `!unmute`, `!model`, `!access`, `!groupstatus`, `!memory`, `!schedules`, `!trigger` langsung dari DM. Owner tetap bisa memicu AI di chat yang di-`!mute` (konsisten dengan mode `whitelist`) dan mendapat reserved slot sesi (`+1`).
@@ -128,6 +128,7 @@ Semua perintah mendukung prefix `!`, `.`, atau `/` (contoh: `!model`, `/model`, 
 | `!trigger [--chat <groupJid>] ...` | Admin Grup / Mod / Owner | Mengatur pesan otomatis welcome/goodbye grup (mendukung lintas-grup dari DM). |
 | `!groupstatus [--chat <jid>] [members\|admins\|off\|reset]` | Mod (scope) / Owner | Mengatur kebijakan Story Grup. |
 | `!status` / `!sessions` | Mod (scope) / Owner | Menampilkan status gateway, sesi aktif (beserta `chatJid` & badge tier), pool, dan statistik DB. |
+| `!usage [refresh\|raw]` | Mod / Owner | Menampilkan sisa kuota akun Antigravity (`agy usage --json`) lengkap dengan visualisasi emoji block bar, waktu reset WIB + hitung mundur, dan model aktif chat (non-blocking async + cache 30 detik). |
 | `!audit [limit] [denied\|<aksi>]` | Mod (milik sendiri) / Owner (semua) | Melihat jejak audit aksi lintas-chat, moderasi, dan blokir keamanan. |
 | `!mod [list\|add\|scope\|remove]` | Owner | Mengelola daftar dan scope Mod Bot di SQLite secara live. |
 | `!gate [<no>\|<no> grant\|<no> veto [alasan]]` | Owner | Owner Approval Gate: daftar request `pending` (nomor urut aktif), lihat snapshot payload, setujui (eksekusi async), atau tolak. |
@@ -143,7 +144,7 @@ npm run doctor              # Cek kesehatan 2 proses PM2, SQLite, IPC, disk, dan
 npm run relogin             # Relogin cepat: timpa sesi lama -> Pairing Code -> restart wa-gateway
 npm run relogin -- --status # Cek status logout sentinel (read-only)
 npm run flush               # Bersihkan manual jejak sesi agy milik bot dari disk
-npm run check               # Verifikasi sintaks seluruh 23 modul src/
+npm run check               # Verifikasi sintaks seluruh modul src/
 npm test                    # Jalankan automated test suite (node --test)
 ```
 
@@ -155,7 +156,7 @@ npm test                    # Jalankan automated test suite (node --test)
 | :--- | :--- |
 | `src/shared/` | Konfigurasi `zod` (`config.js`), Pino logger (`logger.js`), SQLite WAL + FTS5 (`db.js`), dan protokol Unix Socket IPC (`ipc-protocol.js`). |
 | `src/gateway/` | **Process 1 (`wa-gateway`):** Baileys v7 socket, SQLite Auth Store, adaptive `bot_mode` & JID/LID resolver, lazy media + async `ffmpeg`, presence manager, RPC actions, dan logout guard. |
-| `src/agent-daemon/` | **Process 2 (`agent-daemon`):** Multi-prefix router, parallel session manager + sliding TTL, pre-warm `agy` pool, hybrid feedback controller, Bearer-token HTTP bridge, Owner Approval Gate (`approval-gate.js`), dan 24/7 history cleaner. |
+| `src/agent-daemon/` | **Process 2 (`agent-daemon`):** Multi-prefix router, parallel session manager + sliding TTL, pre-warm `agy` pool, hybrid feedback controller, Bearer-token HTTP bridge, Owner Approval Gate (`approval-gate.js`), monitor kuota `agy` (`usage.js`), dan 24/7 history cleaner. |
 | `src/mcp/` | Stdio MCP server v2 (`wa-mcp-server.js`) dengan 37 tools Baileys-aware (termasuk Control Plane & `wa_request_approval`). |
 | `src/cli/` | Utilitas CLI operasional (`relogin.js`, `doctor.js`, `flush.js`). |
 | `data/` | Data runtime terisolasi: `bot.db` (chat FTS5, sesi, setting), `wa-auth.db` (kredensial Baileys), `gateway.sock`, `ipc.secret`, dan `logged-out.json`. |

@@ -2,7 +2,7 @@
 
 > **Version:** 2.2.0  
 > **Status:** Authoritative Reference  
-> **Key Modules:** `src/shared/rbac.js`, `src/agent-daemon/sandbox-guard-hook.js`, `src/agent-daemon/bridge-server.js`, `src/agent-daemon/router.js`, `src/agent-daemon/owner-alerts.js`, `src/agent-daemon/agy-pool.js`, `src/shared/db.js`, `src/mcp/wa-mcp-server.js`
+> **Key Modules:** `src/shared/rbac.js`, `src/agent-daemon/sandbox-guard-hook.js`, `src/agent-daemon/bridge-server.js`, `src/agent-daemon/router.js`, `src/agent-daemon/usage.js`, `src/agent-daemon/owner-alerts.js`, `src/agent-daemon/agy-pool.js`, `src/shared/db.js`, `src/mcp/wa-mcp-server.js`
 
 ---
 
@@ -33,6 +33,7 @@ Hak akses dibagi secara ortogonal ke dalam **dua sumbu independen**:
 | Write file di luar `sandbox/sessions/<id>` | ❌ DENY | ❌ DENY | ❌ **100% DENY** | ✅ (turn Owner) |
 | `wa_list_chats` / `wa_list_groups` / `!chats` / `!groups` | ❌ `403` | ❌ `403` | 🟨 Scope Mod (**DM Owner hidden**) | ✅ Semua chat/grup |
 | `wa_status` / `!status` / `!sessions` | ❌ `403` | ❌ `403` | 🟨 Ringkasan + sesi dalam scope | ✅ Full telemetry |
+| `!usage [refresh\|raw]` | ❌ | ❌ | ✅ Kuota `agy` (RO, cache 30d, diaudit) | ✅ Kuota `agy` (RO, cache 30d, diaudit) |
 | `!mute` / `!unmute` / `!groupstatus` / `!trigger` (`--chat <jid>`) | ❌ | 🟨 `!trigger` grupnya | 🟨 Chat dalam scope (bukan DM Owner) | ✅ Semua chat |
 | `!blockuser` / `!unblockuser` | ❌ | ❌ | 🟨 Hanya user biasa (anti-block Owner/Mod) | ✅ Semua non-owner |
 | `!end` / `!cancel` / `wa_admin_sessions` | 🟨 Sesi sendiri | 🟨 Sesi sendiri | 🟨 Sesi `user`/`mod` di scope (dilarang kill sesi Owner Elevated) | ✅ Semua sesi |

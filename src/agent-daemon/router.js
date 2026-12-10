@@ -37,6 +37,7 @@ const BUILTIN_COMMANDS = new Set([
   "help",
   "status",
   "sessions",
+  "usage",
   "end",
   "cancel",
   "model",
@@ -74,6 +75,7 @@ const OWNER_ONLY_COMMANDS = new Set([
 const MOD_OR_OWNER_COMMANDS = new Set([
   "status",
   "sessions",
+  "usage",
   "mute",
   "block",
   "unmute",
