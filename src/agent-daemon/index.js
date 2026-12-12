@@ -56,6 +56,8 @@ import {
   formatUsageMessage,
   parseUsageCommandArgs
 } from "./usage.js";
+import { AnnouncerPublisher } from "./announcer/publisher.js";
+import { AnnouncerEngine } from "./announcer/engine.js";
 
 ensureDirectories(config);
 const logger = createLogger("agent-daemon");
@@ -90,6 +92,7 @@ async function gatewayCall(method, params = {}, timeoutMs = 25000) {
 }
 
 let sessionManager = null;
+let announcerEngine = null;
 
 const ownerAlerts = new OwnerAlertNotifier({
   config,
@@ -155,6 +158,7 @@ const bridgeServer = new BridgeServer({
   getDaemonStatus,
   scheduler,
   getSessionManager: () => sessionManager,
+  getAnnouncerEngine: () => announcerEngine,
   ownerAlerts,
   approvalGate,
   logger
@@ -174,6 +178,26 @@ sessionManager = new SessionManager({
   bridgeServer,
   historyCleaner,
   gatewayCall,
+  logger
+});
+
+const announcerPublisher = new AnnouncerPublisher({
+  config,
+  db,
+  agyPool,
+  bridgeServer,
+  historyCleaner,
+  gatewayCall,
+  logger
+});
+
+announcerEngine = new AnnouncerEngine({
+  config,
+  db,
+  gatewayCall,
+  publisher: announcerPublisher,
+  ownerAlerts,
+  isPausedFn: () => (sessionManager ? sessionManager.isPaused() : true),
   logger
 });
 
@@ -245,10 +269,13 @@ async function handleBuiltinCommand(msg, route) {
       `• *Balas (Reply) pesan AI* — Melanjutkan sesi yang sama ${ttlHint}.`,
       `• \`${p}memory\` — Lihat daftar memori aktif khusus chat ini.`,
       `• \`${p}schedules\` — Lihat daftar pengingat terjadwal aktif di chat ini.`,
+      `• \`${p}announcer\` — Buka sesi setup Agentic Announcer (otomatis/watcher/persona, tanpa TTL).`,
+      `• \`${p}announcer-save\` / \`${p}aktif\` — Tutup sesi setup & aktifkan Announcer.`,
+      `• \`${p}announce <topik/link/media>\` — Terbitkan pengumuman on-demand ke target adminmu.`,
       ...(msg.isGroup
         ? [`• \`${p}trigger [welcome|goodbye|status|reset]\` — Atur pesan otomatis masuk/keluar grup _(Admin Grup / Mod / Owner)_.`]
         : []),
-      `• \`${p}end\` / \`${p}cancel\` — Menghentikan/menutup sesi aktif milikmu.`
+      `• \`${p}end\` / \`${p}cancel\` — Menghentikan/menutup sesi aktif milikmu (membatalkan setup tanpa mengaktifkan draft).`
     ];
 
     if (isMod) {
@@ -291,6 +318,58 @@ async function handleBuiltinCommand(msg, route) {
       lines.push(`• \`${p}status\` / \`${p}sessions\` / \`${p}usage [refresh|raw]\` / \`${p}flush [dry-run]\` — Status, sesi aktif, kuota agy, dan bersihkan history agy.`);
     }
     await reply(lines.join("\n"));
+    return;
+  }
+
+  if (command === "announcer-save" || command === "aktif") {
+    let targetSessionId = args.trim() || null;
+    if (!targetSessionId && msg.quoted?.id) {
+      const bound = db.findSessionByBotMessageId(msg.quoted.id);
+      if (bound && bound.sessionTier === "announcer_setup") {
+        targetSessionId = bound.sessionId;
+      }
+    }
+    const res = await sessionManager.closeAnnouncerSetupSession({
+      sessionId: targetSessionId,
+      senderJid: msg.senderJid,
+      senderLid: msg.senderLid,
+      chatJid: msg.chatJid,
+      activate: true
+    });
+    if (!res.closedSessionId && res.activatedJobs.length === 0) {
+      await reply(
+        `ℹ️ Tidak ada sesi setup \`!announcer\` atau draft Announcer yang menunggu diaktifkan.\nGunakan \`${prefix}announcer\` untuk mulai mengatur.`
+      );
+      return;
+    }
+    auditCommand(msg, roleInfo, {
+      action: "announcer_activate",
+      paramsSummary: {
+        sessionId: res.closedSessionId,
+        activatedIds: res.activatedJobs.map((j) => j.id)
+      },
+      outcome: "allowed"
+    });
+    if (res.activatedJobs.length > 0) {
+      const jobLines = res.activatedJobs.map((j) => {
+        const tgtLabels = (j.targets || []).map((t) => t.name || t.targetJid).join(", ");
+        return `• *${j.title}* (\`${j.id}\`) — _${j.triggerType}_ → ${tgtLabels}`;
+      });
+      await reply(
+        [
+          `✅ *Setup Announcer Disimpan & Diaktifkan!*`,
+          ...jobLines,
+          ``,
+          `_Sesi setup telah ditutup. Untuk watcher baru, siklus pertama akan melakukan baseline seeding otomatis agar tidak spam berita lama._`
+        ].join("\n")
+      );
+      // Trigger an immediate background tick so new watchers seed their baseline promptly
+      announcerEngine.tick().catch(() => {});
+    } else {
+      await reply(
+        `✅ *Sesi setup Announcer ditutup.* Semua perubahan pada jadwal aktifmu sudah tersimpan.`
+      );
+    }
     return;
   }
 
@@ -670,7 +749,7 @@ async function handleBuiltinCommand(msg, route) {
       `• *Akses Global:* ${accessMode} | Chat Muted: ${chatCfg.muted ? "Ya" : "Tidak"} | Story Grup: ${chatCfg.groupStatusPolicy || config.defaultGroupStatusPolicy}`,
       `• *Sesi Paralel:* ${sessions.length}/${config.maxActiveSessions} aktif (+${st.daemon.ownerReservedSlots} reserved Owner) | TTL: ${st.daemon.sessionTtlLabel}`,
       `• *Direktori & Moderasi:* ${st.database.chats} chat | ${st.database.mutedChats} muted | ${st.database.blockedUsers} user diblokir | ${st.database.activeMods} Mod`,
-      `• *Memory & Jadwal:* ${st.database.memories} memori | ${st.database.pendingSchedules} pengingat aktif`
+      `• *Memory & Jadwal:* ${st.database.memories} memori | ${st.database.pendingSchedules} pengingat aktif | 📢 Announcer: ${st.database.announcerActiveJobs || 0} job (${st.database.announcerTargets || 0} target)`
     ];
     if (isOwner) {
       lines.push(
@@ -692,6 +771,8 @@ async function handleBuiltinCommand(msg, route) {
             ? "🔓"
             : s.sessionTier === "mod_shared"
             ? "🛡️"
+            : s.sessionTier === "announcer_setup"
+            ? "📢"
             : "📦";
         const stateIcon = s.running ? "⚙️" : "💤";
         lines.push(
@@ -1246,6 +1327,7 @@ ipcClient.on("event", async (eventName, payload) => {
     if (gatewaySnapshot.state === "connected") {
       sessionManager.setPaused(false, "gateway_connected");
       scheduler.tick().catch(() => {});
+      announcerEngine.tick().catch(() => {});
     } else if (gatewaySnapshot.state === "logged_out") {
       logger.warn(
         { reason: payload?.reason, statusCode: payload?.statusCode },
@@ -1265,10 +1347,23 @@ ipcClient.on("event", async (eventName, payload) => {
 
     const route = routeIncomingMessage(msg, { config, db });
 
-    if (route.action === "ignore") return;
+    if (route.action === "ignore") {
+      if (announcerEngine.hasPendingDisambiguation(msg.chatJid, msg.senderJid)) {
+        await announcerEngine.handleDisambiguationReply(msg);
+      }
+      return;
+    }
 
     if (route.action === "command") {
       await handleBuiltinCommand(msg, route);
+      return;
+    }
+
+    if (route.action === "announce_ondemand") {
+      await announcerEngine.handleOnDemandAnnounce(msg, {
+        promptText: route.promptText,
+        isOwner: Boolean(route.roleInfo?.isOwner || msg.isOwner)
+      });
       return;
     }
 
@@ -1348,6 +1443,14 @@ ipcClient.on("event", async (eventName, payload) => {
     return;
   }
 
+  if (eventName === "newsletter.admin_invite") {
+    if (sessionManager.isPaused()) return;
+    await announcerEngine.handleChannelAdminInvite(payload).catch((err) => {
+      logger.error({ err: err?.message }, "[agent-daemon] Error handling newsletter.admin_invite");
+    });
+    return;
+  }
+
   if (eventName === "group.participants_update") {
     if (sessionManager.isPaused()) return;
     await handleGroupParticipantsUpdate(payload, {
@@ -1399,6 +1502,7 @@ async function shutdown(signal) {
   logger.info({ signal }, "[agent-daemon] Shutting down cleanly...");
   clearInterval(maintenanceInterval);
   scheduler.stop();
+  announcerEngine.stop();
   approvalGate.stop();
   ipcClient.close();
   await approvalGate.waitForPendingExecutions();
@@ -1415,6 +1519,7 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
   historyCleaner.cleanupStaleSessionDirs([]);
   await bridgeServer.start();
   scheduler.start();
+  announcerEngine.start();
   approvalGate.start();
   ipcClient.start();
   logger.info(

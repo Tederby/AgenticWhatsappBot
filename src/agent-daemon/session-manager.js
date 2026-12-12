@@ -9,6 +9,7 @@ import {
 import { buildTurnMemoryContext } from "./memory-engine.js";
 import { TurnFeedbackController } from "./feedback-controller.js";
 import { resolveChatModel } from "../shared/config.js";
+import { computeNextAnnouncerRunAt } from "./announcer/policy.js";
 import {
   areEquivalentChats,
   expandEquivalentJids,
@@ -123,6 +124,23 @@ export class SessionManager {
 
     const roleInfo = resolveSenderRole(msg, { config: this.config, db: this.db });
     const resolvedTier = normalizeSessionTier(sessionTier, { isElevated, ownerOnly });
+    const isAnnouncerSetup = resolvedTier === "announcer_setup";
+
+    // If user already has an active announcer_setup session in this chat, resume it cleanly instead of duplicating!
+    if (isAnnouncerSetup) {
+      const existingSetup = this.db.findActiveAnnouncerSetupSession(msg.chatJid, [
+        msg.senderJid,
+        msg.senderLid
+      ]);
+      if (existingSetup) {
+        return this.continueSession(existingSetup.sessionId, msg, {
+          promptText:
+            promptText ||
+            "Lanjutkan sesi setup Announcer ini dan tampilkan ringkasan target & draft/job saat ini."
+        });
+      }
+    }
+
     const effectiveCap = roleInfo.isOwner
       ? this.config.maxActiveSessions + (this.config.ownerReservedSessionSlots ?? 1)
       : this.config.maxActiveSessions;
@@ -141,9 +159,13 @@ export class SessionManager {
     }
 
     const chatSettings = this.db.getChatSettings(msg.chatJid);
-    const { model, effort } = resolveChatModel(chatSettings, this.config);
+    const { model, effort } = isAnnouncerSetup
+      ? { model: this.config.announcerSetupModel || "gemini-4-neon-medium", effort: null }
+      : resolveChatModel(chatSettings, this.config);
 
-    const sessionId = `ses_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+    const sessionId = isAnnouncerSetup
+      ? `ann_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`
+      : `ses_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
     const proc = this.agyPool.claim({
       sessionId,
       chatJid: msg.chatJid,
@@ -165,6 +187,7 @@ export class SessionManager {
       isOwnerInitiator: Boolean(roleInfo.isOwner),
       isElevated: Boolean(isElevated),
       ownerOnly: Boolean(ownerOnly),
+      noTtl: isAnnouncerSetup,
       sessionTier: resolvedTier,
       model,
       effort,
@@ -189,6 +212,7 @@ export class SessionManager {
       isOwnerInitiator: Boolean(roleInfo.isOwner),
       isElevated: Boolean(isElevated),
       ownerOnly: Boolean(ownerOnly),
+      noTtl: isAnnouncerSetup,
       sessionTier: resolvedTier,
       model,
       effort,
@@ -205,17 +229,94 @@ export class SessionManager {
     if (this.paused) {
       return { ok: false, reason: "paused" };
     }
-    const runtime = this.sessions.get(sessionId);
+    let runtime = this.sessions.get(sessionId);
+    let rehydrated = false;
+
     if (!runtime || runtime.closing) {
-      // In-memory runtime already gone; treat as expired once
-      this.db.unbindSession(sessionId);
-      await this.gatewayCall("send_reaction", {
-        to: msg.chatJid,
-        messageId: msg.id,
-        key: msg.key,
-        emoji: "❌"
-      }).catch(() => {});
-      return { ok: false, reason: "expired" };
+      // Check if this is a persistent no-TTL announcer_setup session whose worker was reaped from RAM
+      const dbSession = this.db.getSession(sessionId);
+      if (dbSession && dbSession.status === "active" && (dbSession.noTtl || dbSession.sessionTier === "announcer_setup")) {
+        // Lock announcer_setup continuation strictly to its initiator (or Owner)
+        const senderSet = expandEquivalentJids([msg.senderJid, msg.senderLid], this.db);
+        const initSet = expandEquivalentJids([dbSession.initiatorJid], this.db);
+        const roleInfo = resolveSenderRole(msg, { config: this.config, db: this.db });
+        const isSameInitiator = [...senderSet].some((id) => initSet.has(id));
+        if (!isSameInitiator && !roleInfo.isOwner) {
+          await this.gatewayCall("send_reaction", {
+            to: msg.chatJid,
+            messageId: msg.id,
+            key: msg.key,
+            emoji: "🔒"
+          }).catch(() => {});
+          return { ok: false, reason: "announcer_setup_initiator_only" };
+        }
+
+        const model = dbSession.model || this.config.announcerSetupModel || "gemini-4-neon-medium";
+        const proc = this.agyPool.claim({
+          sessionId: dbSession.sessionId,
+          chatJid: dbSession.chatJid,
+          isOwner: dbSession.isOwnerInitiator,
+          isElevated: false,
+          ownerOnly: false,
+          sessionTier: "announcer_setup",
+          model,
+          effort: null
+        });
+        runtime = {
+          sessionId: dbSession.sessionId,
+          chatJid: dbSession.chatJid,
+          initiatorJid: dbSession.initiatorJid,
+          initiatorLid: msg.senderLid || null,
+          initiatorName: dbSession.initiatorName || msg.senderName || dbSession.initiatorJid,
+          initiatorRole: roleInfo.role,
+          isOwnerInitiator: dbSession.isOwnerInitiator,
+          isElevated: false,
+          ownerOnly: false,
+          noTtl: true,
+          sessionTier: "announcer_setup",
+          model,
+          effort: null,
+          proc,
+          sandboxDir: proc.sandboxDir,
+          queue: [],
+          running: false,
+          activeAbort: null,
+          turnCount: dbSession.turnCount || 0,
+          createdAt: dbSession.createdAt || Date.now(),
+          lastActiveAt: Date.now(),
+          ttlTimer: null,
+          closing: false
+        };
+        this.sessions.set(dbSession.sessionId, runtime);
+        rehydrated = true;
+      } else {
+        // In-memory runtime already gone; treat as expired once
+        this.db.unbindSession(sessionId);
+        await this.gatewayCall("send_reaction", {
+          to: msg.chatJid,
+          messageId: msg.id,
+          key: msg.key,
+          emoji: "❌"
+        }).catch(() => {});
+        return { ok: false, reason: "expired" };
+      }
+    }
+
+    // Lock active announcer_setup session strictly to initiator or Owner
+    if (runtime.sessionTier === "announcer_setup" && !rehydrated) {
+      const senderSet = expandEquivalentJids([msg.senderJid, msg.senderLid], this.db);
+      const initSet = expandEquivalentJids([runtime.initiatorJid, runtime.initiatorLid], this.db);
+      const roleInfo = resolveSenderRole(msg, { config: this.config, db: this.db });
+      const isSameInitiator = [...senderSet].some((id) => initSet.has(id));
+      if (!isSameInitiator && !roleInfo.isOwner) {
+        await this.gatewayCall("send_reaction", {
+          to: msg.chatJid,
+          messageId: msg.id,
+          key: msg.key,
+          emoji: "🔒"
+        }).catch(() => {});
+        return { ok: false, reason: "announcer_setup_initiator_only" };
+      }
     }
 
     this._resetTtlTimer(runtime);
@@ -241,8 +342,59 @@ export class SessionManager {
       }).catch(() => {});
     }
 
-    this._enqueueTurn(runtime, { msg, promptText, isFirstTurn: false });
-    return { ok: true, sessionId, queued: runtime.running, queuePosition: runtime.queue.length };
+    this._enqueueTurn(runtime, {
+      msg,
+      promptText,
+      isFirstTurn: rehydrated,
+      announcerResumeNote: rehydrated
+        ? "Worker sebelumnya di-idle/reap dari RAM untuk hemat memori; sesi setup dilanjutkan otomatis. Muat savedata & draft job terbaru lewat wa_announcer_list_targets & wa_announcer_list_jobs."
+        : null
+    });
+    return { ok: true, sessionId, rehydrated, queued: runtime.running, queuePosition: runtime.queue.length };
+  }
+
+  /**
+   * Explicitly closes an `announcer_setup` session (`!announcer-save` / `!aktif` vs `!end`).
+   * Only activates draft jobs when `activate === true`!
+   */
+  async closeAnnouncerSetupSession({
+    sessionId = null,
+    senderJid,
+    senderLid = null,
+    chatJid,
+    activate = true
+  }) {
+    let targetSession = sessionId ? this.db.getSession(sessionId) : null;
+    if (!targetSession || targetSession.sessionTier !== "announcer_setup" || targetSession.status !== "active") {
+      targetSession = this.db.findActiveAnnouncerSetupSession(chatJid, [senderJid, senderLid]);
+    }
+
+    let activatedJobs = [];
+    if (activate) {
+      activatedJobs = this.db.activateDraftAnnouncerJobs({
+        setupSessionId: targetSession?.sessionId || null,
+        creatorJids: [senderJid, senderLid],
+        computeNextRunFn: (job, now) => computeNextAnnouncerRunAt(job, now)
+      });
+    }
+
+    if (targetSession) {
+      const runtime = this.sessions.get(targetSession.sessionId);
+      if (runtime) {
+        try {
+          runtime.activeAbort?.abort();
+        } catch {}
+        runtime.queue.length = 0;
+        await this.expireSession(runtime.sessionId, { skipSummary: true, reason: activate ? "announcer_saved" : "announcer_cancelled" });
+      } else {
+        this.db.unbindSession(targetSession.sessionId);
+      }
+    }
+
+    return {
+      closedSessionId: targetSession?.sessionId || null,
+      activatedJobs
+    };
   }
 
   async cancelOrEndSession({
@@ -301,6 +453,15 @@ export class SessionManager {
       await this.expireSession(s.sessionId, { skipSummary: true, reason: "manual_end" });
       ended++;
     }
+
+    // Also close any idle-reaped persistent announcer_setup session in DB for this chat/sender
+    if (ended === 0) {
+      const persistedSetup = this.db.findActiveAnnouncerSetupSession(chatJid, [senderJid, senderLid]);
+      if (persistedSetup && (!sessionId || persistedSetup.sessionId === sessionId)) {
+        this.db.unbindSession(persistedSetup.sessionId);
+        ended++;
+      }
+    }
     return ended;
   }
 
@@ -317,7 +478,7 @@ export class SessionManager {
     if (!next) return;
 
     runtime.running = true;
-    const { msg, promptText, isFirstTurn } = next;
+    const { msg, promptText, isFirstTurn, announcerResumeNote = null } = next;
     const turnId = `turn_${Date.now()}_${crypto.randomBytes(2).toString("hex")}`;
     const abortController = new AbortController();
     runtime.activeAbort = abortController;
@@ -454,7 +615,8 @@ export class SessionManager {
           groupRoles,
           recentOverviews,
           memoryContext,
-          projectsDir: this.config.projectsDir
+          projectsDir: this.config.projectsDir,
+          announcerResumeNote
         });
       } else {
         prompt = buildFollowUpPrompt({
@@ -532,6 +694,22 @@ export class SessionManager {
       runtime.ttlTimer = null;
     }
     if (runtime.closing) return;
+
+    // Persistent no-TTL sessions (announcer_setup): NEVER expire in SQLite!
+    // Instead, reap ONLY the idle RAM worker after announcerWorkerIdleReapMs; user reply auto-resumes!
+    if (runtime.noTtl || runtime.sessionTier === "announcer_setup") {
+      const reapMs = this.config.announcerWorkerIdleReapMs ?? 600000;
+      runtime.ttlTimer = setTimeout(() => {
+        if (runtime.running) {
+          this._resetTtlTimer(runtime);
+          return;
+        }
+        this.reapIdlePersistentWorker(runtime.sessionId).catch(() => {});
+      }, reapMs);
+      if (runtime.ttlTimer.unref) runtime.ttlTimer.unref();
+      return;
+    }
+
     const ttlMs = this.getEffectiveSessionTtlMs();
     if (!ttlMs || ttlMs <= 0) {
       // TTL disabled: session persists until evicted via LRU (maxActiveSessions) or !end
@@ -548,6 +726,35 @@ export class SessionManager {
     if (runtime.ttlTimer.unref) runtime.ttlTimer.unref();
   }
 
+  /**
+   * Releases ONLY the in-memory `agy` worker for a persistent `announcer_setup` session to free RAM,
+   * while keeping the SQLite session row `active` & reply listeners intact for seamless auto-resume!
+   */
+  async reapIdlePersistentWorker(sessionId) {
+    const runtime = this.sessions.get(sessionId);
+    if (!runtime || runtime.closing || runtime.running) return false;
+    runtime.closing = true;
+    if (runtime.ttlTimer) clearTimeout(runtime.ttlTimer);
+    this.sessions.delete(sessionId);
+
+    this.logger.info?.(
+      { sessionId, chatJid: runtime.chatJid },
+      "[session-manager] Reaping idle announcer_setup worker from RAM (SQLite session stays active)"
+    );
+    const convId = runtime.proc.conversationId;
+    this.bridgeServer.revokeToken(runtime.proc.processToken);
+    runtime.proc.dispose();
+
+    const sandboxToClean = runtime.sandboxDir;
+    setTimeout(() => {
+      this.historyCleaner.cleanupSandboxDir(sandboxToClean);
+      if (convId && this.config.cleanupAgyHistory && this.config.agyHistoryMode === "auto") {
+        this.historyCleaner.deleteConversationArtifacts(convId);
+      }
+    }, 1800).unref?.();
+    return true;
+  }
+
   async _evictOldestIdleIfPossible() {
     let oldest = null;
     for (const s of this.sessions.values()) {
@@ -558,6 +765,10 @@ export class SessionManager {
       }
     }
     if (!oldest) return false;
+    if (oldest.noTtl || oldest.sessionTier === "announcer_setup") {
+      await this.reapIdlePersistentWorker(oldest.sessionId);
+      return true;
+    }
     await this.expireSession(oldest.sessionId, { reason: "capacity_evict" });
     return true;
   }
@@ -766,7 +977,9 @@ export class SessionManager {
       if (s.ttlTimer) clearTimeout(s.ttlTimer);
       this.bridgeServer.revokeToken(s.proc.processToken);
       s.proc.dispose();
-      this.db.markSessionExpiredUnnotified(s.sessionId);
+      if (!s.noTtl && s.sessionTier !== "announcer_setup") {
+        this.db.markSessionExpiredUnnotified(s.sessionId);
+      }
     }
     this.sessions.clear();
     this.agyPool.disposeStandby();

@@ -610,6 +610,8 @@ export class AgyProcessPool {
         ? "whatsapp-bot-owner"
         : isModElevated
         ? "whatsapp-bot-mod"
+        : resolvedProfile === "announcer_setup" || resolvedProfile === "announcer_runtime"
+        ? "whatsapp-bot-announcer"
         : "whatsapp-bot",
       model,
       effort,
@@ -718,6 +720,10 @@ export class AgyProcessPool {
         ? "elevated"
         : resolvedTier === "mod_shared"
         ? "mod_elevated"
+        : resolvedTier === "announcer_setup"
+        ? "announcer_setup"
+        : resolvedTier === "announcer_runtime"
+        ? "announcer_runtime"
         : "sandboxed";
 
     const defaultSel = normalizeModelSelection(this.config.defaultModel, this.config.defaultEffort ?? null);
@@ -726,7 +732,7 @@ export class AgyProcessPool {
       : defaultSel;
 
     let proc = null;
-    const candidate = this.standby[profile];
+    const candidate = this.standby[profile] || null;
     const matchesDefault =
       desiredSel.model === defaultSel.model && desiredSel.effort === defaultSel.effort;
 
@@ -735,7 +741,13 @@ export class AgyProcessPool {
       this.standby[profile] = null;
       setImmediate(() => this._prewarmProfile(profile));
     } else {
-      const sandboxDir = path.join(this.config.sessionsDir, sessionId);
+      const baseSessionsDir =
+        resolvedTier === "announcer_setup"
+          ? this.config.announcerSessionsDir
+          : resolvedTier === "announcer_runtime"
+          ? this.config.announcerRuntimeDir
+          : this.config.sessionsDir;
+      const sandboxDir = path.join(baseSessionsDir, sessionId);
       fs.mkdirSync(sandboxDir, { recursive: true });
       proc = this._spawnProcess({
         profile,
@@ -757,6 +769,44 @@ export class AgyProcessPool {
       sandboxDir: proc.sandboxDir
     });
 
+    return proc;
+  }
+
+  /**
+   * Spawns a dedicated ephemeral throwaway worker (never touches standby pool)
+   * for stateless runtime tasks such as Agentic Announcer publishing.
+   */
+  spawnEphemeral({
+    sessionId,
+    chatJid,
+    sessionTier = "announcer_runtime",
+    model = null,
+    effort = null,
+    sandboxDir,
+    announcerContext = null
+  }) {
+    const resolvedModel = normalizeModelSelection(
+      model || this.config.announcerPublishModel || this.config.defaultModel,
+      effort ?? null
+    );
+    fs.mkdirSync(sandboxDir, { recursive: true });
+    const proc = this._spawnProcess({
+      profile: sessionTier,
+      isElevated: false,
+      model: resolvedModel.model,
+      effort: resolvedModel.effort,
+      sandboxDir
+    });
+    this.bridgeServer.bindToken(proc.processToken, {
+      sessionId,
+      chatJid,
+      isOwner: false,
+      isElevated: false,
+      ownerOnly: false,
+      sessionTier,
+      sandboxDir,
+      announcerContext
+    });
     return proc;
   }
 

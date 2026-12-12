@@ -754,6 +754,163 @@ server.tool(
   }
 );
 
+// 38. wa_announcer_list_targets (Announcer Setup savedata & admin group/channel scan)
+server.tool(
+  "wa_announcer_list_targets",
+  "Load the user's savedata list of admin Groups/Communities and verified WhatsApp Channels for Agentic Announcer. Always call with refresh: false first to avoid redundant scanning; pass refresh: true only when empty or explicitly requested.",
+  {
+    refresh: z
+      .boolean()
+      .default(false)
+      .describe("Set true to re-scan participating WhatsApp groups & verify pending Channel admin invites")
+  },
+  async (params) => {
+    const res = await callBridge("/announcer/list-targets", "POST", params, 30000);
+    return mcpResult(res, "Failed to list announcer targets");
+  }
+);
+
+// 39. wa_announcer_update_target (Set alias & default flag in savedata)
+server.tool(
+  "wa_announcer_update_target",
+  "Set a short friendly alias and/or mark a target as the user's default target in announcer_targets savedata",
+  {
+    targetJid: z.string().describe("Target Group (@g.us) or Channel (@newsletter) JID"),
+    alias: z.string().max(40).optional().describe("Short nickname for easy natural reference (e.g. 'wibu', 'channel-utama')"),
+    isDefault: z.boolean().optional().describe("Set true to make this target the default for !announce")
+  },
+  async (params) => {
+    const res = await callBridge("/announcer/update-target", "POST", params);
+    return mcpResult(res, "Failed to update announcer target");
+  }
+);
+
+// 40. wa_announcer_list_jobs (Own jobs + Multi-Admin Awareness on shared targets)
+server.tool(
+  "wa_announcer_list_jobs",
+  "List the user's Announcer jobs (draft/active/paused) AND active jobs created by other admins on the same targets (Multi-Admin Awareness) plus user quotas",
+  async () => {
+    const res = await callBridge("/announcer/list-jobs", "POST", {});
+    return mcpResult(res, "Failed to list announcer jobs");
+  }
+);
+
+// 41. wa_announcer_save_job (Create draft or update existing Announcer job)
+server.tool(
+  "wa_announcer_save_job",
+  "Create a new Announcer job (saved as 'draft' until user closes setup with !announcer-save / !aktif) or update an existing job. Supports 1-to-1 and 1-to-many cross-posting (mirror or adaptive), scheduled/watcher/ondemand_profile triggers, persona, style examples, quiet hours, and cooldown.",
+  {
+    id: z.string().optional().describe("Existing job ID to update (omit to create a new draft job)"),
+    title: z.string().min(2).max(120).describe("Friendly job title (e.g. 'Berita Anime Harian')"),
+    triggerType: z.enum(["scheduled", "watcher", "ondemand_profile"]).describe("Trigger mode"),
+    deliveryMode: z.enum(["mirror", "adaptive"]).default("mirror").describe("'mirror' (same text to all targets) or 'adaptive' (1x research, tailored per target)"),
+    targets: z
+      .array(
+        z.object({
+          targetJid: z.string(),
+          personaOverride: z.string().optional().describe("Optional per-target style adaptation when deliveryMode='adaptive'")
+        })
+      )
+      .min(1)
+      .describe("One or more verified target JIDs"),
+    personaPrompt: z.string().max(2000).describe("Natural writing persona & tone instructions (avoid robotic templates)"),
+    styleExamples: z.array(z.string().max(1000)).max(5).optional().describe("1-5 agreed preview examples representing the user's exact writing voice"),
+    topicInstructions: z.string().max(2000).optional().describe("Topics, filters, formatting rules, and editorial instructions"),
+    scheduleConfig: z
+      .object({
+        kind: z.enum(["daily", "weekly", "interval"]).default("daily"),
+        hour: z.number().int().min(0).max(23).optional(),
+        minute: z.number().int().min(0).max(59).optional(),
+        daysOfWeek: z.array(z.number().int().min(0).max(6)).optional().describe("0=Sunday..6=Saturday"),
+        intervalMinutes: z.number().int().min(15).max(1440).optional()
+      })
+      .optional()
+      .describe("Schedule config in WIB (Asia/Jakarta) for triggerType='scheduled'"),
+    watcherConfig: z
+      .object({
+        urls: z.array(z.string().url()).min(1).max(5),
+        pollIntervalMinutes: z.number().int().min(5).max(1440).default(30),
+        maxPostsPerCycle: z.number().int().min(1).max(3).default(1),
+        digestOnBurst: z.boolean().default(true)
+      })
+      .optional()
+      .describe("Feed/Web watcher config for triggerType='watcher' (ALWAYS test URLs with wa_announcer_test_source first!)"),
+    quietHours: z
+      .object({
+        enabled: z.boolean().default(true),
+        startHour: z.number().int().min(0).max(23).default(22),
+        startMinute: z.number().int().min(0).max(59).default(0),
+        endHour: z.number().int().min(0).max(23).default(6),
+        endMinute: z.number().int().min(0).max(59).default(0)
+      })
+      .optional()
+      .describe("Quiet Hours window in WIB where posts are held until wake-up time"),
+    cooldownMinutes: z.number().int().min(0).max(1440).default(30).describe("Minimum minutes between posts per target"),
+    allowMedia: z.boolean().default(true).describe("Whether media/images may be attached when publishing")
+  },
+  async (params) => {
+    const res = await callBridge("/announcer/save-job", "POST", params);
+    return mcpResult(res, "Failed to save announcer job");
+  }
+);
+
+// 42. wa_announcer_set_job_status (Pause / Resume / Delete job)
+server.tool(
+  "wa_announcer_set_job_status",
+  "Pause, resume, or delete an existing Announcer job belonging to the user",
+  {
+    jobId: z.string().describe("Job ID (e.g. 'ann_xxxx')"),
+    action: z.enum(["pause", "resume", "delete"]).describe("Action to perform")
+  },
+  async (params) => {
+    const res = await callBridge("/announcer/set-job-status", "POST", params);
+    return mcpResult(res, "Failed to update announcer job status");
+  }
+);
+
+// 43. wa_announcer_test_source (Live RSS/Atom/HTML test & Cloudflare/anti-bot check)
+server.tool(
+  "wa_announcer_test_source",
+  "Test-fetch a news URL or RSS/Atom/JSON feed directly to verify accessibility, detect Cloudflare/anti-bot blocking, and preview the latest 3 items BEFORE saving a watcher job",
+  {
+    url: z.string().url().describe("Public http(s) RSS/Atom/JSON feed or web page URL to test")
+  },
+  async (params) => {
+    const res = await callBridge("/announcer/test-source", "POST", params, 25000);
+    return mcpResult(res, "Failed to test announcer source URL");
+  }
+);
+
+// 44. wa_announcer_download_image (Runtime Publisher safe remote image fetch)
+server.tool(
+  "wa_announcer_download_image",
+  "Download a public remote image (anti-SSRF, max 10 MB) into the ephemeral runtime sandbox inbox/ for attaching to wa_announcer_publish",
+  {
+    url: z.string().url().describe("Public http(s) image URL")
+  },
+  async (params) => {
+    const res = await callBridge("/announcer/download-image", "POST", params, 25000);
+    return mcpResult(res, "Failed to download announcer image");
+  }
+);
+
+// 45. wa_announcer_publish (Ephemeral Runtime Publisher broadcast)
+server.tool(
+  "wa_announcer_publish",
+  "Publish the finalized announcement (text or image+caption) to verified targets during ephemeral runtime execution. Automatically records history for anti-repetition and falls back to text if @newsletter media upload fails.",
+  {
+    targetJids: z.array(z.string()).min(1).describe("Verified target Group/Channel JIDs to publish to"),
+    text: z.string().min(1).describe("Final natural announcement text (WhatsApp formatting, NO session footer)"),
+    filePath: z.string().optional().describe("Optional local image file path inside the ephemeral sandbox"),
+    sourceUrl: z.string().optional().describe("Optional source article URL for history logging"),
+    title: z.string().optional().describe("Optional short headline for anti-repetition history")
+  },
+  async (params) => {
+    const res = await callBridge("/announcer/publish", "POST", params, 60000);
+    return mcpResult(res, "Failed to publish announcement");
+  }
+);
+
 async function run() {
   const transport = new StdioServerTransport();
   await server.connect(transport);

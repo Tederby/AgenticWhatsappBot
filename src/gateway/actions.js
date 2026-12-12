@@ -13,6 +13,12 @@ import {
   injectWebpStickerExif,
   resolveMimeType
 } from "./media-store.js";
+import {
+  fetchNewsletterInfo,
+  listSubscribedNewsletters,
+  sendNewsletterMedia,
+  tryAcceptNewsletterAdminInvite
+} from "./newsletter.js";
 
 const MAX_GROUP_STATUS_MEDIA_BYTES = 16 * 1024 * 1024; // 16 MB practical WhatsApp status media cap
 const MAX_MEDIA_UPLOAD_BYTES = 64 * 1024 * 1024; // 64 MB practical WhatsApp media preview cap
@@ -568,6 +574,48 @@ export function createGatewayActions({
         } else {
           buffer = fs.readFileSync(fullPath);
           mediaPayload = { document: buffer, fileName, caption, mimetype: resolvedMime };
+        }
+
+        const isNewsletterTarget = String(to).trim().toLowerCase().endsWith("@newsletter");
+        if (isNewsletterTarget) {
+          const mediaKind = asDocument
+            ? "document"
+            : [".jpg", ".jpeg", ".png", ".webp"].includes(ext) || resolvedMime.startsWith("image/")
+            ? "image"
+            : [".mp4", ".mov", ".webm", ".mkv"].includes(ext) || resolvedMime.startsWith("video/")
+            ? "video"
+            : [".mp3", ".ogg", ".opus", ".m4a", ".wav", ".aac", ".flac"].includes(ext) ||
+              resolvedMime.startsWith("audio/")
+            ? "audio"
+            : "document";
+          const nlRes = await sendNewsletterMedia(sock, {
+            to,
+            filePath: fullPath,
+            caption,
+            mimetype: resolvedMime,
+            fileName,
+            mediaKind
+          });
+          const sent = nlRes.sent;
+          if (sent?.key?.id) {
+            recordSentMessageId(sent.key.id);
+            recordMessage(sent.key.id, sent);
+            indexOutboundMessage(sock, {
+              sent,
+              to,
+              text: caption || "",
+              mediaType: mediaKind,
+              mediaMimetype: resolvedMime,
+              mediaFilename: fileName,
+              mediaSize: stat.size
+            });
+          }
+          return {
+            ok: true,
+            messageId: sent?.key?.id || null,
+            mimetype: resolvedMime,
+            newsletterMethod: nlRes.method
+          };
         }
 
         const sent = await sock.sendMessage(to, mediaPayload, options);
@@ -1481,6 +1529,103 @@ export function createGatewayActions({
         }
 
         throw new Error(`Unsupported group_admin action: '${action}'`);
+      }
+
+      case "scan_user_admin_groups": {
+        const sock = requireSock();
+        const { userJid, userLid } = params;
+        if (!userJid && !userLid) {
+          throw new Error("Missing required field: userJid or userLid");
+        }
+        if (typeof sock.groupFetchAllParticipating !== "function") {
+          return { ok: true, data: { groups: [] } };
+        }
+        const participating = (await sock.groupFetchAllParticipating()) || {};
+        const userIds = new Set(await expandIdentityIds(sock, [userJid, userLid]));
+        const botIds = new Set(await expandIdentityIds(sock, [sock.user?.id, sock.user?.lid]));
+        const groups = [];
+
+        for (const meta of Object.values(participating)) {
+          if (!meta?.id) continue;
+          const participants = Array.isArray(meta.participants) ? meta.participants : [];
+          let userIsAdmin = false;
+          let userRole = "member";
+          let botIsAdmin = false;
+          let botRole = "member";
+
+          for (const p of participants) {
+            if (resolver) {
+              if (p.id && p.phoneNumber) resolver.learnPair(p.id, p.phoneNumber);
+              if (p.id && p.lid) resolver.learnPair(p.id, p.lid);
+            }
+            const pIds = [p.id, p.phoneNumber, p.lid].map((x) => normalizeJid(x)).filter(Boolean);
+            const role = p.admin === "superadmin" ? "superadmin" : p.admin === "admin" ? "admin" : "member";
+            const isAdm = role === "admin" || role === "superadmin";
+
+            if (pIds.some((id) => userIds.has(id))) {
+              userRole = role;
+              if (isAdm) userIsAdmin = true;
+            }
+            if (pIds.some((id) => botIds.has(id))) {
+              botRole = role;
+              if (isAdm) botIsAdmin = true;
+            }
+          }
+
+          groupMetadataCache.set(meta.id, { metadata: meta, fetchedAt: Date.now() });
+          db?.upsertChat({
+            chatJid: meta.id,
+            isGroup: true,
+            name: meta.subject || null,
+            participantCount: participants.length,
+            botIsAdmin
+          });
+
+          if (userIsAdmin) {
+            groups.push({
+              targetJid: meta.id,
+              targetType: meta.isCommunityAnnounce ? "community_announce" : "group",
+              name: meta.subject || meta.id,
+              size: participants.length,
+              userRole,
+              userIsAdmin,
+              botRole,
+              botIsAdmin,
+              isAnnouncementOnly: Boolean(meta.announce),
+              isCommunity: Boolean(meta.isCommunity),
+              isCommunityAnnounce: Boolean(meta.isCommunityAnnounce),
+              linkedParent: meta.linkedParent || null
+            });
+          }
+        }
+
+        return { ok: true, data: { count: groups.length, groups } };
+      }
+
+      case "newsletter_metadata": {
+        const sock = requireSock();
+        const { jid, key, type = "jid" } = params;
+        const lookupKey = key || jid;
+        if (!lookupKey) throw new Error("Missing required field: jid or key");
+        const info = await fetchNewsletterInfo(sock, lookupKey, type);
+        if (!info) {
+          return { ok: false, error: `Newsletter metadata not found for '${lookupKey}'` };
+        }
+        return { ok: true, data: info };
+      }
+
+      case "newsletter_list_subscribed": {
+        const sock = requireSock();
+        const channels = await listSubscribedNewsletters(sock);
+        return { ok: true, data: { count: channels.length, channels } };
+      }
+
+      case "newsletter_accept_admin_invite": {
+        const sock = requireSock();
+        const { newsletterJid } = params;
+        if (!newsletterJid) throw new Error("Missing required field: newsletterJid");
+        const result = await tryAcceptNewsletterAdminInvite(sock, newsletterJid);
+        return { ok: true, data: result };
       }
 
       default:

@@ -150,6 +150,11 @@ export function isBotKitchenPath(candidatePath, { botRoot }) {
     return `Akses ke berkas konfigurasi/dapur bot ('${path.basename(norm)}') dilarang secara deterministik.`;
   }
 
+  const announcerAgentsDir = path.join(resolvedBotRoot, "announcer-workspace", ".agents");
+  if (isPathInside(norm, announcerAgentsDir)) {
+    return "Akses ke konfigurasi internal announcer-workspace/.agents/ dilarang secara deterministik.";
+  }
+
   return null;
 }
 
@@ -223,6 +228,20 @@ export function isDeniedPath(
       }
       if (!sandboxDir || !isPathInside(norm, sandboxDir)) {
         return "Akses ke direktori sandbox milik sesi/grup lain dilarang pada mode non-owner.";
+      }
+    }
+
+    const announcerSessionsRoot = path.join(resolvedBotRoot, "announcer-workspace", "sessions");
+    if (isPathInside(norm, announcerSessionsRoot)) {
+      if (norm === announcerSessionsRoot || !sandboxDir || !isPathInside(norm, sandboxDir)) {
+        return "Akses ke direktori sesi Announcer milik user lain dilarang secara deterministik.";
+      }
+    }
+
+    const announcerRuntimeRoot = path.join(resolvedBotRoot, "announcer-workspace", "runtime");
+    if (isPathInside(norm, announcerRuntimeRoot)) {
+      if (norm === announcerRuntimeRoot || !sandboxDir || !isPathInside(norm, sandboxDir)) {
+        return "Akses ke direktori runtime Announcer lain dilarang secara deterministik.";
       }
     }
   }
@@ -470,6 +489,12 @@ export function evaluateToolPolicy(payload, env = process.env, livePolicy = null
   } else if (rawMode === "mod_elevated") {
     effectiveTier = "mod";
     sessionTier = "mod_shared";
+  } else if (rawMode === "announcer_setup") {
+    effectiveTier = "announcer_setup";
+    sessionTier = "announcer_setup";
+  } else if (rawMode === "announcer_runtime") {
+    effectiveTier = "announcer_runtime";
+    sessionTier = "announcer_runtime";
   } else if (rawMode === "sandboxed") {
     effectiveTier = "sandboxed";
     sessionTier = "sandboxed";
@@ -522,6 +547,23 @@ export function evaluateToolPolicy(payload, env = process.env, livePolicy = null
         decision: "deny",
         reason:
           "Owner-Approval Gate (Deterministik): Penulisan/edit file diblokir pada turn [User] di sesi Elevated Shared. Tunggu persetujuan eksplisit dari [Owner Bot]."
+      };
+    }
+  }
+
+  // CRITICAL: `announcer_setup` & `announcer_runtime` deterministically block free shell tools
+  // (all source testing, target scanning, job CRUD, and publishing must go through validated MCP tools).
+  if (
+    effectiveTier === "announcer_setup" ||
+    effectiveTier === "announcer_runtime" ||
+    sessionTier === "announcer_setup" ||
+    sessionTier === "announcer_runtime"
+  ) {
+    if (SHELL_TOOLS.has(toolName)) {
+      return {
+        decision: "deny",
+        reason:
+          "Keamanan Announcer (Deterministik): Eksekusi shell bebas diblokir pada tier announcer. Gunakan MCP tools khusus announcer (wa_announcer_*)."
       };
     }
   }
@@ -687,7 +729,9 @@ if (isMain) {
     } catch (err) {
       if (
         process.env.AGY_SESSION_TOKEN ||
-        ["sandboxed", "mod_elevated"].includes(String(process.env.AGY_SESSION_MODE || "").toLowerCase())
+        ["sandboxed", "mod_elevated", "announcer_setup", "announcer_runtime"].includes(
+          String(process.env.AGY_SESSION_MODE || "").toLowerCase()
+        )
       ) {
         process.stdout.write(
           JSON.stringify({ decision: "deny", reason: `Sandbox guard hook error: ${err.message}` }) + "\n"

@@ -17,6 +17,12 @@ auth_info/*
 sandbox/*
 !sandbox/.gitkeep
 
+# Agentic Announcer Ephemeral & Setup Runtime Workdirs (keep AGENTS.md & .agents tracked)
+announcer-workspace/sessions/*
+!announcer-workspace/sessions/.gitkeep
+announcer-workspace/runtime/*
+!announcer-workspace/runtime/.gitkeep
+
 # Temporary Storage & Downloaded Media
 temp/*
 !temp/.gitkeep

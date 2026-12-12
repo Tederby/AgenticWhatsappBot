@@ -1,0 +1,17 @@
+{
+  "sandbox-readonly-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file|view_file_outline|view_code_item|list_dir|find_by_name|grep_search|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|create_file|save_file|run_command|bash|shell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /root/AgenticWhatsappBot/src/agent-daemon/sandbox-guard-hook.js",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

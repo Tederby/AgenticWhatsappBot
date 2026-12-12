@@ -59,7 +59,9 @@ const BUILTIN_COMMANDS = new Set([
   "mod",
   "audit",
   "alerts",
-  "gate"
+  "gate",
+  "announcer-save",
+  "aktif"
 ]);
 
 const OWNER_ONLY_COMMANDS = new Set([
@@ -188,6 +190,33 @@ export function routeIncomingMessage(msg, { config, db }) {
   const adminWords = new Set(config.adminTriggerWords || ["admin"]);
   const sharedAdminWords = new Set(config.sharedAdminTriggerWords || ["eai", "eagent", "sadmin", "sudo"]);
   const modWords = new Set(config.modTriggerWords || ["eai", "eagent"]);
+  const announcerSetupWords = new Set(config.announcerSetupTriggerWords || ["announcer"]);
+  const announcerOnDemandWords = new Set(config.announcerOnDemandTriggerWords || ["announce"]);
+
+  // 3.0 !announcer -> dedicated conversational setup session (announcer_setup tier, no TTL)
+  if (parsed && announcerSetupWords.has(parsed.command)) {
+    return {
+      action: "start_session",
+      promptText: parsed.args,
+      triggerType: "announcer_setup",
+      isElevated: false,
+      ownerOnly: false,
+      sessionTier: "announcer_setup",
+      actorRole,
+      roleInfo
+    };
+  }
+
+  // 3.1 !announce -> ephemeral on-demand publisher
+  if (parsed && announcerOnDemandWords.has(parsed.command)) {
+    return {
+      action: "announce_ondemand",
+      promptText: parsed.args,
+      prefix: parsed.prefix,
+      actorRole,
+      roleInfo
+    };
+  }
 
   // 3a. !admin -> strictly Owner-only (Mod Bot & regular Users DENIED 🔒)
   if (parsed && adminWords.has(parsed.command)) {

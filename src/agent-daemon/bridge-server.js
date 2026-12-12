@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import crypto from "node:crypto";
 import {
   canModifyMemory,
   normalizeCategory,
@@ -10,6 +11,9 @@ import {
 } from "./memory-engine.js";
 import { MessageScheduler } from "./scheduler.js";
 import { isDeniedPath, resolveRealPathSafe } from "./sandbox-guard-hook.js";
+import { downloadSafeRemoteImage, fetchSourceItems } from "./announcer/feed-fetcher.js";
+import { computeNextAnnouncerRunAt } from "./announcer/policy.js";
+import { deliverAnnouncementToTarget } from "./announcer/publisher.js";
 import {
   areEquivalentChats,
   canAccessTargetChat,
@@ -63,6 +67,7 @@ export class BridgeServer {
     getDaemonStatus,
     scheduler = null,
     getSessionManager = null,
+    getAnnouncerEngine = null,
     ownerAlerts = null,
     approvalGate = null,
     logger = console
@@ -74,6 +79,7 @@ export class BridgeServer {
     this.scheduler =
       scheduler || (db ? new MessageScheduler({ db, config, gatewayCall, logger }) : null);
     this.getSessionManager = getSessionManager;
+    this.getAnnouncerEngine = getAnnouncerEngine;
     this.ownerAlerts = ownerAlerts;
     this.approvalGate = approvalGate;
     this.logger = logger;
@@ -96,6 +102,7 @@ export class BridgeServer {
       ownerOnly: Boolean(meta.ownerOnly),
       sessionTier,
       sandboxDir: meta.sandboxDir || null,
+      announcerContext: meta.announcerContext || null,
       activeFeedback: meta.activeFeedback || null,
       turnSender: null,
       reconCount: 0,
@@ -120,7 +127,8 @@ export class BridgeServer {
       isElevated: Boolean(scope.isElevated),
       ownerOnly: Boolean(scope.ownerOnly),
       sessionTier,
-      sandboxDir: scope.sandboxDir || existing.sandboxDir || null
+      sandboxDir: scope.sandboxDir || existing.sandboxDir || null,
+      announcerContext: scope.announcerContext !== undefined ? scope.announcerContext : existing.announcerContext || null
     });
   }
 
@@ -372,7 +380,10 @@ export class BridgeServer {
     try {
       // Internal read-only endpoint queried by sandbox-guard-hook.js on EVERY tool call
       if (method === "GET" && url === "/internal/turn-policy") {
-        const allowShell = !(eff.sessionTier === "owner_shared" && eff.effectiveTier !== "owner");
+        const isAnnouncerTier =
+          eff.effectiveTier === "announcer_setup" || eff.effectiveTier === "announcer_runtime";
+        const allowShell =
+          !isAnnouncerTier && !(eff.sessionTier === "owner_shared" && eff.effectiveTier !== "owner");
         return this._json(res, 200, {
           ok: true,
           sessionId: ctx.sessionId,
@@ -389,8 +400,8 @@ export class BridgeServer {
       }
 
       if (method === "GET" && url === "/status") {
-        // Regular sandboxed users must not inspect global bot telemetry
-        if (eff.effectiveTier === "sandboxed") {
+        // Regular sandboxed & announcer users must not inspect global bot telemetry
+        if (eff.effectiveTier !== "owner" && eff.effectiveTier !== "mod") {
           this._audit(ctx, eff, { action: "wa_status", outcome: "denied", reason: "requires_mod_or_owner" });
           return this._json(res, 403, {
             error: "Security Violation: wa_status hanya tersedia untuk Mod Bot atau Owner Bot."
@@ -474,13 +485,423 @@ export class BridgeServer {
         "/admin-settings",
         "/admin-sessions",
         "/admin-roles",
-        "/request-approval"
+        "/request-approval",
+        "/announcer/update-target",
+        "/announcer/save-job",
+        "/announcer/set-job-status",
+        "/announcer/publish"
       ]);
 
       if (ctx.disabled && outboundWriteRoutes.has(url)) {
         return this._json(res, 403, {
           error: "Forbidden: Outbound WhatsApp messaging is disabled during internal summary."
         });
+      }
+
+      // -----------------------------------------------------------------------
+      // Agentic Announcer Endpoints (Strict `announcer_setup` & `announcer_runtime` RBAC)
+      // -----------------------------------------------------------------------
+      if (url.startsWith("/announcer/")) {
+        const isSetupOrOwner = eff.effectiveTier === "announcer_setup" || eff.effectiveTier === "owner";
+        const isRuntime = eff.effectiveTier === "announcer_runtime";
+        const senderJid = eff.sender?.senderJid || eff.sender?.senderLid || ctx.chatJid;
+        const senderLid = eff.sender?.senderLid || null;
+        const senderIsBotOwner = Boolean(eff.isOwnerTurn);
+
+        if (url === "/announcer/list-targets") {
+          if (!isSetupOrOwner) {
+            return this._json(res, 403, {
+              error: "Security Violation: wa_announcer_list_targets hanya tersedia pada sesi setup !announcer."
+            });
+          }
+          const refresh = Boolean(body.refresh);
+          let targets = this.db.listAnnouncerTargets([senderJid, senderLid], {
+            includePending: true,
+            includeRevoked: false
+          });
+          const engine = this.getAnnouncerEngine?.();
+          let scanned = false;
+          if ((refresh || targets.length === 0) && engine) {
+            targets = await engine.scanAndSyncUserTargets({
+              userJid: senderJid,
+              userLid: senderLid,
+              isOwner: senderIsBotOwner
+            });
+            scanned = true;
+          }
+          return this._json(res, 200, {
+            ok: true,
+            scannedFromWhatsApp: scanned,
+            count: targets.length,
+            targets: targets.map((t) => ({
+              targetJid: t.targetJid,
+              targetType: t.targetType,
+              name: t.name,
+              alias: t.alias,
+              isDefault: t.isDefault,
+              botIsAdmin: t.botIsAdmin,
+              userIsAdmin: t.userIsAdmin,
+              isAnnouncementOnly: t.isAnnouncementOnly,
+              verificationStatus: t.verificationStatus,
+              lastScannedAt: t.lastScannedAt
+            }))
+          });
+        }
+
+        if (url === "/announcer/update-target") {
+          if (!isSetupOrOwner) {
+            return this._json(res, 403, {
+              error: "Security Violation: wa_announcer_update_target hanya tersedia pada sesi setup !announcer."
+            });
+          }
+          const targetJid = normalizeJidLower(body.targetJid);
+          if (!targetJid) return this._json(res, 400, { error: "Missing or invalid targetJid" });
+          const updated = this.db.updateAnnouncerTargetAliasDefault([senderJid, senderLid], targetJid, {
+            alias: body.alias,
+            isDefault: typeof body.isDefault === "boolean" ? body.isDefault : undefined
+          });
+          if (!updated) {
+            return this._json(res, 404, {
+              error: `Target '${targetJid}' tidak ditemukan di savedata milikmu. Coba refresh target dulu.`
+            });
+          }
+          return this._json(res, 200, { ok: true, target: updated });
+        }
+
+        if (url === "/announcer/list-jobs") {
+          if (!isSetupOrOwner) {
+            return this._json(res, 403, {
+              error: "Security Violation: wa_announcer_list_jobs hanya tersedia pada sesi setup !announcer."
+            });
+          }
+          const myJobs = this.db.listAnnouncerJobsByCreator([senderJid, senderLid], { includeDraft: true });
+          const myTargets = this.db.listAnnouncerTargets([senderJid, senderLid], {
+            includePending: true,
+            includeRevoked: false
+          });
+          const myJobIds = new Set(myJobs.map((j) => j.id));
+          const otherAdminJobs = [];
+          const seenOther = new Set();
+
+          for (const t of myTargets) {
+            const targetJobs = this.db.listAnnouncerJobsByTarget(t.targetJid, {
+              statuses: ["active", "paused"]
+            });
+            for (const tj of targetJobs) {
+              if (myJobIds.has(tj.id) || seenOther.has(tj.id)) continue;
+              seenOther.add(tj.id);
+              otherAdminJobs.push({
+                id: tj.id,
+                title: tj.title,
+                status: tj.status,
+                creatorName: tj.creatorName || tj.creatorJid,
+                triggerType: tj.triggerType,
+                targetJid: t.targetJid,
+                targetName: t.name,
+                cooldownMinutes: tj.cooldownMinutes,
+                scheduleConfig: tj.scheduleConfig,
+                watcherConfig: tj.watcherConfig ? { urls: tj.watcherConfig.urls, pollIntervalMinutes: tj.watcherConfig.pollIntervalMinutes } : null
+              });
+            }
+          }
+
+          return this._json(res, 200, {
+            ok: true,
+            myJobs,
+            otherAdminJobsOnMyTargets: otherAdminJobs,
+            quotas: {
+              isOwner: senderIsBotOwner,
+              maxJobsPerUser: senderIsBotOwner ? null : this.config.announcerMaxJobsPerUser,
+              minPollIntervalMinutes: senderIsBotOwner ? 5 : this.config.announcerMinPollIntervalMinutes
+            }
+          });
+        }
+
+        if (url === "/announcer/save-job") {
+          if (!isSetupOrOwner) {
+            return this._json(res, 403, {
+              error: "Security Violation: wa_announcer_save_job hanya tersedia pada sesi setup !announcer."
+            });
+          }
+          const title = String(body.title || "").trim();
+          const triggerType = String(body.triggerType || "").trim().toLowerCase();
+          if (!title) return this._json(res, 400, { error: "Missing required field: title" });
+          if (!["scheduled", "watcher", "ondemand_profile"].includes(triggerType)) {
+            return this._json(res, 400, {
+              error: "triggerType harus salah satu dari: 'scheduled', 'watcher', atau 'ondemand_profile'."
+            });
+          }
+
+          const rawTargets = Array.isArray(body.targets) ? body.targets : [];
+          if (rawTargets.length === 0) {
+            return this._json(res, 400, { error: "Minimal 1 target wajib dipilih." });
+          }
+
+          // Verify every requested target belongs to user's verified admin targets
+          const verifiedTargets = [];
+          for (const rt of rawTargets) {
+            const tJid = normalizeJidLower(typeof rt === "string" ? rt : rt?.targetJid);
+            if (!tJid) return this._json(res, 400, { error: "Format targetJid tidak valid." });
+            const savedTarget = this.db.getAnnouncerTarget([senderJid, senderLid], tJid);
+            if (!savedTarget) {
+              return this._json(res, 403, {
+                error: `Security Violation: Target '${tJid}' tidak ada di savedata target admin milikmu.`
+              });
+            }
+            if (savedTarget.verificationStatus !== "verified" || !savedTarget.botIsAdmin) {
+              return this._json(res, 400, {
+                error: `Target '${savedTarget.name}' belum terverifikasi sebagai admin (status: ${savedTarget.verificationStatus}).`
+              });
+            }
+            verifiedTargets.push({
+              targetJid: savedTarget.targetJid,
+              targetType: savedTarget.targetType,
+              name: savedTarget.name,
+              alias: savedTarget.alias,
+              personaOverride: typeof rt === "object" && rt?.personaOverride ? String(rt.personaOverride).trim() : null
+            });
+          }
+
+          const existingJob = body.id ? this.db.getAnnouncerJob(body.id) : null;
+          if (existingJob) {
+            const creatorEq = expandEquivalentJids([existingJob.creatorJid, existingJob.creatorLid], this.db);
+            const actorEq = expandEquivalentJids([senderJid, senderLid], this.db);
+            const isCreator = [...actorEq].some((id) => creatorEq.has(id));
+            if (!isCreator && !senderIsBotOwner) {
+              return this._json(res, 403, {
+                error: "Security Violation: Kamu hanya bisa mengedit job Announcer milikmu sendiri."
+              });
+            }
+          } else if (!senderIsBotOwner) {
+            const currentCount = this.db.countActiveAnnouncerJobsByCreator([senderJid, senderLid], {
+              includeDraft: true
+            });
+            const maxJobs = this.config.announcerMaxJobsPerUser ?? 5;
+            if (currentCount >= maxJobs) {
+              return this._json(res, 429, {
+                error: `Kuota job Announcer kamu sudah penuh (${currentCount}/${maxJobs}). Hapus atau ubah job lama terlebih dahulu.`
+              });
+            }
+          }
+
+          // Enforce minimum polling interval for watcher jobs
+          let watcherConfig = body.watcherConfig || null;
+          if (triggerType === "watcher") {
+            const urls = Array.isArray(watcherConfig?.urls)
+              ? watcherConfig.urls.map((u) => String(u).trim()).filter(Boolean)
+              : [];
+            if (urls.length === 0) {
+              return this._json(res, 400, { error: "Watcher job membutuhkan minimal 1 URL sumber berita/RSS." });
+            }
+            const minPoll = senderIsBotOwner ? 5 : this.config.announcerMinPollIntervalMinutes ?? 15;
+            const requestedPoll = Number(watcherConfig?.pollIntervalMinutes) || 30;
+            const pollIntervalMinutes = Math.max(minPoll, Math.min(requestedPoll, 1440));
+            const urlsChanged =
+              !existingJob ||
+              JSON.stringify(existingJob.watcherConfig?.urls || []) !== JSON.stringify(urls);
+            watcherConfig = {
+              urls,
+              pollIntervalMinutes,
+              maxPostsPerCycle: Math.max(1, Math.min(Number(watcherConfig?.maxPostsPerCycle) || 1, 3)),
+              digestOnBurst: watcherConfig?.digestOnBurst !== false,
+              seeded: urlsChanged ? false : Boolean(existingJob?.watcherConfig?.seeded)
+            };
+          }
+
+          const deliveryMode = body.deliveryMode === "adaptive" ? "adaptive" : "mirror";
+          const cooldownMinutes = Math.max(
+            senderIsBotOwner ? 0 : 10,
+            Math.min(Number(body.cooldownMinutes ?? this.config.announcerDefaultCooldownMinutes ?? 30), 1440)
+          );
+          const jobId = existingJob
+            ? existingJob.id
+            : `ann_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`;
+          // New jobs ALWAYS start as 'draft' until user explicitly closes setup with !announcer-save / !aktif!
+          const nextStatus = existingJob ? existingJob.status : "draft";
+          const draftJobObj = {
+            id: jobId,
+            creatorJid: existingJob?.creatorJid || senderJid,
+            creatorLid: existingJob?.creatorLid || senderLid,
+            creatorName: existingJob?.creatorName || eff.sender?.senderName || null,
+            title,
+            status: nextStatus,
+            setupSessionId: existingJob ? existingJob.setupSessionId : ctx.sessionId,
+            triggerType,
+            deliveryMode,
+            targets: verifiedTargets,
+            personaPrompt: String(body.personaPrompt || "").trim(),
+            styleExamples: Array.isArray(body.styleExamples)
+              ? body.styleExamples.map((s) => String(s).trim()).filter(Boolean).slice(0, 5)
+              : [],
+            topicInstructions: String(body.topicInstructions || "").trim(),
+            scheduleConfig: triggerType === "scheduled" ? body.scheduleConfig || { kind: "daily", hour: 8, minute: 0 } : null,
+            watcherConfig,
+            quietHours: body.quietHours || { enabled: true, startHour: 22, startMinute: 0, endHour: 6, endMinute: 0 },
+            cooldownMinutes,
+            allowMedia: body.allowMedia !== false
+          };
+          draftJobObj.nextRunAt =
+            nextStatus === "active" ? computeNextAnnouncerRunAt(draftJobObj, Date.now()) : null;
+
+          const saved = this.db.saveAnnouncerJob(draftJobObj);
+          this._audit(ctx, eff, {
+            targetChatJid: verifiedTargets[0]?.targetJid,
+            action: existingJob ? "announcer_update_job" : "announcer_create_draft",
+            paramsSummary: { jobId: saved.id, triggerType, status: saved.status, targets: verifiedTargets.length },
+            outcome: "allowed"
+          });
+
+          return this._json(res, 200, {
+            ok: true,
+            job: saved,
+            note:
+              saved.status === "draft"
+                ? "Job disimpan sebagai DRAFT. Belum aktif sebelum user menutup sesi dengan !announcer-save atau !aktif."
+                : "Perubahan job berhasil disimpan."
+          });
+        }
+
+        if (url === "/announcer/set-job-status") {
+          if (!isSetupOrOwner) {
+            return this._json(res, 403, {
+              error: "Security Violation: wa_announcer_set_job_status hanya tersedia pada sesi setup !announcer."
+            });
+          }
+          const jobId = String(body.jobId || "").trim();
+          const action = String(body.action || "").trim().toLowerCase();
+          if (!jobId || !["pause", "resume", "delete"].includes(action)) {
+            return this._json(res, 400, { error: "Parameter wajib: jobId dan action ('pause' | 'resume' | 'delete')." });
+          }
+          const existing = this.db.getAnnouncerJob(jobId);
+          if (!existing) return this._json(res, 404, { error: `Job '${jobId}' tidak ditemukan.` });
+          const creatorEq = expandEquivalentJids([existing.creatorJid, existing.creatorLid], this.db);
+          const actorEq = expandEquivalentJids([senderJid, senderLid], this.db);
+          const isCreator = [...actorEq].some((id) => creatorEq.has(id));
+          if (!isCreator && !senderIsBotOwner) {
+            return this._json(res, 403, { error: "Security Violation: Kamu hanya boleh mengelola job milikmu sendiri." });
+          }
+
+          if (action === "delete") {
+            this.db.deleteAnnouncerJob(jobId);
+            return this._json(res, 200, { ok: true, action: "deleted", jobId });
+          }
+          if (action === "pause") {
+            const updated = this.db.setAnnouncerJobStatus(jobId, "paused", { nextRunAt: null });
+            return this._json(res, 200, { ok: true, action: "paused", job: updated });
+          }
+          // action === "resume"
+          if (existing.status === "draft") {
+            return this._json(res, 400, {
+              error: "Job masih berstatus DRAFT. Minta user mengetik !announcer-save atau !aktif untuk mengaktifkannya secara eksplisit."
+            });
+          }
+          const nextRunAt = computeNextAnnouncerRunAt(existing, Date.now());
+          const updated = this.db.setAnnouncerJobStatus(jobId, "active", { lastError: null, nextRunAt });
+          return this._json(res, 200, { ok: true, action: "resumed", job: updated });
+        }
+
+        if (url === "/announcer/test-source") {
+          if (!isSetupOrOwner && !isRuntime) {
+            return this._json(res, 403, {
+              error: "Security Violation: wa_announcer_test_source hanya tersedia pada sesi Announcer."
+            });
+          }
+          const rawUrl = String(body.url || "").trim();
+          if (!rawUrl) return this._json(res, 400, { error: "Missing required field: url" });
+          const resFetch = await fetchSourceItems(rawUrl);
+          return this._json(res, 200, {
+            ok: resFetch.ok,
+            url: resFetch.url || rawUrl,
+            status: resFetch.status || null,
+            blockedByAntiBot: Boolean(resFetch.blockedByAntiBot),
+            provider: resFetch.provider || null,
+            format: resFetch.format || null,
+            feedTitle: resFetch.feedTitle || null,
+            itemCount: resFetch.itemCount || 0,
+            sampleItems: (resFetch.items || []).slice(0, 3).map((it) => ({
+              title: it.title,
+              link: it.link,
+              publishedAt: it.publishedAt,
+              summary: (it.summary || "").slice(0, 160),
+              hasImage: Boolean(it.imageUrl)
+            })),
+            error: resFetch.error || null
+          });
+        }
+
+        if (url === "/announcer/download-image") {
+          if (!isRuntime && eff.effectiveTier !== "owner") {
+            return this._json(res, 403, {
+              error: "Security Violation: wa_announcer_download_image hanya tersedia untuk runtime publisher."
+            });
+          }
+          const imageUrl = String(body.url || "").trim();
+          if (!imageUrl) return this._json(res, 400, { error: "Missing required field: url" });
+          const destDir = path.join(ctx.sandboxDir || this.config.announcerRuntimeDir, "inbox");
+          const dl = await downloadSafeRemoteImage(imageUrl, destDir);
+          if (!dl.ok) return this._json(res, 400, { ok: false, error: dl.error });
+          return this._json(res, 200, dl);
+        }
+
+        if (url === "/announcer/publish") {
+          if (!isRuntime) {
+            return this._json(res, 403, {
+              error: "Security Violation: wa_announcer_publish hanya boleh dipanggil oleh ephemeral runtime publisher."
+            });
+          }
+          const annCtx = ctx.announcerContext || {};
+          const allowedSet = new Set((annCtx.allowedTargetJids || []).map((j) => String(j).toLowerCase()));
+          const requestedTargets = (Array.isArray(body.targetJids) ? body.targetJids : [body.targetJid])
+            .map((j) => normalizeJidLower(j))
+            .filter(Boolean);
+          if (requestedTargets.length === 0) {
+            return this._json(res, 400, { error: "Missing targetJids" });
+          }
+          for (const tj of requestedTargets) {
+            if (!allowedSet.has(tj)) {
+              return this._json(res, 403, {
+                error: `Security Violation: Target '${tj}' tidak termasuk dalam daftar target terverifikasi runtime ini.`
+              });
+            }
+          }
+
+          let safeMediaPath = null;
+          if (body.filePath) {
+            if (annCtx.allowMedia === false) {
+              return this._json(res, 400, { error: "Media dinonaktifkan untuk job ini." });
+            }
+            safeMediaPath = this._resolveAllowedMediaPath(ctx, body.filePath, eff);
+            if (!safeMediaPath) {
+              return this._json(res, 403, {
+                error: this._mediaBoundaryError(ctx, "Announcer Media", body.filePath, eff)
+              });
+            }
+          }
+
+          const deliveries = [];
+          for (const tj of requestedTargets) {
+            const delivered = await deliverAnnouncementToTarget({
+              gatewayCall: this.gatewayCall,
+              db: this.db,
+              targetJid: tj,
+              text: body.text,
+              filePath: safeMediaPath,
+              jobId: annCtx.jobId || null,
+              triggerType: annCtx.triggerType || "scheduled",
+              sourceUrl: body.sourceUrl || annCtx.sourceUrl || null,
+              itemKey: body.itemKey || annCtx.itemKey || null,
+              title: body.title || annCtx.title || null,
+              logger: this.logger
+            });
+            deliveries.push(delivered);
+            try {
+              annCtx.onDelivered?.(delivered);
+            } catch {}
+          }
+          return this._json(res, 200, { ok: true, deliveries });
+        }
+
+        return this._json(res, 404, { error: `Unknown announcer endpoint: ${url}` });
       }
 
       if (url === "/send-message") {
