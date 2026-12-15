@@ -232,6 +232,16 @@ const ConfigSchema = z.object({
   maxSchedulesPerUser: z.number().int().min(1).max(50),
   maxSchedulesPerChat: z.number().int().min(1).max(100),
 
+  announcerSetupModel: z.string().min(1),
+  announcerPublishModel: z.string().min(1),
+  announcerSetupTriggerWords: z.array(z.string().min(1)).min(1),
+  announcerSaveTriggerWords: z.array(z.string().min(1)).min(1),
+  announcerOnDemandTriggerWords: z.array(z.string().min(1)).min(1),
+  announcerMaxJobsPerUser: z.number().int().min(1).max(50),
+  announcerMinPollIntervalMinutes: z.number().int().min(1).max(1440),
+  announcerDefaultCooldownMinutes: z.number().int().min(0).max(1440),
+  announcerWorkerIdleReapMs: z.number().int().min(60000),
+
   enableSmartReadReceipt: z.boolean(),
   defaultStickerPack: z.string().min(1),
   defaultStickerAuthor: z.string().min(1),
@@ -251,6 +261,9 @@ const ConfigSchema = z.object({
   sandboxDir: z.string(),
   sessionsDir: z.string(),
   projectsDir: z.string(),
+  announcerWorkspaceDir: z.string(),
+  announcerSessionsDir: z.string(),
+  announcerRuntimeDir: z.string(),
   tempMediaDir: z.string(),
   logsDir: z.string()
 });
@@ -379,6 +392,16 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
     maxSchedulesPerUser: parseIntSafe(env.MAX_SCHEDULES_PER_USER, 5, 1),
     maxSchedulesPerChat: parseIntSafe(env.MAX_SCHEDULES_PER_CHAT, 15, 1),
 
+    announcerSetupModel: (env.ANNOUNCER_SETUP_MODEL || "gemini-4-neon-medium").trim(),
+    announcerPublishModel: (env.ANNOUNCER_PUBLISH_MODEL || "gemini-4-hydrogen-medium").trim(),
+    announcerSetupTriggerWords: parseLowerList(env.ANNOUNCER_SETUP_TRIGGER_WORDS, ["announcer"]),
+    announcerSaveTriggerWords: parseLowerList(env.ANNOUNCER_SAVE_TRIGGER_WORDS, ["announcer-save", "aktif"]),
+    announcerOnDemandTriggerWords: parseLowerList(env.ANNOUNCER_ONDEMAND_TRIGGER_WORDS, ["announce"]),
+    announcerMaxJobsPerUser: parseIntSafe(env.ANNOUNCER_MAX_JOBS_PER_USER, 5, 1),
+    announcerMinPollIntervalMinutes: parseIntSafe(env.ANNOUNCER_MIN_POLL_INTERVAL_MINUTES, 15, 1),
+    announcerDefaultCooldownMinutes: parseIntSafe(env.ANNOUNCER_DEFAULT_COOLDOWN_MINUTES, 30, 0),
+    announcerWorkerIdleReapMs: parseIntSafe(env.ANNOUNCER_WORKER_IDLE_REAP_MS, 600000, 60000),
+
     enableSmartReadReceipt: parseBool(env.ENABLE_SMART_READ_RECEIPT, true),
     defaultStickerPack: (env.DEFAULT_STICKER_PACK || "AgenticBot").trim() || "AgenticBot",
     defaultStickerAuthor: (env.DEFAULT_STICKER_AUTHOR || "agy").trim() || "agy",
@@ -400,6 +423,9 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
     sandboxDir: path.join(rootDir, "sandbox"),
     sessionsDir: path.join(rootDir, "sandbox", "sessions"),
     projectsDir: path.join(rootDir, "sandbox", "projects"),
+    announcerWorkspaceDir: path.join(rootDir, "announcer-workspace"),
+    announcerSessionsDir: path.join(rootDir, "announcer-workspace", "sessions"),
+    announcerRuntimeDir: path.join(rootDir, "announcer-workspace", "runtime"),
     tempMediaDir: path.join(rootDir, "temp", "media"),
     logsDir: path.join(rootDir, "logs")
   };
@@ -413,6 +439,9 @@ export function ensureDirectories(cfg = config) {
     cfg.sandboxDir,
     cfg.sessionsDir,
     cfg.projectsDir,
+    cfg.announcerWorkspaceDir,
+    cfg.announcerSessionsDir,
+    cfg.announcerRuntimeDir,
     cfg.tempMediaDir,
     cfg.logsDir
   ];

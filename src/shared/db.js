@@ -339,6 +339,93 @@ export class BotDatabase {
         ON approval_requests(status, expires_at ASC);
       CREATE INDEX IF NOT EXISTS idx_approval_source_chat
         ON approval_requests(source_chat_jid, status);
+
+      CREATE TABLE IF NOT EXISTS announcer_targets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_jid TEXT NOT NULL,
+        owner_lid TEXT,
+        target_jid TEXT NOT NULL,
+        target_type TEXT NOT NULL DEFAULT 'group',
+        name TEXT NOT NULL,
+        alias TEXT,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        is_announcement_only INTEGER NOT NULL DEFAULT 0,
+        bot_is_admin INTEGER NOT NULL DEFAULT 0,
+        user_is_admin INTEGER NOT NULL DEFAULT 0,
+        verification_status TEXT NOT NULL DEFAULT 'verified',
+        invite_sender_jid TEXT,
+        invite_expires_at INTEGER,
+        metadata_json TEXT,
+        last_scanned_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(owner_jid, target_jid)
+      );
+      CREATE INDEX IF NOT EXISTS idx_announcer_targets_owner
+        ON announcer_targets(owner_jid, is_default DESC, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_announcer_targets_jid
+        ON announcer_targets(target_jid);
+
+      CREATE TABLE IF NOT EXISTS announcer_jobs (
+        id TEXT PRIMARY KEY,
+        creator_jid TEXT NOT NULL,
+        creator_lid TEXT,
+        creator_name TEXT,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'draft',
+        setup_session_id TEXT,
+        trigger_type TEXT NOT NULL,
+        delivery_mode TEXT NOT NULL DEFAULT 'mirror',
+        targets_json TEXT NOT NULL DEFAULT '[]',
+        persona_prompt TEXT NOT NULL DEFAULT '',
+        style_examples_json TEXT NOT NULL DEFAULT '[]',
+        topic_instructions TEXT NOT NULL DEFAULT '',
+        schedule_config_json TEXT,
+        watcher_config_json TEXT,
+        quiet_hours_json TEXT,
+        cooldown_minutes INTEGER NOT NULL DEFAULT 30,
+        allow_media INTEGER NOT NULL DEFAULT 1,
+        next_run_at INTEGER,
+        last_run_at INTEGER,
+        last_error TEXT,
+        pending_queue_json TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_announcer_jobs_status_next
+        ON announcer_jobs(status, trigger_type, next_run_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_announcer_jobs_creator
+        ON announcer_jobs(creator_jid, status);
+
+      CREATE TABLE IF NOT EXISTS announcer_job_targets (
+        job_id TEXT NOT NULL,
+        target_jid TEXT NOT NULL,
+        persona_override TEXT,
+        PRIMARY KEY (job_id, target_jid),
+        FOREIGN KEY (job_id) REFERENCES announcer_jobs(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_announcer_job_targets_target
+        ON announcer_job_targets(target_jid);
+
+      CREATE TABLE IF NOT EXISTS announcer_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job_id TEXT,
+        target_jid TEXT NOT NULL,
+        trigger_type TEXT NOT NULL,
+        source_url TEXT,
+        item_key TEXT,
+        title TEXT,
+        summary TEXT NOT NULL,
+        message_id TEXT,
+        has_media INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_announcer_history_target_ts
+        ON announcer_history(target_jid, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_announcer_history_job_key
+        ON announcer_history(job_id, item_key);
+      CREATE INDEX IF NOT EXISTS idx_announcer_history_target_key
+        ON announcer_history(target_jid, item_key);
     `);
 
     // Idempotent non-destructive migration for existing v2.0 databases
@@ -349,6 +436,9 @@ export class BotDatabase {
     const sessionCols = this.db.prepare(`PRAGMA table_info(sessions)`).all();
     if (!sessionCols.some((c) => c.name === "session_tier")) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN session_tier TEXT NOT NULL DEFAULT 'sandboxed'`);
+    }
+    if (!sessionCols.some((c) => c.name === "no_ttl")) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN no_ttl INTEGER NOT NULL DEFAULT 0`);
     }
     const approvalCols = this.db.prepare(`PRAGMA table_info(approval_requests)`).all();
     if (!approvalCols.some((c) => c.name === "slot_no")) {
@@ -770,14 +860,15 @@ export class BotDatabase {
     const sessionTier =
       session.sessionTier ||
       (session.isElevated ? (session.ownerOnly ? "owner_admin" : "owner_shared") : "sandboxed");
+    const noTtl = session.noTtl || sessionTier === "announcer_setup" ? 1 : 0;
     this.db
       .prepare(
         `INSERT INTO sessions (
           session_id, chat_jid, initiator_jid, initiator_name,
           is_owner_initiator, is_elevated, owner_only, session_tier,
-          model, effort, agy_conversation_id, sandbox_dir,
+          no_ttl, model, effort, agy_conversation_id, sandbox_dir,
           status, turn_count, created_at, last_active_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)`
       )
       .run(
         session.sessionId,
@@ -788,6 +879,7 @@ export class BotDatabase {
         session.isElevated ? 1 : 0,
         session.ownerOnly ? 1 : 0,
         sessionTier,
+        noTtl,
         session.model || null,
         session.effort || null,
         session.agyConversationId || null,
@@ -906,6 +998,8 @@ export class BotDatabase {
   /**
    * On daemon startup, any previously 'active' sessions whose in-memory agy processes
    * are gone transition cleanly to 'expired_unnotified' so stale replies get 1x ❌.
+   * Sessions marked `no_ttl = 1` (e.g. `announcer_setup`) stay `active` across restarts
+   * and automatically re-hydrate when the user replies!
    */
   expireOrphanedActiveSessions() {
     const now = Date.now();
@@ -913,10 +1007,37 @@ export class BotDatabase {
       .prepare(
         `UPDATE sessions
          SET status = 'expired_unnotified', expired_at = ?
-         WHERE status = 'active'`
+         WHERE status = 'active' AND COALESCE(no_ttl, 0) = 0`
       )
       .run(now);
     return Number(res.changes || 0);
+  }
+
+  findActiveAnnouncerSetupSession(chatJid, initiatorJids = []) {
+    if (!chatJid) return null;
+    const chatClause = this._buildChatJidClause(chatJid, "chat_jid");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM sessions
+         WHERE ${chatClause.sql} AND session_tier = 'announcer_setup' AND status = 'active'
+         ORDER BY last_active_at DESC`
+      )
+      .all(...chatClause.params);
+    if (rows.length === 0) return null;
+    const idList = Array.isArray(initiatorJids) ? initiatorJids : [initiatorJids];
+    const idSet = new Set();
+    for (const id of idList) {
+      if (!id) continue;
+      for (const eq of this.resolveEquivalentChatJids(id)) idSet.add(eq);
+    }
+    if (idSet.size === 0) return this._formatSessionRow(rows[0]);
+    for (const row of rows) {
+      const initSet = this.resolveEquivalentChatJids(row.initiator_jid);
+      for (const eq of initSet) {
+        if (idSet.has(eq)) return this._formatSessionRow(row);
+      }
+    }
+    return null;
   }
 
   _formatSessionRow(row) {
@@ -928,6 +1049,7 @@ export class BotDatabase {
       isOwnerInitiator: Boolean(row.is_owner_initiator),
       isElevated: Boolean(row.is_elevated),
       ownerOnly: Boolean(row.owner_only),
+      noTtl: Boolean(row.no_ttl),
       sessionTier:
         row.session_tier ||
         (row.is_elevated ? (row.owner_only ? "owner_admin" : "owner_shared") : "sandboxed"),
@@ -2367,6 +2489,693 @@ export class BotDatabase {
     return Number(row?.cnt || 0);
   }
 
+  // ---------------------------------------------------------------------------
+  // Agentic Announcer: Targets (Savedata), Jobs, Multi-Admin Index & History
+  // ---------------------------------------------------------------------------
+  _formatAnnouncerTargetRow(row) {
+    let metadata = null;
+    if (row.metadata_json) {
+      try {
+        metadata = JSON.parse(row.metadata_json);
+      } catch {}
+    }
+    return {
+      id: row.id,
+      ownerJid: row.owner_jid,
+      ownerLid: row.owner_lid || null,
+      targetJid: row.target_jid,
+      targetType: row.target_type,
+      name: row.name,
+      alias: row.alias || null,
+      isDefault: Boolean(row.is_default),
+      isAnnouncementOnly: Boolean(row.is_announcement_only),
+      botIsAdmin: Boolean(row.bot_is_admin),
+      userIsAdmin: Boolean(row.user_is_admin),
+      verificationStatus: row.verification_status || "verified",
+      inviteSenderJid: row.invite_sender_jid || null,
+      inviteExpiresAt: row.invite_expires_at || null,
+      metadata,
+      lastScannedAt: row.last_scanned_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    };
+  }
+
+  _expandOwnerClause(ownerJids = [], column = "owner_jid") {
+    const raw = Array.isArray(ownerJids) ? ownerJids : [ownerJids];
+    const set = new Set();
+    for (const j of raw) {
+      if (!j) continue;
+      const norm = String(j).trim().toLowerCase();
+      if (!norm) continue;
+      set.add(norm);
+      for (const eq of this.resolveEquivalentChatJids(norm)) {
+        if (eq) set.add(eq);
+      }
+    }
+    const list = [...set];
+    if (list.length === 0) return null;
+    return {
+      sql: `lower(${column}) IN (${list.map(() => "?").join(",")})`,
+      params: list
+    };
+  }
+
+  upsertAnnouncerTarget({
+    ownerJid,
+    ownerLid = null,
+    targetJid,
+    targetType = "group",
+    name,
+    alias = undefined,
+    isDefault = undefined,
+    isAnnouncementOnly = false,
+    botIsAdmin = false,
+    userIsAdmin = false,
+    verificationStatus = "verified",
+    inviteSenderJid = null,
+    inviteExpiresAt = null,
+    metadata = null
+  }) {
+    const normOwner = String(ownerJid || "").trim().toLowerCase();
+    const normTarget = String(targetJid || "").trim().toLowerCase();
+    if (!normOwner || !normTarget) throw new Error("upsertAnnouncerTarget requires ownerJid and targetJid");
+    const now = Date.now();
+    const existing = this.db
+      .prepare(`SELECT * FROM announcer_targets WHERE lower(owner_jid) = ? AND lower(target_jid) = ? LIMIT 1`)
+      .get(normOwner, normTarget);
+
+    const finalAlias = alias !== undefined ? (alias ? String(alias).trim() : null) : existing?.alias ?? null;
+    const finalDefault =
+      isDefault !== undefined ? (isDefault ? 1 : 0) : existing ? existing.is_default : 0;
+    const finalMeta = metadata !== null ? JSON.stringify(metadata) : existing?.metadata_json ?? null;
+
+    if (finalDefault === 1) {
+      this.db
+        .prepare(`UPDATE announcer_targets SET is_default = 0 WHERE lower(owner_jid) = ? AND lower(target_jid) != ?`)
+        .run(normOwner, normTarget);
+    }
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE announcer_targets
+           SET owner_lid = COALESCE(?, owner_lid),
+               target_type = ?,
+               name = ?,
+               alias = ?,
+               is_default = ?,
+               is_announcement_only = ?,
+               bot_is_admin = ?,
+               user_is_admin = ?,
+               verification_status = ?,
+               invite_sender_jid = COALESCE(?, invite_sender_jid),
+               invite_expires_at = COALESCE(?, invite_expires_at),
+               metadata_json = ?,
+               last_scanned_at = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          ownerLid ? String(ownerLid).trim().toLowerCase() : null,
+          targetType,
+          String(name || existing.name || normTarget).trim(),
+          finalAlias,
+          finalDefault,
+          isAnnouncementOnly ? 1 : 0,
+          botIsAdmin ? 1 : 0,
+          userIsAdmin ? 1 : 0,
+          verificationStatus,
+          inviteSenderJid ? String(inviteSenderJid).trim().toLowerCase() : null,
+          inviteExpiresAt ? Number(inviteExpiresAt) : null,
+          finalMeta,
+          now,
+          now,
+          existing.id
+        );
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO announcer_targets (
+            owner_jid, owner_lid, target_jid, target_type, name, alias, is_default,
+            is_announcement_only, bot_is_admin, user_is_admin, verification_status,
+            invite_sender_jid, invite_expires_at, metadata_json, last_scanned_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          normOwner,
+          ownerLid ? String(ownerLid).trim().toLowerCase() : null,
+          normTarget,
+          targetType,
+          String(name || normTarget).trim(),
+          finalAlias,
+          finalDefault,
+          isAnnouncementOnly ? 1 : 0,
+          botIsAdmin ? 1 : 0,
+          userIsAdmin ? 1 : 0,
+          verificationStatus,
+          inviteSenderJid ? String(inviteSenderJid).trim().toLowerCase() : null,
+          inviteExpiresAt ? Number(inviteExpiresAt) : null,
+          finalMeta,
+          now,
+          now,
+          now
+        );
+    }
+
+    return this.getAnnouncerTarget(normOwner, normTarget);
+  }
+
+  getAnnouncerTarget(ownerJids, targetJid) {
+    const clause = this._expandOwnerClause(ownerJids, "owner_jid");
+    const normTarget = String(targetJid || "").trim().toLowerCase();
+    if (!clause || !normTarget) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM announcer_targets WHERE ${clause.sql} AND lower(target_jid) = ? LIMIT 1`)
+      .get(...clause.params, normTarget);
+    return row ? this._formatAnnouncerTargetRow(row) : null;
+  }
+
+  listAnnouncerTargets(ownerJids, { includePending = true, includeRevoked = false } = {}) {
+    const clause = this._expandOwnerClause(ownerJids, "owner_jid");
+    if (!clause) return [];
+    const conds = [clause.sql];
+    if (!includeRevoked) conds.push(`verification_status != 'revoked'`);
+    if (!includePending) conds.push(`verification_status = 'verified'`);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM announcer_targets
+         WHERE ${conds.join(" AND ")}
+         ORDER BY is_default DESC, verification_status DESC, name ASC`
+      )
+      .all(...clause.params);
+    return rows.map((r) => this._formatAnnouncerTargetRow(r));
+  }
+
+  updateAnnouncerTargetAliasDefault(ownerJids, targetJid, { alias = undefined, isDefault = undefined } = {}) {
+    const existing = this.getAnnouncerTarget(ownerJids, targetJid);
+    if (!existing) return null;
+    const now = Date.now();
+    if (isDefault === true) {
+      const clause = this._expandOwnerClause(ownerJids, "owner_jid");
+      if (clause) {
+        this.db
+          .prepare(`UPDATE announcer_targets SET is_default = 0 WHERE ${clause.sql}`)
+          .run(...clause.params);
+      }
+    }
+    const nextAlias = alias !== undefined ? (alias ? String(alias).trim() : null) : existing.alias;
+    const nextDefault = isDefault !== undefined ? (isDefault ? 1 : 0) : existing.isDefault ? 1 : 0;
+    this.db
+      .prepare(`UPDATE announcer_targets SET alias = ?, is_default = ?, updated_at = ? WHERE id = ?`)
+      .run(nextAlias, nextDefault, now, existing.id);
+    return this.getAnnouncerTarget(existing.ownerJid, existing.targetJid);
+  }
+
+  setAnnouncerTargetVerification(targetJid, { verificationStatus, botIsAdmin = undefined, name = undefined }) {
+    const normTarget = String(targetJid || "").trim().toLowerCase();
+    if (!normTarget) return 0;
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE announcer_targets
+         SET verification_status = ?,
+             bot_is_admin = COALESCE(?, bot_is_admin),
+             name = COALESCE(?, name),
+             updated_at = ?
+         WHERE lower(target_jid) = ?`
+      )
+      .run(
+        verificationStatus,
+        botIsAdmin === undefined ? null : botIsAdmin ? 1 : 0,
+        name ? String(name).trim() : null,
+        now,
+        normTarget
+      );
+    return Number(res.changes || 0);
+  }
+
+  listPendingChannelTargets() {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM announcer_targets
+         WHERE target_type = 'channel' AND verification_status = 'pending_accept'
+         ORDER BY updated_at DESC`
+      )
+      .all();
+    return rows.map((r) => this._formatAnnouncerTargetRow(r));
+  }
+
+  markMissingGroupTargetsRevoked(ownerJids, presentGroupJids = []) {
+    const clause = this._expandOwnerClause(ownerJids, "owner_jid");
+    if (!clause) return 0;
+    const presentSet = new Set(presentGroupJids.map((j) => String(j || "").trim().toLowerCase()).filter(Boolean));
+    const rows = this.db
+      .prepare(
+        `SELECT id, target_jid FROM announcer_targets
+         WHERE ${clause.sql} AND target_type IN ('group', 'community_announce')`
+      )
+      .all(...clause.params);
+    const now = Date.now();
+    let count = 0;
+    const upd = this.db.prepare(
+      `UPDATE announcer_targets SET user_is_admin = 0, verification_status = 'revoked', updated_at = ? WHERE id = ?`
+    );
+    for (const r of rows) {
+      if (!presentSet.has(String(r.target_jid).toLowerCase())) {
+        upd.run(now, r.id);
+        count++;
+      }
+    }
+    return count;
+  }
+
+  _formatAnnouncerJobRow(row) {
+    const safeJson = (val, fallback) => {
+      if (!val) return fallback;
+      try {
+        return JSON.parse(val);
+      } catch {
+        return fallback;
+      }
+    };
+    return {
+      id: row.id,
+      creatorJid: row.creator_jid,
+      creatorLid: row.creator_lid || null,
+      creatorName: row.creator_name || null,
+      title: row.title,
+      status: row.status,
+      setupSessionId: row.setup_session_id || null,
+      triggerType: row.trigger_type,
+      deliveryMode: row.delivery_mode || "mirror",
+      targets: safeJson(row.targets_json, []),
+      personaPrompt: row.persona_prompt || "",
+      styleExamples: safeJson(row.style_examples_json, []),
+      topicInstructions: row.topic_instructions || "",
+      scheduleConfig: safeJson(row.schedule_config_json, null),
+      watcherConfig: safeJson(row.watcher_config_json, null),
+      quietHours: safeJson(row.quiet_hours_json, null),
+      cooldownMinutes: Number(row.cooldown_minutes ?? 30),
+      allowMedia: Boolean(row.allow_media),
+      nextRunAt: row.next_run_at ?? null,
+      lastRunAt: row.last_run_at ?? null,
+      lastError: row.last_error || null,
+      pendingQueue: safeJson(row.pending_queue_json, []),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    };
+  }
+
+  _syncAnnouncerJobTargets(jobId, targets = []) {
+    this.db.prepare(`DELETE FROM announcer_job_targets WHERE job_id = ?`).run(String(jobId));
+    const ins = this.db.prepare(
+      `INSERT OR REPLACE INTO announcer_job_targets(job_id, target_jid, persona_override) VALUES (?, ?, ?)`
+    );
+    for (const t of Array.isArray(targets) ? targets : []) {
+      const tJid = String(t?.targetJid || t || "").trim().toLowerCase();
+      if (!tJid) continue;
+      ins.run(String(jobId), tJid, t?.personaOverride ? String(t.personaOverride) : null);
+    }
+  }
+
+  saveAnnouncerJob(job) {
+    const now = Date.now();
+    const id = String(job.id);
+    const existing = this.getAnnouncerJob(id);
+    const targets = Array.isArray(job.targets) ? job.targets : [];
+    const normCreator = String(job.creatorJid || existing?.creatorJid || "").trim().toLowerCase();
+    const normLid = job.creatorLid
+      ? String(job.creatorLid).trim().toLowerCase()
+      : existing?.creatorLid || null;
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE announcer_jobs
+           SET title = ?,
+               status = ?,
+               setup_session_id = ?,
+               trigger_type = ?,
+               delivery_mode = ?,
+               targets_json = ?,
+               persona_prompt = ?,
+               style_examples_json = ?,
+               topic_instructions = ?,
+               schedule_config_json = ?,
+               watcher_config_json = ?,
+               quiet_hours_json = ?,
+               cooldown_minutes = ?,
+               allow_media = ?,
+               next_run_at = ?,
+               last_error = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          String(job.title || existing.title).trim(),
+          job.status || existing.status,
+          job.setupSessionId !== undefined ? job.setupSessionId : existing.setupSessionId,
+          job.triggerType || existing.triggerType,
+          job.deliveryMode || existing.deliveryMode || "mirror",
+          JSON.stringify(targets),
+          job.personaPrompt ?? existing.personaPrompt ?? "",
+          JSON.stringify(Array.isArray(job.styleExamples) ? job.styleExamples : existing.styleExamples || []),
+          job.topicInstructions ?? existing.topicInstructions ?? "",
+          job.scheduleConfig !== undefined
+            ? job.scheduleConfig
+              ? JSON.stringify(job.scheduleConfig)
+              : null
+            : existing.scheduleConfig
+            ? JSON.stringify(existing.scheduleConfig)
+            : null,
+          job.watcherConfig !== undefined
+            ? job.watcherConfig
+              ? JSON.stringify(job.watcherConfig)
+              : null
+            : existing.watcherConfig
+            ? JSON.stringify(existing.watcherConfig)
+            : null,
+          job.quietHours !== undefined
+            ? job.quietHours
+              ? JSON.stringify(job.quietHours)
+              : null
+            : existing.quietHours
+            ? JSON.stringify(existing.quietHours)
+            : null,
+          Number.isFinite(Number(job.cooldownMinutes)) ? Number(job.cooldownMinutes) : existing.cooldownMinutes,
+          job.allowMedia !== undefined ? (job.allowMedia ? 1 : 0) : existing.allowMedia ? 1 : 0,
+          job.nextRunAt !== undefined ? job.nextRunAt : existing.nextRunAt,
+          job.lastError !== undefined ? job.lastError : existing.lastError,
+          now,
+          id
+        );
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO announcer_jobs (
+            id, creator_jid, creator_lid, creator_name, title, status, setup_session_id,
+            trigger_type, delivery_mode, targets_json, persona_prompt, style_examples_json,
+            topic_instructions, schedule_config_json, watcher_config_json, quiet_hours_json,
+            cooldown_minutes, allow_media, next_run_at, last_run_at, last_error, pending_queue_json,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '[]', ?, ?)`
+        )
+        .run(
+          id,
+          normCreator,
+          normLid,
+          job.creatorName || null,
+          String(job.title || "Announcer Job").trim(),
+          job.status || "draft",
+          job.setupSessionId || null,
+          job.triggerType || "scheduled",
+          job.deliveryMode || "mirror",
+          JSON.stringify(targets),
+          job.personaPrompt || "",
+          JSON.stringify(Array.isArray(job.styleExamples) ? job.styleExamples : []),
+          job.topicInstructions || "",
+          job.scheduleConfig ? JSON.stringify(job.scheduleConfig) : null,
+          job.watcherConfig ? JSON.stringify(job.watcherConfig) : null,
+          job.quietHours ? JSON.stringify(job.quietHours) : null,
+          Number.isFinite(Number(job.cooldownMinutes)) ? Number(job.cooldownMinutes) : 30,
+          job.allowMedia === false ? 0 : 1,
+          job.nextRunAt ?? null,
+          now,
+          now
+        );
+    }
+
+    this._syncAnnouncerJobTargets(id, targets);
+    return this.getAnnouncerJob(id);
+  }
+
+  getAnnouncerJob(id) {
+    if (!id) return null;
+    const row = this.db.prepare(`SELECT * FROM announcer_jobs WHERE id = ? LIMIT 1`).get(String(id));
+    return row ? this._formatAnnouncerJobRow(row) : null;
+  }
+
+  listAnnouncerJobsByCreator(creatorJids, { includeDraft = true } = {}) {
+    const clause = this._expandOwnerClause(creatorJids, "creator_jid");
+    if (!clause) return [];
+    const statusSql = includeDraft ? "" : " AND status != 'draft'";
+    const rows = this.db
+      .prepare(`SELECT * FROM announcer_jobs WHERE ${clause.sql}${statusSql} ORDER BY updated_at DESC`)
+      .all(...clause.params);
+    return rows.map((r) => this._formatAnnouncerJobRow(r));
+  }
+
+  listAnnouncerJobsByTarget(targetJid, { statuses = ["active", "paused"] } = {}) {
+    const normTarget = String(targetJid || "").trim().toLowerCase();
+    if (!normTarget) return [];
+    const statusList = Array.isArray(statuses) && statuses.length > 0 ? statuses : ["active"];
+    const rows = this.db
+      .prepare(
+        `SELECT j.*
+         FROM announcer_job_targets jt
+         JOIN announcer_jobs j ON j.id = jt.job_id
+         WHERE lower(jt.target_jid) = ? AND j.status IN (${statusList.map(() => "?").join(",")})
+         ORDER BY j.updated_at DESC`
+      )
+      .all(normTarget, ...statusList);
+    return rows.map((r) => this._formatAnnouncerJobRow(r));
+  }
+
+  listActiveAnnouncerJobs(triggerType = null) {
+    if (triggerType) {
+      return this.db
+        .prepare(`SELECT * FROM announcer_jobs WHERE status = 'active' AND trigger_type = ? ORDER BY next_run_at ASC`)
+        .all(String(triggerType))
+        .map((r) => this._formatAnnouncerJobRow(r));
+    }
+    return this.db
+      .prepare(`SELECT * FROM announcer_jobs WHERE status = 'active' ORDER BY next_run_at ASC`)
+      .all()
+      .map((r) => this._formatAnnouncerJobRow(r));
+  }
+
+  listDueAnnouncerJobs(nowMs = Date.now(), limit = 10) {
+    return this.db
+      .prepare(
+        `SELECT * FROM announcer_jobs
+         WHERE status = 'active'
+           AND trigger_type IN ('scheduled', 'watcher')
+           AND (next_run_at IS NULL OR next_run_at <= ?)
+         ORDER BY COALESCE(next_run_at, 0) ASC
+         LIMIT ?`
+      )
+      .all(Number(nowMs), Math.max(1, Number(limit) || 10))
+      .map((r) => this._formatAnnouncerJobRow(r));
+  }
+
+  countActiveAnnouncerJobsByCreator(creatorJids, { includeDraft = false } = {}) {
+    const clause = this._expandOwnerClause(creatorJids, "creator_jid");
+    if (!clause) return 0;
+    const statuses = includeDraft ? `('active', 'draft')` : `('active')`;
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM announcer_jobs WHERE ${clause.sql} AND status IN ${statuses}`)
+      .get(...clause.params);
+    return Number(row?.cnt || 0);
+  }
+
+  activateDraftAnnouncerJobs({ setupSessionId = null, creatorJids = null, computeNextRunFn = null } = {}) {
+    let rows = [];
+    if (setupSessionId) {
+      rows = this.db
+        .prepare(`SELECT * FROM announcer_jobs WHERE setup_session_id = ? AND status = 'draft'`)
+        .all(String(setupSessionId));
+    }
+    if (rows.length === 0 && creatorJids) {
+      const clause = this._expandOwnerClause(creatorJids, "creator_jid");
+      if (clause) {
+        rows = this.db
+          .prepare(`SELECT * FROM announcer_jobs WHERE ${clause.sql} AND status = 'draft'`)
+          .all(...clause.params);
+      }
+    }
+    const now = Date.now();
+    const activated = [];
+    const upd = this.db.prepare(
+      `UPDATE announcer_jobs SET status = 'active', next_run_at = ?, updated_at = ? WHERE id = ?`
+    );
+    for (const r of rows) {
+      const formatted = this._formatAnnouncerJobRow(r);
+      const nextRunAt =
+        typeof computeNextRunFn === "function" ? computeNextRunFn(formatted, now) : formatted.nextRunAt ?? now;
+      upd.run(nextRunAt, now, formatted.id);
+      activated.push(this.getAnnouncerJob(formatted.id));
+    }
+    return activated;
+  }
+
+  setAnnouncerJobStatus(id, status, { lastError = undefined, nextRunAt = undefined } = {}) {
+    const existing = this.getAnnouncerJob(id);
+    if (!existing) return null;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `UPDATE announcer_jobs
+         SET status = ?,
+             last_error = ?,
+             next_run_at = ?,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        String(status),
+        lastError !== undefined ? lastError : existing.lastError,
+        nextRunAt !== undefined ? nextRunAt : existing.nextRunAt,
+        now,
+        String(id)
+      );
+    return this.getAnnouncerJob(id);
+  }
+
+  updateAnnouncerJobRuntimeState(
+    id,
+    {
+      nextRunAt = undefined,
+      lastRunAt = undefined,
+      lastError = undefined,
+      watcherConfig = undefined,
+      pendingQueue = undefined
+    } = {}
+  ) {
+    const existing = this.getAnnouncerJob(id);
+    if (!existing) return null;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `UPDATE announcer_jobs
+         SET next_run_at = ?,
+             last_run_at = ?,
+             last_error = ?,
+             watcher_config_json = ?,
+             pending_queue_json = ?,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        nextRunAt !== undefined ? nextRunAt : existing.nextRunAt,
+        lastRunAt !== undefined ? lastRunAt : existing.lastRunAt,
+        lastError !== undefined ? lastError : existing.lastError,
+        watcherConfig !== undefined
+          ? watcherConfig
+            ? JSON.stringify(watcherConfig)
+            : null
+          : existing.watcherConfig
+          ? JSON.stringify(existing.watcherConfig)
+          : null,
+        pendingQueue !== undefined
+          ? JSON.stringify(Array.isArray(pendingQueue) ? pendingQueue : [])
+          : JSON.stringify(existing.pendingQueue || []),
+        now,
+        String(id)
+      );
+    return this.getAnnouncerJob(id);
+  }
+
+  deleteAnnouncerJob(id) {
+    if (!id) return false;
+    this.db.prepare(`DELETE FROM announcer_job_targets WHERE job_id = ?`).run(String(id));
+    const res = this.db.prepare(`DELETE FROM announcer_jobs WHERE id = ?`).run(String(id));
+    return Number(res.changes || 0) > 0;
+  }
+
+  recordAnnouncerHistory({
+    jobId = null,
+    targetJid,
+    triggerType = "scheduled",
+    sourceUrl = null,
+    itemKey = null,
+    title = null,
+    summary = "",
+    messageId = null,
+    hasMedia = false,
+    createdAt = Date.now()
+  }) {
+    if (!targetJid) throw new Error("recordAnnouncerHistory requires targetJid");
+    const res = this.db
+      .prepare(
+        `INSERT INTO announcer_history (
+          job_id, target_jid, trigger_type, source_url, item_key,
+          title, summary, message_id, has_media, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        jobId ? String(jobId) : null,
+        String(targetJid).trim().toLowerCase(),
+        String(triggerType || "scheduled"),
+        sourceUrl ? String(sourceUrl) : null,
+        itemKey ? String(itemKey) : null,
+        title ? String(title).slice(0, 240) : null,
+        String(summary || "").slice(0, 1200),
+        messageId ? String(messageId) : null,
+        hasMedia ? 1 : 0,
+        Number(createdAt) || Date.now()
+      );
+    return Number(res.lastInsertRowid);
+  }
+
+  hasAnnouncerHistoryItemKey({ jobId = null, targetJid = null, itemKey }) {
+    if (!itemKey) return false;
+    if (jobId) {
+      const row = this.db
+        .prepare(`SELECT 1 FROM announcer_history WHERE job_id = ? AND item_key = ? LIMIT 1`)
+        .get(String(jobId), String(itemKey));
+      if (row) return true;
+    }
+    if (targetJid) {
+      const row = this.db
+        .prepare(`SELECT 1 FROM announcer_history WHERE lower(target_jid) = ? AND item_key = ? LIMIT 1`)
+        .get(String(targetJid).trim().toLowerCase(), String(itemKey));
+      if (row) return true;
+    }
+    return false;
+  }
+
+  getRecentAnnouncerHistory(targetJid, { limit = 8, excludeBaseline = true } = {}) {
+    const normTarget = String(targetJid || "").trim().toLowerCase();
+    if (!normTarget) return [];
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 8, 30));
+    const filterSql = excludeBaseline ? ` AND trigger_type != 'baseline'` : "";
+    return this.db
+      .prepare(
+        `SELECT * FROM announcer_history
+         WHERE lower(target_jid) = ?${filterSql}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`
+      )
+      .all(normTarget, safeLimit)
+      .map((r) => ({
+        id: r.id,
+        jobId: r.job_id,
+        targetJid: r.target_jid,
+        triggerType: r.trigger_type,
+        sourceUrl: r.source_url,
+        itemKey: r.item_key,
+        title: r.title,
+        summary: r.summary,
+        messageId: r.message_id,
+        hasMedia: Boolean(r.has_media),
+        createdAt: r.created_at
+      }));
+  }
+
+  getLastPublishTimestampForTarget(targetJid) {
+    const normTarget = String(targetJid || "").trim().toLowerCase();
+    if (!normTarget) return 0;
+    const row = this.db
+      .prepare(
+        `SELECT MAX(created_at) AS last_ts
+         FROM announcer_history
+         WHERE lower(target_jid) = ? AND trigger_type != 'baseline'`
+      )
+      .get(normTarget);
+    return Number(row?.last_ts || 0);
+  }
+
   getStats() {
     const messages = this.db.prepare(`SELECT COUNT(*) AS c FROM messages`).get()?.c || 0;
     const activeSessions =
@@ -2391,6 +3200,10 @@ export class BotDatabase {
       this.db
         .prepare(`SELECT COUNT(*) AS c FROM approval_requests WHERE status = 'pending' AND expires_at > ?`)
         .get(Date.now())?.c || 0;
+    const announcerTargets =
+      this.db.prepare(`SELECT COUNT(*) AS c FROM announcer_targets WHERE verification_status != 'revoked'`).get()?.c || 0;
+    const announcerActiveJobs =
+      this.db.prepare(`SELECT COUNT(*) AS c FROM announcer_jobs WHERE status = 'active'`).get()?.c || 0;
     return {
       messages,
       activeSessions,
@@ -2404,7 +3217,9 @@ export class BotDatabase {
       activeMods,
       blockedUsers,
       auditLogs,
-      pendingApprovals
+      pendingApprovals,
+      announcerTargets,
+      announcerActiveJobs
     };
   }
 }

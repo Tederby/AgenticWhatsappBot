@@ -46,7 +46,8 @@ export function buildInitialSessionPrompt({
   groupRoles = null,
   recentOverviews = [],
   memoryContext = null,
-  projectsDir = null
+  projectsDir = null,
+  announcerResumeNote = null
 }) {
   const senderLabel = msg.senderName
     ? `${msg.senderName} (${msg.senderJid})`
@@ -58,6 +59,39 @@ export function buildInitialSessionPrompt({
   const sessionTier =
     session.sessionTier ||
     (session.isElevated ? (session.ownerOnly === false ? "owner_shared" : "owner_admin") : "sandboxed");
+
+  // Dedicated concise prompt for `announcer_setup` (full instructions live in announcer-workspace/AGENTS.md)
+  if (sessionTier === "announcer_setup") {
+    const annLines = [
+      `[AGENTIC ANNOUNCER — SESI SETUP KONVERSASIONAL]`,
+      `- Session ID: ${session.sessionId} (Tanpa TTL — tetap aktif sampai user mengetik !announcer-save / !aktif atau !end)`,
+      `- Waktu Server Saat Ini (WIB): ${new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })} WIB`,
+      `- Chat JID: ${msg.chatJid} (${msg.isGroup ? "Group Chat" : "Direct Message"})`,
+      `- Pengirim: ${senderLabel} [${roleLabel}]`
+    ];
+    if (announcerResumeNote) {
+      annLines.push(`- Catatan Resume Sesi: ${announcerResumeNote}`);
+    }
+    if (attachedMedia) {
+      annLines.push(
+        `- Lampiran Media: ${attachedMedia.mediaType} (${attachedMedia.mimetype}, path: ${attachedMedia.filePath})`
+      );
+    }
+    annLines.push(``);
+    annLines.push(`Pesan User:`);
+    annLines.push(`"""`);
+    annLines.push(
+      promptText ||
+        "Halo, aku ingin mengatur atau melihat daftar target & jadwal Agentic Announcer milikku."
+    );
+    annLines.push(`"""`);
+    annLines.push(``);
+    annLines.push(
+      `Ikuti panduan di announcer-workspace/AGENTS.md: muat savedata lewat wa_announcer_list_targets(refresh: false) dan cek job via wa_announcer_list_jobs, ajak ngobrol santai non-teknis, beri preview gaya tulisan sampai cocok, tes URL/RSS dengan wa_announcer_test_source sebelum disimpan, simpan draft via wa_announcer_save_job, lalu ingatkan user menutup & mengaktifkan dengan !announcer-save atau !aktif.`
+    );
+    return annLines.join("\n");
+  }
+
   const modeLabel =
     sessionTier === "owner_admin"
       ? "Elevated (Owner-Only Full Privilege)"

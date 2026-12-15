@@ -25,6 +25,8 @@ export const ROLE_LEVEL = {
 
 export const SESSION_TIER_LEVEL = {
   sandboxed: 0,
+  announcer_setup: 0,
+  announcer_runtime: 0,
   mod_shared: 1,
   owner_shared: 2,
   owner_admin: 2
@@ -38,7 +40,14 @@ export function normalizeRoleName(role) {
 
 export function normalizeSessionTier(tier, { isElevated = false, ownerOnly = false } = {}) {
   const t = String(tier || "").trim().toLowerCase();
-  if (t === "sandboxed" || t === "mod_shared" || t === "owner_shared" || t === "owner_admin") {
+  if (
+    t === "sandboxed" ||
+    t === "announcer_setup" ||
+    t === "announcer_runtime" ||
+    t === "mod_shared" ||
+    t === "owner_shared" ||
+    t === "owner_admin"
+  ) {
     return t;
   }
   if (!isElevated) return "sandboxed";
@@ -63,6 +72,7 @@ export function isValidWhatsAppJid(raw) {
     norm.endsWith("@g.us") ||
     norm.endsWith("@s.whatsapp.net") ||
     norm.endsWith("@lid") ||
+    norm.endsWith("@newsletter") ||
     norm.endsWith("@broadcast")
   );
 }
@@ -225,6 +235,8 @@ export function resolveSenderRole(sender, { config = null, db = null } = {}) {
  */
 export function computeEffectiveTier(sessionTier, turnRole) {
   const sTier = normalizeSessionTier(sessionTier);
+  if (sTier === "announcer_setup") return "announcer_setup";
+  if (sTier === "announcer_runtime") return "announcer_runtime";
   const tRole = normalizeRoleName(turnRole);
   const sLvl = SESSION_TIER_LEVEL[sTier] ?? 0;
   const tLvl = ROLE_LEVEL[tRole] ?? 0;

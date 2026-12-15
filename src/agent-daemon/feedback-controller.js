@@ -2,8 +2,10 @@ export const NORMAL_SESSION_FOOTER = "> Balas chat ini untuk melanjutkan sesi ch
 export const ELEVATED_SESSION_FOOTER = "> 🔒 Sesi Elevated (Owner-only) • Balas chat ini untuk melanjutkan";
 export const SHARED_ELEVATED_SESSION_FOOTER = "> 🔓 Sesi Elevated (Terbuka) • Balas chat ini untuk melanjutkan";
 export const MOD_SHARED_SESSION_FOOTER = "> 🛡️ Sesi Mod Elevated (Terbuka • Non-Dapur) • Balas chat ini untuk melanjutkan";
+export const ANNOUNCER_SETUP_SESSION_FOOTER = "> 📢 Sesi Setup Announcer • Balas untuk lanjut, !announcer-save / !aktif untuk aktifkan, !end untuk batal";
 
 export function getSessionFooter(isElevated = false, ownerOnly = true, sessionTier = null) {
+  if (sessionTier === "announcer_setup") return ANNOUNCER_SETUP_SESSION_FOOTER;
   if (sessionTier === "mod_shared") return MOD_SHARED_SESSION_FOOTER;
   if (!isElevated) return NORMAL_SESSION_FOOTER;
   return ownerOnly ? ELEVATED_SESSION_FOOTER : SHARED_ELEVATED_SESSION_FOOTER;
@@ -17,7 +19,8 @@ export function appendSessionFooter(text, isElevated = false, ownerOnly = true, 
     clean.includes(NORMAL_SESSION_FOOTER) ||
     clean.includes(ELEVATED_SESSION_FOOTER) ||
     clean.includes(SHARED_ELEVATED_SESSION_FOOTER) ||
-    clean.includes(MOD_SHARED_SESSION_FOOTER)
+    clean.includes(MOD_SHARED_SESSION_FOOTER) ||
+    clean.includes(ANNOUNCER_SETUP_SESSION_FOOTER)
   ) {
     return clean;
   }

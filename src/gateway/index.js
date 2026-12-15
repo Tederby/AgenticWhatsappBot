@@ -34,6 +34,7 @@ import {
 } from "./media-store.js";
 import { PresenceManager } from "./presence.js";
 import { createGatewayActions, resolveRetryMessage } from "./actions.js";
+import { extractNewsletterAdminInvite } from "./newsletter.js";
 import {
   classifyDisconnect,
   clearLogoutSentinel,
@@ -590,6 +591,58 @@ async function startSocket() {
 
         // In dedicated mode, drop echoes from the bot's own number
         if (effectiveBotMode === "dedicated" && fromMe) continue;
+
+        // Check for WhatsApp Channel Admin Invite (`newsletterAdminInviteMessage`) before ignoring non-text stanzas
+        const newsletterInvite = extractNewsletterAdminInvite(msg.message);
+        if (newsletterInvite) {
+          if (msgId) {
+            if (processedInboundIds.has(msgId) || db?.getMessageById(msgId)) continue;
+            recordProcessedInboundId(msgId);
+            recordMessage(msgId, msg);
+          }
+
+          const senderRawInv = isGroup
+            ? msg.key?.participant || remoteJid
+            : remoteJid;
+          const senderResolvedInv = await resolver.resolve(sock, senderRawInv);
+          const chatResolvedInv = await resolver.resolve(sock, remoteJid);
+          const inviteChatJid = chatResolvedInv.normalized || remoteJid;
+          const inviteSenderJid = senderResolvedInv.pn || senderResolvedInv.normalized || senderRawInv;
+          const inviteTimestamp = msgTime || Date.now();
+
+          db?.insertMessage({
+            id: msgId || `nlinv_${inviteTimestamp}`,
+            chatJid: inviteChatJid,
+            chatAlt: chatResolvedInv.lid || chatResolvedInv.pn,
+            senderJid: inviteSenderJid,
+            senderLid: senderResolvedInv.lid,
+            senderName: msg.pushName || null,
+            fromMe,
+            isGroup,
+            text: `[Channel Admin Invite] ${newsletterInvite.newsletterName} (${newsletterInvite.newsletterJid})`,
+            rawKey: msg.key,
+            rawMsg: msg.message,
+            timestamp: inviteTimestamp
+          });
+
+          ipcServer?.broadcastEvent("newsletter.admin_invite", {
+            messageId: msgId || null,
+            chatJid: inviteChatJid,
+            senderJid: inviteSenderJid,
+            senderLid: senderResolvedInv.lid,
+            senderName: msg.pushName || null,
+            isOwner:
+              effectiveBotMode === "self"
+                ? fromMe || resolver.isOwner(senderResolvedInv)
+                : !fromMe && resolver.isOwner(senderResolvedInv),
+            newsletterJid: newsletterInvite.newsletterJid,
+            newsletterName: newsletterInvite.newsletterName,
+            caption: newsletterInvite.caption,
+            inviteExpiration: newsletterInvite.inviteExpiration,
+            timestamp: inviteTimestamp
+          });
+          continue;
+        }
 
         // Inspect content BEFORE marking inbound dedup so ignored key-dist/protocol packets
         // never poison processedInboundIds if a real decrypted retry arrives with the same msgId

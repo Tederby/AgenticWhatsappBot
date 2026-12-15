@@ -115,10 +115,17 @@ export class AgyHistoryCleaner {
   cleanupSandboxDir(dirPath) {
     if (!dirPath || typeof dirPath !== "string") return false;
     const resolved = path.resolve(dirPath);
-    const sessionsRoot = path.resolve(this.config.sessionsDir);
-    if (!resolved.startsWith(sessionsRoot + path.sep)) {
+    const allowedRoots = [
+      this.config.sessionsDir,
+      this.config.announcerSessionsDir,
+      this.config.announcerRuntimeDir
+    ]
+      .filter(Boolean)
+      .map((r) => path.resolve(r));
+    if (!allowedRoots.some((root) => resolved.startsWith(root + path.sep))) {
       return false;
     }
+    if (path.basename(resolved) === ".gitkeep") return false;
     try {
       if (fs.existsSync(resolved)) {
         fs.rmSync(resolved, { recursive: true, force: true });
@@ -132,17 +139,25 @@ export class AgyHistoryCleaner {
 
   cleanupStaleSessionDirs(activeSandboxDirs = []) {
     const active = new Set(activeSandboxDirs.map((d) => path.resolve(d)));
-    const sessionsRoot = path.resolve(this.config.sessionsDir);
-    if (!fs.existsSync(sessionsRoot)) return 0;
+    const roots = [
+      this.config.sessionsDir,
+      this.config.announcerSessionsDir,
+      this.config.announcerRuntimeDir
+    ].filter(Boolean);
 
     let removed = 0;
-    for (const entry of fs.readdirSync(sessionsRoot)) {
-      const fullPath = path.join(sessionsRoot, entry);
-      if (active.has(path.resolve(fullPath))) continue;
-      try {
-        fs.rmSync(fullPath, { recursive: true, force: true });
-        removed++;
-      } catch {}
+    for (const root of roots) {
+      const resolvedRoot = path.resolve(root);
+      if (!fs.existsSync(resolvedRoot)) continue;
+      for (const entry of fs.readdirSync(resolvedRoot)) {
+        if (entry === ".gitkeep") continue;
+        const fullPath = path.join(resolvedRoot, entry);
+        if (active.has(path.resolve(fullPath))) continue;
+        try {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+          removed++;
+        } catch {}
+      }
     }
     return removed;
   }
