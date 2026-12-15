@@ -91,6 +91,38 @@ test("BridgeServer enforces Bearer tokens, chat isolation, and path traversal bo
     });
     assert.equal(rOwnMedia.status, 200);
 
+    // /send-album enforces chat scope, path boundary, and allows valid sandbox album -> 200
+    const rAlbumCross = await fetch(`${baseUrl}/send-album`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok_groupA", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        to: "groupB@g.us",
+        items: [path.join(sandboxA, "ok.txt"), path.join(sandboxA, "ok.txt")]
+      })
+    });
+    assert.equal(rAlbumCross.status, 403);
+
+    const rAlbumEvil = await fetch(`${baseUrl}/send-album`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok_groupA", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        to: "groupA@g.us",
+        items: [path.join(sandboxA, "ok.txt"), path.join(evilDir, "leak.txt")]
+      })
+    });
+    assert.equal(rAlbumEvil.status, 403);
+
+    const rAlbumOwn = await fetch(`${baseUrl}/send-album`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok_groupA", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        to: "groupA@g.us",
+        items: [path.join(sandboxA, "ok.txt"), { filePath: path.join(sandboxA, "ok.txt"), caption: "Two" }],
+        caption: "One"
+      })
+    });
+    assert.equal(rAlbumOwn.status, 200);
+
     // Symlink inside sandbox pointing outside -> 403
     const symlinkEscape = path.join(sandboxA, "escape.txt");
     fs.symlinkSync(path.join(evilDir, "leak.txt"), symlinkEscape);

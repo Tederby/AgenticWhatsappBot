@@ -368,6 +368,85 @@ test("createGatewayActions rejects empty (0-byte) files on send_media and send_s
   }
 });
 
+test("createGatewayActions send_album sends parent album + child media with albumParentKey and validates inputs", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "act-album-"));
+  const img1 = path.join(tmpDir, "photo1.jpg");
+  const vid1 = path.join(tmpDir, "clip1.mp4");
+  const pdf1 = path.join(tmpDir, "doc.pdf");
+  fs.writeFileSync(img1, Buffer.from("fake-jpg-1"));
+  fs.writeFileSync(vid1, Buffer.from("fake-mp4-1"));
+  fs.writeFileSync(pdf1, Buffer.from("fake-pdf"));
+
+  const sentPackets = [];
+  const recordedIds = [];
+  const handleRpc = createGatewayActions({
+    getSock: () => ({
+      user: { id: "bot@s.whatsapp.net" },
+      sendMessage: async (jid, content, opts) => {
+        const id = `ALB_${sentPackets.length + 1}`;
+        sentPackets.push({ jid, content, opts, id });
+        return { key: { remoteJid: jid, fromMe: true, id } };
+      }
+    }),
+    getState: () => ({ state: "connected" }),
+    db: null,
+    resolver: null,
+    presenceManager: { acquire() {}, release() {} },
+    config: { rootDir: tmpDir, tempMediaDir: tmpDir },
+    messageStore: new Map(),
+    recordSentMessageId: (id) => recordedIds.push(id),
+    recordMessage: () => {}
+  });
+
+  try {
+    await assert.rejects(
+      () => handleRpc("send_album", { to: "g@g.us", items: [img1] }),
+      /2-30/
+    );
+
+    await assert.rejects(
+      () => handleRpc("send_album", { to: "g@g.us", items: [img1, pdf1] }),
+      /bukan gambar\/video/i
+    );
+    assert.equal(sentPackets.length, 0);
+
+    const res = await handleRpc("send_album", {
+      to: "g@g.us",
+      items: [img1, { filePath: vid1, caption: "Video klip" }],
+      caption: "Album utama"
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.albumMessageId, "ALB_1");
+    assert.deepEqual(res.itemMessageIds, ["ALB_2", "ALB_3"]);
+    assert.equal(res.expectedImageCount, 1);
+    assert.equal(res.expectedVideoCount, 1);
+    assert.equal(res.sentCount, 2);
+
+    assert.equal(sentPackets.length, 3);
+    assert.deepEqual(sentPackets[0].content, {
+      album: { expectedImageCount: 1, expectedVideoCount: 1 }
+    });
+    assert.ok(Buffer.isBuffer(sentPackets[1].content.image));
+    assert.equal(sentPackets[1].content.caption, "Album utama");
+    assert.deepEqual(sentPackets[1].content.albumParentKey, {
+      remoteJid: "g@g.us",
+      fromMe: true,
+      id: "ALB_1"
+    });
+    assert.ok(Buffer.isBuffer(sentPackets[2].content.video));
+    assert.equal(sentPackets[2].content.caption, "Video klip");
+    assert.deepEqual(sentPackets[2].content.albumParentKey, {
+      remoteJid: "g@g.us",
+      fromMe: true,
+      id: "ALB_1"
+    });
+    assert.deepEqual(recordedIds, ["ALB_1", "ALB_2", "ALB_3"]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("Session footers distinguish sandboxed, owner-only elevated (🔒), and shared elevated (🔓)", async () => {
   assert.equal(getSessionFooter(false, false), NORMAL_SESSION_FOOTER);
   assert.equal(getSessionFooter(true, true), ELEVATED_SESSION_FOOTER);

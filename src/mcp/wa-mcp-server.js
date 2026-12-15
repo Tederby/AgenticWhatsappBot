@@ -123,6 +123,35 @@ server.tool(
   }
 );
 
+// 3b. wa_send_album
+server.tool(
+  "wa_send_album",
+  "Send a native WhatsApp media album (2-30 images and/or videos grouped into one album) from sandbox or temp/media",
+  {
+    to: z.string().describe("Target WhatsApp chat JID"),
+    items: z
+      .array(
+        z.union([
+          z.string().describe("Path to image/video inside your session sandbox or temp/media/"),
+          z.object({
+            filePath: z.string().describe("Path to image/video inside your session sandbox or temp/media/"),
+            caption: z.string().optional().describe("Optional per-item caption"),
+            mimetype: z.string().optional().describe("Optional explicit MIME override")
+          })
+        ])
+      )
+      .min(2)
+      .max(30)
+      .describe("Array of 2-30 image/video paths or { filePath, caption?, mimetype? } objects"),
+    caption: z.string().optional().describe("Optional album caption (applied to the first item if it has no caption)"),
+    quoteMessageId: z.string().optional().describe("Optional message ID to quote")
+  },
+  async (params) => {
+    const res = await callBridge("/send-album", "POST", params, 125000);
+    return mcpResult(res, "Failed to send WhatsApp album");
+  }
+);
+
 // 4. wa_send_sticker
 server.tool(
   "wa_send_sticker",

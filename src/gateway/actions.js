@@ -18,6 +18,8 @@ const MAX_GROUP_STATUS_MEDIA_BYTES = 16 * 1024 * 1024; // 16 MB practical WhatsA
 const MAX_MEDIA_UPLOAD_BYTES = 64 * 1024 * 1024; // 64 MB practical WhatsApp media preview cap
 const MAX_DOCUMENT_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB WhatsApp document upload cap
 const MAX_STICKER_INPUT_BYTES = 32 * 1024 * 1024; // 32 MB safety limit before ffmpeg transcode
+const MAX_ALBUM_ITEMS = 30; // WhatsApp album item count safety cap
+const MAX_ALBUM_TOTAL_BYTES = 256 * 1024 * 1024; // 256 MB total album payload cap
 
 /**
  * Pure RBAC evaluator comparing sender & bot identities against WhatsApp groupMetadata.
@@ -598,6 +600,156 @@ export function createGatewayActions({
           ok: true,
           messageId: sent?.key?.id || null,
           mimetype: resolvedMime
+        };
+      }
+
+      case "send_album": {
+        const sock = requireSock();
+        const { to, items, caption, quoteMessageId } = params;
+        if (!to || !Array.isArray(items)) {
+          throw new Error("Missing required fields: to, items");
+        }
+        if (items.length < 2 || items.length > MAX_ALBUM_ITEMS) {
+          throw new Error(
+            `Album harus berisi 2-${MAX_ALBUM_ITEMS} file gambar/video (diterima: ${items.length}).`
+          );
+        }
+
+        const prepared = [];
+        let totalBytes = 0;
+        let expectedImageCount = 0;
+        let expectedVideoCount = 0;
+
+        for (let idx = 0; idx < items.length; idx++) {
+          const rawItem = typeof items[idx] === "string" ? { filePath: items[idx] } : items[idx];
+          if (!rawItem || typeof rawItem !== "object" || !rawItem.filePath) {
+            throw new Error(`Album item #${idx + 1} wajib memiliki filePath.`);
+          }
+
+          const fullPath = path.isAbsolute(rawItem.filePath)
+            ? rawItem.filePath
+            : path.resolve(config.rootDir, rawItem.filePath);
+          if (!fs.existsSync(fullPath)) throw new Error(`File not found: ${fullPath}`);
+
+          const stat = fs.statSync(fullPath);
+          if (!stat.isFile()) throw new Error(`Path is not a file: ${fullPath}`);
+          if (stat.size === 0) throw new Error(`File is empty (0 bytes): ${path.basename(fullPath)}`);
+
+          const fileName = path.basename(fullPath);
+          if (stat.size > MAX_MEDIA_UPLOAD_BYTES) {
+            const sizeMb = (stat.size / (1024 * 1024)).toFixed(1);
+            const limitMb = Math.round(MAX_MEDIA_UPLOAD_BYTES / (1024 * 1024));
+            throw new Error(
+              `File '${fileName}' terlalu besar (${sizeMb} MB, batas ${limitMb} MB per media album). Kompres terlebih dahulu.`
+            );
+          }
+
+          totalBytes += stat.size;
+          if (totalBytes > MAX_ALBUM_TOTAL_BYTES) {
+            const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
+            const limitMb = Math.round(MAX_ALBUM_TOTAL_BYTES / (1024 * 1024));
+            throw new Error(
+              `Total ukuran album melebihi batas (${totalMb} MB > ${limitMb} MB). Kurangi jumlah atau kompres media.`
+            );
+          }
+
+          const ext = path.extname(fullPath).toLowerCase();
+          const resolvedMime = resolveMimeType(fullPath, rawItem.mimetype);
+          const isImage =
+            ext !== ".webp" &&
+            ([".jpg", ".jpeg", ".png", ".gif"].includes(ext) ||
+              (resolvedMime.startsWith("image/") && resolvedMime !== "image/webp"));
+          const isVideo =
+            [".mp4", ".mov", ".webm", ".mkv"].includes(ext) ||
+            resolvedMime.startsWith("video/");
+
+          if (!isImage && !isVideo) {
+            throw new Error(
+              `File '${fileName}' bukan gambar/video yang didukung untuk album (mime: ${resolvedMime}).`
+            );
+          }
+
+          if (isVideo) expectedVideoCount += 1;
+          else expectedImageCount += 1;
+
+          prepared.push({
+            fullPath,
+            fileName,
+            resolvedMime,
+            isVideo,
+            caption: rawItem.caption !== undefined ? rawItem.caption : idx === 0 ? caption : undefined
+          });
+        }
+
+        const options = {};
+        if (quoteMessageId) {
+          const quoted = resolveMessageForQuote(quoteMessageId);
+          if (quoted) options.quoted = quoted;
+        }
+
+        const parentSent = await sock.sendMessage(
+          to,
+          {
+            album: {
+              expectedImageCount,
+              expectedVideoCount
+            }
+          },
+          options
+        );
+
+        if (!parentSent?.key?.id) {
+          throw new Error("Failed to send parent album message (missing message key)");
+        }
+        recordSentMessageId(parentSent.key.id);
+        recordMessage(parentSent.key.id, parentSent);
+
+        const messageIds = [parentSent.key.id];
+        const itemMessageIds = [];
+
+        for (const item of prepared) {
+          const buffer = fs.readFileSync(item.fullPath);
+          const mediaPayload = item.isVideo
+            ? {
+                video: buffer,
+                caption: item.caption,
+                mimetype: item.resolvedMime,
+                albumParentKey: parentSent.key
+              }
+            : {
+                image: buffer,
+                caption: item.caption,
+                mimetype: item.resolvedMime,
+                albumParentKey: parentSent.key
+              };
+
+          const childSent = await sock.sendMessage(to, mediaPayload);
+          if (childSent?.key?.id) {
+            recordSentMessageId(childSent.key.id);
+            recordMessage(childSent.key.id, childSent);
+            messageIds.push(childSent.key.id);
+            itemMessageIds.push(childSent.key.id);
+            indexOutboundMessage(sock, {
+              sent: childSent,
+              to,
+              text: item.caption || "",
+              mediaType: item.isVideo ? "video" : "image",
+              mediaMimetype: item.resolvedMime,
+              mediaFilename: item.fileName,
+              mediaSize: buffer.length
+            });
+          }
+        }
+
+        return {
+          ok: true,
+          albumMessageId: parentSent.key.id,
+          messageId: parentSent.key.id,
+          itemMessageIds,
+          messageIds,
+          expectedImageCount,
+          expectedVideoCount,
+          sentCount: itemMessageIds.length
         };
       }
 

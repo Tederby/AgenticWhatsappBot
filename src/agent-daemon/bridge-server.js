@@ -454,6 +454,7 @@ export class BridgeServer {
       const outboundWriteRoutes = new Set([
         "/send-message",
         "/send-media",
+        "/send-album",
         "/send-sticker",
         "/edit-message",
         "/delete-message",
@@ -530,6 +531,55 @@ export class BridgeServer {
         );
         if (result?.messageId) {
           this._recordOutboundIfSameChat(ctx, eff, to, result.messageId, { kind: "media", text: caption || null });
+        }
+        return this._json(res, 200, result);
+      }
+
+      if (url === "/send-album") {
+        const { to, items, caption, quoteMessageId } = body;
+        if (!to || !Array.isArray(items) || items.length < 2 || items.length > 30) {
+          return this._json(res, 400, {
+            error: "Missing or invalid fields: to and items (array of 2-30 images/videos) are required"
+          });
+        }
+        const deny = this._checkChatScope(ctx, to, eff);
+        if (deny) {
+          this._audit(ctx, eff, { targetChatJid: to, action: "wa_send_album", outcome: "denied", reason: deny });
+          return this._json(res, 403, { error: deny });
+        }
+
+        const resolvedItems = [];
+        for (let idx = 0; idx < items.length; idx++) {
+          const rawItem = typeof items[idx] === "string" ? { filePath: items[idx] } : items[idx];
+          const rawPath = rawItem?.filePath;
+          if (!rawPath || typeof rawPath !== "string") {
+            return this._json(res, 400, { error: `Album item #${idx + 1} is missing filePath` });
+          }
+          const safePath = this._resolveAllowedMediaPath(ctx, rawPath, eff);
+          if (!safePath) {
+            const errMsg = this._mediaBoundaryError(ctx, "Album media", rawPath, eff);
+            this._audit(ctx, eff, { targetChatJid: to, action: "wa_send_album", outcome: "denied", reason: errMsg });
+            return this._json(res, 403, { error: errMsg });
+          }
+          resolvedItems.push({
+            filePath: safePath,
+            caption: typeof rawItem.caption === "string" ? rawItem.caption : undefined,
+            mimetype: typeof rawItem.mimetype === "string" ? rawItem.mimetype : undefined
+          });
+        }
+
+        const result = await this.gatewayCall(
+          "send_album",
+          {
+            to,
+            items: resolvedItems,
+            caption,
+            quoteMessageId
+          },
+          120000
+        );
+        if (result?.messageIds?.length) {
+          this._recordOutboundIfSameChat(ctx, eff, to, result.messageIds, { kind: "album", text: caption || null });
         }
         return this._json(res, 200, result);
       }

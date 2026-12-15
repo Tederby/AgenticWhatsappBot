@@ -28,6 +28,8 @@ You are running natively on WhatsApp through **Baileys v7** (not a standard What
   - **Media -> Lossless Document:** Set `asDocument: true` and optionally `fileName: "original.png"`.
   - **Voice Note (PTT):** Set `ptt: true` on any audio file (`.mp3`, `.wav`, `.m4a`, `.ogg`); `wa-gateway` automatically converts it asynchronously to WhatsApp Opus PTT via `ffmpeg`.
   - Always verify generated files exist and are non-empty before calling `wa_send_media`.
+- **`wa_send_album`**:
+  - Send 2–30 images and/or videos grouped as a native WhatsApp album (`items` accepts string paths or `{ filePath, caption?, mimetype? }`, plus optional top-level `caption` for the first item). Limits: max 64 MB per file, max 256 MB total, images/videos only (no `.webp` stickers or documents).
 
 ## 4. Stickers with Native EXIF Packname & Author (`wa_send_sticker`)
 - Accepts `.webp`, `.png`, `.jpg`, or `.mp4` and converts asynchronously (non-blocking) to a 512x512 WebP sticker via `ffmpeg`, automatically injecting WhatsApp EXIF metadata (`packName`, `author`, `emojis`).

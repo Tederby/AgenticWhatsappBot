@@ -74,7 +74,7 @@ export function describeStepProgress(stepUpdate) {
     if (toolName.includes("wa_check_number")) {
       return { phase: "check_number", toolName, label: "📱 *Memeriksa nomor di WhatsApp...*" };
     }
-    if (toolName.includes("wa_send_media") || toolName.includes("wa_send_sticker")) {
+    if (toolName.includes("wa_send_media") || toolName.includes("wa_send_sticker") || toolName.includes("wa_send_album")) {
       return { phase: "dispatch_media", toolName, label: "📤 *Mengirim media ke WhatsApp...*" };
     }
     if (toolName.includes("wa_get_media")) {
