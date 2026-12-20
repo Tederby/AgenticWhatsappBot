@@ -308,7 +308,7 @@ export function routeIncomingMessage(msg, { config, db }) {
       if (!areEquivalentChats(boundSession.chatJid, chatJid, db)) {
         return { action: "ignore", reason: "cross_chat_session_mismatch" };
       }
-      if (boundSession.status === "active") {
+      if (boundSession.status === "active" || boundSession.status === "cold") {
         if (boundSession.ownerOnly && !isOwner) {
           return {
             action: "reject_owner_only",

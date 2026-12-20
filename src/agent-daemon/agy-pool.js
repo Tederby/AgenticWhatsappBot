@@ -8,6 +8,7 @@ export function buildAgySpawnArgs({
   project = null,
   model = null,
   effort = null,
+  resumeConversationId = null,
   sandbox = true,
   useOsSandbox = true,
   sandboxRoMode = "broad",
@@ -18,6 +19,7 @@ export function buildAgySpawnArgs({
   if (project) args.push("--project", project);
   if (effectiveModel) args.push("--model", effectiveModel);
   if (effectiveEffort) args.push("--effort", effectiveEffort);
+  if (resumeConversationId) args.push("--resume", String(resumeConversationId));
   if (sandbox && useOsSandbox) args.push("--sandbox");
   if (sandbox) {
     // Allow broad read-only file access outside session sandbox while PreToolUse hook enforces Strict Denylist + Sandbox-Only Writes
@@ -175,6 +177,7 @@ export class WarmAgyProcess {
     project = "whatsapp-bot",
     model,
     effort,
+    resumeConversationId = null,
     cwd,
     sandbox = true,
     sessionMode = null,
@@ -194,6 +197,7 @@ export class WarmAgyProcess {
     const normalized = normalizeModelSelection(model, effort ?? null);
     this.model = normalized.model;
     this.effort = normalized.effort;
+    this.resumeConversationId = resumeConversationId || null;
     this.cwd = cwd;
     this.sandbox = sandbox;
     this.sessionMode = sessionMode || (sandbox ? "sandboxed" : "elevated");
@@ -209,7 +213,8 @@ export class WarmAgyProcess {
     this.onDisposed = onDisposed;
 
     this.child = null;
-    this.conversationId = null;
+    this.conversationId = this.resumeConversationId || null;
+    this.preserveHistoryOnDispose = false;
     this.ready = false;
     this.closed = false;
     this.busy = false;
@@ -236,6 +241,7 @@ export class WarmAgyProcess {
       project: this.project,
       model: this.model,
       effort: this.effort,
+      resumeConversationId: this.resumeConversationId,
       sandbox: this.sandbox,
       useOsSandbox: this.useOsSandbox,
       sandboxRoMode: this.sandboxRoMode,
@@ -546,7 +552,8 @@ export class WarmAgyProcess {
     });
   }
 
-  dispose() {
+  dispose({ preserveHistory = false } = {}) {
+    if (preserveHistory) this.preserveHistoryOnDispose = true;
     if (this.closed) return;
     this.closed = true;
     this.ready = false;
@@ -593,7 +600,7 @@ export class AgyProcessPool {
     };
   }
 
-  _spawnProcess({ profile = null, isElevated = false, model, effort, sandboxDir }) {
+  _spawnProcess({ profile = null, isElevated = false, model, effort, sandboxDir, resumeConversationId = null }) {
     const resolvedProfile = profile || (isElevated ? "elevated" : "sandboxed");
     const isOwnerElevated = resolvedProfile === "elevated";
     const isModElevated = resolvedProfile === "mod_elevated";
@@ -615,6 +622,7 @@ export class AgyProcessPool {
         : "whatsapp-bot",
       model,
       effort,
+      resumeConversationId,
       cwd,
       sandbox: !isOwnerElevated,
       sessionMode: resolvedProfile,
@@ -631,9 +639,14 @@ export class AgyProcessPool {
           role: resolvedProfile
         });
       },
-      onDisposed: (convId) => {
+      onDisposed: (convId, disposedProc) => {
         this.bridgeServer.revokeToken(processToken);
-        if (convId && this.config.cleanupAgyHistory && this.config.agyHistoryMode === "auto") {
+        if (
+          convId &&
+          !disposedProc?.preserveHistoryOnDispose &&
+          this.config.cleanupAgyHistory &&
+          this.config.agyHistoryMode === "auto"
+        ) {
           this.historyCleaner.deleteConversationArtifacts(convId);
         }
       }
@@ -711,7 +724,18 @@ export class AgyProcessPool {
    * Claims a pre-warmed standby process if profile + (model, effort) match,
    * otherwise spawns a fresh warm process tailored to this session's tier, model & sandbox dir.
    */
-  claim({ sessionId, chatJid, isOwner, isElevated, sessionTier = null, ownerOnly = false, model, effort }) {
+  claim({
+    sessionId,
+    chatJid,
+    isOwner,
+    isElevated,
+    sessionTier = null,
+    ownerOnly = false,
+    model,
+    effort,
+    resumeConversationId = null,
+    existingSandboxDir = null
+  }) {
     const resolvedTier =
       sessionTier ||
       (isElevated ? (ownerOnly ? "owner_admin" : "owner_shared") : "sandboxed");
@@ -734,7 +758,9 @@ export class AgyProcessPool {
     let proc = null;
     const candidate = this.standby[profile] || null;
     const matchesDefault =
-      desiredSel.model === defaultSel.model && desiredSel.effort === defaultSel.effort;
+      !resumeConversationId &&
+      desiredSel.model === defaultSel.model &&
+      desiredSel.effort === defaultSel.effort;
 
     if (matchesDefault && candidate && !candidate.closed && !candidate.busy) {
       proc = candidate;
@@ -747,14 +773,15 @@ export class AgyProcessPool {
           : resolvedTier === "announcer_runtime"
           ? this.config.announcerRuntimeDir
           : this.config.sessionsDir;
-      const sandboxDir = path.join(baseSessionsDir, sessionId);
+      const sandboxDir = existingSandboxDir || path.join(baseSessionsDir, sessionId);
       fs.mkdirSync(sandboxDir, { recursive: true });
       proc = this._spawnProcess({
         profile,
         isElevated: profile === "elevated",
         model: desiredSel.model,
         effort: desiredSel.effort,
-        sandboxDir
+        sandboxDir,
+        resumeConversationId
       });
     }
 

@@ -920,6 +920,30 @@ export class BotDatabase {
     }
   }
 
+  markSessionCold(sessionId, { agyConversationId = null } = {}) {
+    this.db
+      .prepare(
+        `UPDATE sessions
+         SET status = 'cold',
+             agy_conversation_id = COALESCE(?, agy_conversation_id)
+         WHERE session_id = ?`
+      )
+      .run(agyConversationId, String(sessionId));
+  }
+
+  markSessionActive(sessionId, { agyConversationId = null } = {}) {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `UPDATE sessions
+         SET status = 'active',
+             last_active_at = ?,
+             agy_conversation_id = COALESCE(?, agy_conversation_id)
+         WHERE session_id = ?`
+      )
+      .run(now, agyConversationId, String(sessionId));
+  }
+
   markSessionExpiredUnnotified(sessionId) {
     const now = Date.now();
     this.db
@@ -978,6 +1002,20 @@ export class BotDatabase {
       .map((r) => this._formatSessionRow(r));
   }
 
+  listColdSessions() {
+    return this.db
+      .prepare(`SELECT * FROM sessions WHERE status = 'cold' ORDER BY last_active_at DESC`)
+      .all()
+      .map((r) => this._formatSessionRow(r));
+  }
+
+  listLiveSessions() {
+    return this.db
+      .prepare(`SELECT * FROM sessions WHERE status IN ('active', 'cold') ORDER BY last_active_at DESC`)
+      .all()
+      .map((r) => this._formatSessionRow(r));
+  }
+
   /**
    * Finds expired_unnotified sessions older than retentionMs and unbinds them automatically.
    */
@@ -1013,13 +1051,40 @@ export class BotDatabase {
     return Number(res.changes || 0);
   }
 
+  /**
+   * On daemon startup, transitions previously 'active' sessions with a saved `agy_conversation_id`
+   * to 'cold' so they survive restarts seamlessly and auto-resume via `agy --resume`.
+   * Active sessions without a conversation ID are marked `expired_unnotified`.
+   */
+  recoverOrphanedSessionsOnStartup() {
+    const now = Date.now();
+    const coldRes = this.db
+      .prepare(
+        `UPDATE sessions
+         SET status = 'cold'
+         WHERE status = 'active' AND (agy_conversation_id IS NOT NULL AND TRIM(agy_conversation_id) != '')`
+      )
+      .run();
+    const expiredRes = this.db
+      .prepare(
+        `UPDATE sessions
+         SET status = 'expired_unnotified', expired_at = ?
+         WHERE status = 'active' AND (agy_conversation_id IS NULL OR TRIM(agy_conversation_id) = '')`
+      )
+      .run(now);
+    return {
+      transitionedToCold: Number(coldRes.changes || 0),
+      expired: Number(expiredRes.changes || 0)
+    };
+  }
+
   findActiveAnnouncerSetupSession(chatJid, initiatorJids = []) {
     if (!chatJid) return null;
     const chatClause = this._buildChatJidClause(chatJid, "chat_jid");
     const rows = this.db
       .prepare(
         `SELECT * FROM sessions
-         WHERE ${chatClause.sql} AND session_tier = 'announcer_setup' AND status = 'active'
+         WHERE ${chatClause.sql} AND session_tier = 'announcer_setup' AND status IN ('active', 'cold')
          ORDER BY last_active_at DESC`
       )
       .all(...chatClause.params);

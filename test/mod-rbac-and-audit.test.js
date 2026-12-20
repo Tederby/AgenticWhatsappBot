@@ -689,15 +689,16 @@ test("SessionManager reserves overflow slot for Owner when maxActiveSessions is 
     assert.equal(u1.ok, true);
     await new Promise((r) => setTimeout(r, 20)); // let turn enter running=true
 
-    // Second regular user is rejected (capacity_full)
+    // Second regular user is queued via Global Queue (🕒) instead of dropped
     const u2 = await sm.startNewSession(
       { id: "u2", chatJid: "g@g.us", senderJid: "628888@s.whatsapp.net", isGroup: true, isOwner: false },
-      { promptText: "blocked", isElevated: false, ownerOnly: false }
+      { promptText: "queued", isElevated: false, ownerOnly: false }
     );
-    assert.equal(u2.ok, false);
-    assert.equal(u2.reason, "capacity_full");
+    assert.equal(u2.ok, true);
+    assert.equal(u2.queued, true);
+    assert.equal(u2.reason, "global_queue");
 
-    // Owner STILL succeeds thanks to ownerReservedSessionSlots!
+    // Owner STILL runs immediately without waiting in queue thanks to ownerReservedSessionSlots!
     const own = await sm.startNewSession(
       { id: "o1", chatJid: "628111@s.whatsapp.net", senderJid: "628111@s.whatsapp.net", isGroup: false, isOwner: true },
       { promptText: "emergency", isElevated: true, ownerOnly: true, sessionTier: "owner_admin" }

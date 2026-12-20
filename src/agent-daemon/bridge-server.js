@@ -2252,13 +2252,14 @@ export class BridgeServer {
               return sc.ok;
             });
           }
-          return this._json(res, 200, { ok: true, count: list.length, sessions: list });
+          const stats = sm.getSessionStats?.() || {};
+          return this._json(res, 200, { ok: true, count: list.length, stats, sessions: list });
         }
 
         if (action === "end") {
           const targetSid = String(body.sessionId || "").trim();
           if (!targetSid) return this._json(res, 400, { error: "Missing required field: sessionId" });
-          const targetSession = sm.sessions?.get?.(targetSid);
+          const targetSession = sm.sessions?.get?.(targetSid) || sm.coldSessions?.get?.(targetSid);
           if (!targetSession) return this._json(res, 404, { error: `Session '${targetSid}' tidak ditemukan.` });
 
           if (eff.effectiveTier === "mod") {

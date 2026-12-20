@@ -803,11 +803,12 @@ test("Router & SessionManager: !announcer setup has no TTL, reaps idle worker, a
     // Wait briefly for turn 1 to complete
     await new Promise((r) => setTimeout(r, 40));
 
-    // Reap idle worker from RAM -> SQLite session MUST remain `active`!
+    // Demote idle worker from RAM -> SQLite session transitions to `cold` (0 MB RAM, resumable)!
     const reaped = await sm.reapIdlePersistentWorker(started.sessionId);
     assert.equal(reaped, true);
     assert.equal(sm.sessions.has(started.sessionId), false);
-    assert.equal(db.getSession(started.sessionId).status, "active");
+    assert.equal(sm.coldSessions.has(started.sessionId), true);
+    assert.equal(db.getSession(started.sessionId).status, "cold");
 
     // User replies -> auto-rehydrates seamlessly!
     const resumed = await sm.continueSession(

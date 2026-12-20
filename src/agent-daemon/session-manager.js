@@ -86,9 +86,99 @@ export class SessionManager {
     this.gatewayCall = gatewayCall;
     this.logger = logger;
 
-    this.sessions = new Map(); // sessionId -> RuntimeSession
+    this.sessions = new Map(); // sessionId -> Warm RuntimeSession
+    this.coldSessions = new Map(); // sessionId -> ColdSessionRecord (0 MB agy RAM, resumable via --resume)
+    this.globalQueue = []; // FIFO queue when all Warm slots are currently running
+    this._drainingGlobalQueue = false;
     this.paused = true; // Starts paused until wa-gateway reports 'connected'
     this.userLastStart = new Map(); // senderJid -> timestamp
+  }
+
+  getColdSessionTtlMs() {
+    return this.config.coldSessionTtlMs ?? 24 * 60 * 60 * 1000;
+  }
+
+  getMaxTotalSessions() {
+    return Math.max(this.config.maxTotalSessions ?? 10, this.config.maxActiveSessions ?? 4);
+  }
+
+  /**
+   * Restores surviving `cold` sessions from SQLite on daemon startup, sweeping any that
+   * have already exceeded `coldSessionTtlMs` (24h) or `maxTotalSessions` (10).
+   */
+  restoreColdSessionsFromDb() {
+    const coldRows = this.db.listColdSessions?.() || [];
+    const now = Date.now();
+    const coldTtlMs = this.getColdSessionTtlMs();
+    const maxTotal = this.getMaxTotalSessions();
+    let restored = 0;
+    let expired = 0;
+
+    for (const row of coldRows) {
+      const ageMs = now - (row.lastActiveAt || row.createdAt || now);
+      const isOverAge = coldTtlMs > 0 && ageMs >= coldTtlMs;
+      const isOverCap = this.sessions.size + this.coldSessions.size >= maxTotal;
+
+      if (isOverAge || isOverCap) {
+        this._cleanupSessionAssets(row.sandboxDir, row.agyConversationId);
+        this.db.markSessionExpiredUnnotified(row.sessionId);
+        expired++;
+        continue;
+      }
+
+      const coldEntry = {
+        sessionId: row.sessionId,
+        chatJid: row.chatJid,
+        initiatorJid: row.initiatorJid,
+        initiatorLid: null,
+        initiatorName: row.initiatorName || row.initiatorJid,
+        initiatorRole: row.isOwnerInitiator ? "owner" : "user",
+        isOwnerInitiator: Boolean(row.isOwnerInitiator),
+        isElevated: Boolean(row.isElevated),
+        ownerOnly: Boolean(row.ownerOnly),
+        sessionTier: row.sessionTier || (row.isElevated ? (row.ownerOnly ? "owner_admin" : "owner_shared") : "sandboxed"),
+        model: row.model || this.config.defaultModel,
+        effort: row.effort || null,
+        agyConversationId: row.agyConversationId || null,
+        sandboxDir: row.sandboxDir || null,
+        turnCount: row.turnCount || 0,
+        createdAt: row.createdAt || now,
+        lastActiveAt: row.lastActiveAt || now,
+        coldEnteredAt: row.lastActiveAt || now,
+        coldTimer: null
+      };
+      this.coldSessions.set(row.sessionId, coldEntry);
+      this._armColdTimer(coldEntry);
+      restored++;
+    }
+
+    if (restored > 0 || expired > 0) {
+      this.logger.info?.(
+        { restored, expired },
+        "[session-manager] Restored Cold sessions from SQLite"
+      );
+    }
+    return { restored, expired };
+  }
+
+  _cleanupSessionAssets(sandboxDir, convId, { delayMs = 0 } = {}) {
+    const run = () => {
+      if (sandboxDir) {
+        try {
+          this.historyCleaner?.cleanupSandboxDir?.(sandboxDir);
+        } catch {}
+      }
+      if (convId && this.config.cleanupAgyHistory && this.config.agyHistoryMode === "auto") {
+        try {
+          this.historyCleaner?.deleteConversationArtifacts?.(convId);
+        } catch {}
+      }
+    };
+    if (delayMs > 0) {
+      setTimeout(run, delayMs).unref?.();
+    } else {
+      run();
+    }
   }
 
   setPaused(isPaused, reason = "") {
@@ -117,7 +207,10 @@ export class SessionManager {
     return 0;
   }
 
-  async startNewSession(msg, { promptText, isElevated = false, ownerOnly = false, sessionTier = null }) {
+  async startNewSession(
+    msg,
+    { promptText, isElevated = false, ownerOnly = false, sessionTier = null, _fromGlobalQueue = false }
+  ) {
     if (this.paused) {
       return { ok: false, reason: "paused" };
     }
@@ -126,7 +219,7 @@ export class SessionManager {
     const resolvedTier = normalizeSessionTier(sessionTier, { isElevated, ownerOnly });
     const isAnnouncerSetup = resolvedTier === "announcer_setup";
 
-    // If user already has an active announcer_setup session in this chat, resume it cleanly instead of duplicating!
+    // If user already has an active/cold announcer_setup session in this chat, resume it cleanly instead of duplicating!
     if (isAnnouncerSetup) {
       const existingSetup = this.db.findActiveAnnouncerSetupSession(msg.chatJid, [
         msg.senderJid,
@@ -136,27 +229,54 @@ export class SessionManager {
         return this.continueSession(existingSetup.sessionId, msg, {
           promptText:
             promptText ||
-            "Lanjutkan sesi setup Announcer ini dan tampilkan ringkasan target & draft/job saat ini."
+            "Lanjutkan sesi setup Announcer ini dan tampilkan ringkasan target & draft/job saat ini.",
+          _fromGlobalQueue
         });
       }
     }
 
     const effectiveCap = roleInfo.isOwner
-      ? this.config.maxActiveSessions + (this.config.ownerReservedSessionSlots ?? 1)
+      ? this.config.maxActiveSessions + (this.config.ownerReservedSessionSlots ?? 0)
       : this.config.maxActiveSessions;
 
     if (this.sessions.size >= effectiveCap) {
-      // Try evicting the oldest idle session first if capacity is reached
-      const evicted = await this._evictOldestIdleIfPossible();
-      if (!evicted && this.sessions.size >= effectiveCap) {
-        await this.gatewayCall("send_message", {
-          to: msg.chatJid,
-          text: `⏳ *Semua slot sesi aktif sedang penuh (${this.sessions.size}/${this.config.maxActiveSessions}).* Coba lagi sebentar atau akhiri sesi lama dengan \`!end\`.`,
-          quoteMessageId: msg.id
-        }).catch(() => {});
+      // Demote oldest idle Warm session to Cold (0 MB RAM) to make room
+      const demoted = await this._demoteOldestIdleWarmToCold();
+      if (!demoted && this.sessions.size >= effectiveCap) {
+        if (!_fromGlobalQueue) {
+          const maxGlobalQueue = this.config.maxGlobalQueueSize ?? 10;
+          if (this.globalQueue.length < maxGlobalQueue) {
+            this.globalQueue.push({
+              type: "start",
+              msg,
+              opts: { promptText, isElevated, ownerOnly, sessionTier },
+              queuedAt: Date.now()
+            });
+            await this.gatewayCall("send_reaction", {
+              to: msg.chatJid,
+              messageId: msg.id,
+              key: msg.key,
+              emoji: "🕒"
+            }).catch(() => {});
+            return {
+              ok: true,
+              queued: true,
+              reason: "global_queue",
+              queuePosition: this.globalQueue.length
+            };
+          }
+          await this.gatewayCall("send_message", {
+            to: msg.chatJid,
+            text: `⏳ *Semua slot sesi & antrean global sedang penuh (${this.sessions.size}/${this.config.maxActiveSessions} warm, ${this.globalQueue.length} antre).* Coba lagi sebentar atau akhiri sesi lama dengan \`!end\`.`,
+            quoteMessageId: msg.id
+          }).catch(() => {});
+        }
         return { ok: false, reason: "capacity_full" };
       }
     }
+
+    // Enforce total session cap (Warm + Cold <= maxTotalSessions) by evicting oldest Cold session
+    this._enforceTotalSessionCap({ reserveOne: true });
 
     const chatSettings = this.db.getChatSettings(msg.chatJid);
     const { model, effort } = isAnnouncerSetup
@@ -187,12 +307,14 @@ export class SessionManager {
       isOwnerInitiator: Boolean(roleInfo.isOwner),
       isElevated: Boolean(isElevated),
       ownerOnly: Boolean(ownerOnly),
-      noTtl: isAnnouncerSetup,
+      noTtl: false,
       sessionTier: resolvedTier,
       model,
       effort,
       proc,
+      agyConversationId: proc.conversationId || null,
       sandboxDir: proc.sandboxDir,
+      resumedFromCold: false,
       queue: [],
       running: false,
       activeAbort: null,
@@ -212,7 +334,7 @@ export class SessionManager {
       isOwnerInitiator: Boolean(roleInfo.isOwner),
       isElevated: Boolean(isElevated),
       ownerOnly: Boolean(ownerOnly),
-      noTtl: isAnnouncerSetup,
+      noTtl: false,
       sessionTier: resolvedTier,
       model,
       effort,
@@ -225,7 +347,7 @@ export class SessionManager {
     return { ok: true, sessionId, sessionTier: resolvedTier };
   }
 
-  async continueSession(sessionId, msg, { promptText }) {
+  async continueSession(sessionId, msg, { promptText, _fromGlobalQueue = false }) {
     if (this.paused) {
       return { ok: false, reason: "paused" };
     }
@@ -233,64 +355,137 @@ export class SessionManager {
     let rehydrated = false;
 
     if (!runtime || runtime.closing) {
-      // Check if this is a persistent no-TTL announcer_setup session whose worker was reaped from RAM
+      // Check in-memory Cold registry or SQLite for a resumable Cold (or surviving active) session
+      const coldEntry = this.coldSessions.get(sessionId) || null;
       const dbSession = this.db.getSession(sessionId);
-      if (dbSession && dbSession.status === "active" && (dbSession.noTtl || dbSession.sessionTier === "announcer_setup")) {
-        // Lock announcer_setup continuation strictly to its initiator (or Owner)
-        const senderSet = expandEquivalentJids([msg.senderJid, msg.senderLid], this.db);
-        const initSet = expandEquivalentJids([dbSession.initiatorJid], this.db);
+      const source = coldEntry || (dbSession && (dbSession.status === "cold" || dbSession.status === "active") ? dbSession : null);
+
+      if (source) {
         const roleInfo = resolveSenderRole(msg, { config: this.config, db: this.db });
-        const isSameInitiator = [...senderSet].some((id) => initSet.has(id));
-        if (!isSameInitiator && !roleInfo.isOwner) {
-          await this.gatewayCall("send_reaction", {
-            to: msg.chatJid,
-            messageId: msg.id,
-            key: msg.key,
-            emoji: "🔒"
-          }).catch(() => {});
-          return { ok: false, reason: "announcer_setup_initiator_only" };
+        // Lock announcer_setup continuation strictly to its initiator (or Owner)
+        if (source.sessionTier === "announcer_setup") {
+          const senderSet = expandEquivalentJids([msg.senderJid, msg.senderLid], this.db);
+          const initSet = expandEquivalentJids([source.initiatorJid, source.initiatorLid], this.db);
+          const isSameInitiator = [...senderSet].some((id) => initSet.has(id));
+          if (!isSameInitiator && !roleInfo.isOwner) {
+            await this.gatewayCall("send_reaction", {
+              to: msg.chatJid,
+              messageId: msg.id,
+              key: msg.key,
+              emoji: "🔒"
+            }).catch(() => {});
+            return { ok: false, reason: "announcer_setup_initiator_only" };
+          }
         }
 
-        const model = dbSession.model || this.config.announcerSetupModel || "gemini-4-neon-medium";
+        // Ensure a Warm slot is available before waking Cold -> Warm
+        const effectiveCap = roleInfo.isOwner
+          ? this.config.maxActiveSessions + (this.config.ownerReservedSessionSlots ?? 0)
+          : this.config.maxActiveSessions;
+
+        if (this.sessions.size >= effectiveCap) {
+          const demoted = await this._demoteOldestIdleWarmToCold();
+          if (!demoted && this.sessions.size >= effectiveCap) {
+            if (!_fromGlobalQueue) {
+              const maxGlobalQueue = this.config.maxGlobalQueueSize ?? 10;
+              if (this.globalQueue.length < maxGlobalQueue) {
+                this.globalQueue.push({
+                  type: "continue",
+                  sessionId,
+                  msg,
+                  opts: { promptText },
+                  queuedAt: Date.now()
+                });
+                await this.gatewayCall("send_reaction", {
+                  to: msg.chatJid,
+                  messageId: msg.id,
+                  key: msg.key,
+                  emoji: "🕒"
+                }).catch(() => {});
+                return {
+                  ok: true,
+                  sessionId,
+                  queued: true,
+                  reason: "global_queue",
+                  queuePosition: this.globalQueue.length
+                };
+              }
+              await this.gatewayCall("send_reaction", {
+                to: msg.chatJid,
+                messageId: msg.id,
+                key: msg.key,
+                emoji: "🚫"
+              }).catch(() => {});
+            }
+            return { ok: false, reason: "capacity_full", sessionId };
+          }
+        }
+
+        // Clear Cold state and promote to Warm via `agy --resume`
+        if (coldEntry) {
+          if (coldEntry.coldTimer) clearTimeout(coldEntry.coldTimer);
+          this.coldSessions.delete(sessionId);
+        }
+
+        const model =
+          source.model ||
+          (source.sessionTier === "announcer_setup"
+            ? this.config.announcerSetupModel || "gemini-4-neon-medium"
+            : this.config.defaultModel);
+        const effort = source.effort ?? null;
+        const resumeConvId = source.agyConversationId || dbSession?.agyConversationId || null;
+        const existingSandboxDir = source.sandboxDir || dbSession?.sandboxDir || null;
+
         const proc = this.agyPool.claim({
-          sessionId: dbSession.sessionId,
-          chatJid: dbSession.chatJid,
-          isOwner: dbSession.isOwnerInitiator,
-          isElevated: false,
-          ownerOnly: false,
-          sessionTier: "announcer_setup",
+          sessionId,
+          chatJid: source.chatJid,
+          isOwner: Boolean(source.isOwnerInitiator),
+          isElevated: Boolean(source.isElevated),
+          ownerOnly: Boolean(source.ownerOnly),
+          sessionTier: source.sessionTier || "sandboxed",
           model,
-          effort: null
+          effort,
+          resumeConversationId: resumeConvId,
+          existingSandboxDir
         });
+
         runtime = {
-          sessionId: dbSession.sessionId,
-          chatJid: dbSession.chatJid,
-          initiatorJid: dbSession.initiatorJid,
-          initiatorLid: msg.senderLid || null,
-          initiatorName: dbSession.initiatorName || msg.senderName || dbSession.initiatorJid,
-          initiatorRole: roleInfo.role,
-          isOwnerInitiator: dbSession.isOwnerInitiator,
-          isElevated: false,
-          ownerOnly: false,
-          noTtl: true,
-          sessionTier: "announcer_setup",
+          sessionId,
+          chatJid: source.chatJid,
+          initiatorJid: source.initiatorJid,
+          initiatorLid: source.initiatorLid || null,
+          initiatorName: source.initiatorName || msg.senderName || source.initiatorJid,
+          initiatorRole: source.initiatorRole || (source.isOwnerInitiator ? "owner" : "user"),
+          isOwnerInitiator: Boolean(source.isOwnerInitiator),
+          isElevated: Boolean(source.isElevated),
+          ownerOnly: Boolean(source.ownerOnly),
+          noTtl: false,
+          sessionTier: source.sessionTier || "sandboxed",
           model,
-          effort: null,
+          effort,
           proc,
+          agyConversationId: resumeConvId || proc.conversationId || null,
           sandboxDir: proc.sandboxDir,
+          resumedFromCold: Boolean(resumeConvId),
           queue: [],
           running: false,
           activeAbort: null,
-          turnCount: dbSession.turnCount || 0,
-          createdAt: dbSession.createdAt || Date.now(),
+          turnCount: source.turnCount || 0,
+          createdAt: source.createdAt || Date.now(),
           lastActiveAt: Date.now(),
           ttlTimer: null,
           closing: false
         };
-        this.sessions.set(dbSession.sessionId, runtime);
+        this.sessions.set(sessionId, runtime);
+        this.db.markSessionActive(sessionId, { agyConversationId: runtime.agyConversationId });
         rehydrated = true;
+
+        this.logger.info?.(
+          { sessionId, chatJid: runtime.chatJid, resumeConvId: Boolean(resumeConvId) },
+          "[session-manager] Promoted Cold session back to Warm"
+        );
       } else {
-        // In-memory runtime already gone; treat as expired once
+        // In-memory runtime & cold record already gone; treat as expired once
         this.db.unbindSession(sessionId);
         await this.gatewayCall("send_reaction", {
           to: msg.chatJid,
@@ -342,13 +537,15 @@ export class SessionManager {
       }).catch(() => {});
     }
 
+    const useInitialPrompt = rehydrated && !runtime.resumedFromCold;
     this._enqueueTurn(runtime, {
       msg,
       promptText,
-      isFirstTurn: rehydrated,
-      announcerResumeNote: rehydrated
-        ? "Worker sebelumnya di-idle/reap dari RAM untuk hemat memori; sesi setup dilanjutkan otomatis. Muat savedata & draft job terbaru lewat wa_announcer_list_targets & wa_announcer_list_jobs."
-        : null
+      isFirstTurn: useInitialPrompt,
+      announcerResumeNote:
+        rehydrated && runtime.sessionTier === "announcer_setup"
+          ? "Sesi setup dilanjutkan dari Cold state. Muat savedata & draft job terbaru lewat wa_announcer_list_targets & wa_announcer_list_jobs bila perlu."
+          : null
     });
     return { ok: true, sessionId, rehydrated, queued: runtime.running, queuePosition: runtime.queue.length };
   }
@@ -365,7 +562,7 @@ export class SessionManager {
     activate = true
   }) {
     let targetSession = sessionId ? this.db.getSession(sessionId) : null;
-    if (!targetSession || targetSession.sessionTier !== "announcer_setup" || targetSession.status !== "active") {
+    if (!targetSession || targetSession.sessionTier !== "announcer_setup" || !["active", "cold"].includes(targetSession.status)) {
       targetSession = this.db.findActiveAnnouncerSetupSession(chatJid, [senderJid, senderLid]);
     }
 
@@ -386,7 +583,10 @@ export class SessionManager {
         } catch {}
         runtime.queue.length = 0;
         await this.expireSession(runtime.sessionId, { skipSummary: true, reason: activate ? "announcer_saved" : "announcer_cancelled" });
+      } else if (this.coldSessions.has(targetSession.sessionId)) {
+        await this.expireColdSession(targetSession.sessionId, { reason: activate ? "announcer_saved" : "announcer_cancelled" });
       } else {
+        this._cleanupSessionAssets(targetSession.sandboxDir, targetSession.agyConversationId);
         this.db.unbindSession(targetSession.sessionId);
       }
     }
@@ -432,20 +632,28 @@ export class SessionManager {
       return false;
     };
 
-    const targets = [];
+    const warmTargets = [];
+    const coldTargets = [];
     if (sessionId) {
       const s = this.sessions.get(sessionId);
-      if (s && canTerminate(s)) targets.push(s);
+      if (s && canTerminate(s)) warmTargets.push(s);
+      const c = this.coldSessions.get(sessionId);
+      if (c && canTerminate(c)) coldTargets.push(c);
     } else {
       for (const s of this.sessions.values()) {
         if (areEquivalentChats(s.chatJid, chatJid, this.db) && canTerminate(s)) {
-          targets.push(s);
+          warmTargets.push(s);
+        }
+      }
+      for (const c of this.coldSessions.values()) {
+        if (areEquivalentChats(c.chatJid, chatJid, this.db) && canTerminate(c)) {
+          coldTargets.push(c);
         }
       }
     }
 
     let ended = 0;
-    for (const s of targets) {
+    for (const s of warmTargets) {
       try {
         s.activeAbort?.abort();
       } catch {}
@@ -453,11 +661,16 @@ export class SessionManager {
       await this.expireSession(s.sessionId, { skipSummary: true, reason: "manual_end" });
       ended++;
     }
+    for (const c of coldTargets) {
+      await this.expireColdSession(c.sessionId, { reason: "manual_end" });
+      ended++;
+    }
 
-    // Also close any idle-reaped persistent announcer_setup session in DB for this chat/sender
+    // Also close any persisted announcer_setup session in DB for this chat/sender
     if (ended === 0) {
       const persistedSetup = this.db.findActiveAnnouncerSetupSession(chatJid, [senderJid, senderLid]);
       if (persistedSetup && (!sessionId || persistedSetup.sessionId === sessionId)) {
+        this._cleanupSessionAssets(persistedSetup.sandboxDir, persistedSetup.agyConversationId);
         this.db.unbindSession(persistedSetup.sessionId);
         ended++;
       }
@@ -630,18 +843,74 @@ export class SessionManager {
         });
       }
 
-      const result = await runtime.proc.sendTurn(prompt, {
-        timeoutMs,
-        inactivityTimeoutMs,
-        signal: abortController.signal,
-        onProgress: (progress) => feedback.onProgress(progress)
-      });
+      let result;
+      try {
+        result = await runtime.proc.sendTurn(prompt, {
+          timeoutMs,
+          inactivityTimeoutMs,
+          signal: abortController.signal,
+          onProgress: (progress) => feedback.onProgress(progress)
+        });
+      } catch (resumeErr) {
+        // Graceful fallback: if resuming a Cold session via `agy --resume` fails, rebuild fresh in same sandboxDir!
+        if (runtime.resumedFromCold && !abortController.signal.aborted) {
+          this.logger.warn?.(
+            { err: resumeErr.message, sessionId: runtime.sessionId, prevConvId: runtime.agyConversationId },
+            "[session-manager] Cold --resume failed; falling back to fresh agy process in same sandbox"
+          );
+          this.bridgeServer.revokeToken(runtime.proc.processToken);
+          runtime.proc.dispose({ preserveHistory: false });
+          runtime.resumedFromCold = false;
+          runtime.proc = this.agyPool.claim({
+            sessionId: runtime.sessionId,
+            chatJid: runtime.chatJid,
+            isOwner: runtime.isOwnerInitiator,
+            isElevated: runtime.isElevated,
+            ownerOnly: runtime.ownerOnly,
+            sessionTier: runtime.sessionTier,
+            model: runtime.model,
+            effort: runtime.effort,
+            resumeConversationId: null,
+            existingSandboxDir: runtime.sandboxDir
+          });
+          runtime.sandboxDir = runtime.proc.sandboxDir;
+          this.bridgeServer.setTokenFeedback(runtime.proc.processToken, feedback);
+          this.bridgeServer.setTokenTurnSender(runtime.proc.processToken, turnSenderPayload);
 
+          const recentOverviews = this.db.getRecentOverviews(runtime.chatJid, 3, 24 * 60 * 60 * 1000);
+          const fallbackPrompt = buildInitialSessionPrompt({
+            msg: msgWithRole,
+            promptText,
+            session: runtime,
+            attachedMedia,
+            quotedMedia,
+            groupRoles,
+            recentOverviews,
+            memoryContext,
+            projectsDir: this.config.projectsDir,
+            announcerResumeNote:
+              announcerResumeNote ||
+              "Catatan: Sesi sebelumnya baru saja dibangun ulang otomatis dari Cold state (resume history gagal), namun seluruh file di folder sandbox masih utuh."
+          });
+          result = await runtime.proc.sendTurn(fallbackPrompt, {
+            timeoutMs,
+            inactivityTimeoutMs,
+            signal: abortController.signal,
+            onProgress: (progress) => feedback.onProgress(progress)
+          });
+        } else {
+          throw resumeErr;
+        }
+      }
+
+      runtime.resumedFromCold = false;
       runtime.turnCount++;
       runtime.lastActiveAt = Date.now();
+      const resolvedConvId = result?.conversationId || runtime.proc.conversationId || runtime.agyConversationId || null;
+      if (resolvedConvId) runtime.agyConversationId = resolvedConvId;
       this.db.touchSession(runtime.sessionId, {
         incrementTurn: true,
-        agyConversationId: result?.conversationId || runtime.proc.conversationId || null
+        agyConversationId: resolvedConvId
       });
 
       await feedback.finish({
@@ -667,6 +936,8 @@ export class SessionManager {
 
       if (!runtime.closing && runtime.queue.length > 0) {
         setImmediate(() => this._drainSessionQueue(runtime));
+      } else if (!runtime.closing && this.globalQueue.length > 0) {
+        setImmediate(() => this._drainGlobalQueue());
       }
     }
   }
@@ -695,67 +966,135 @@ export class SessionManager {
     }
     if (runtime.closing) return;
 
-    // Persistent no-TTL sessions (announcer_setup): NEVER expire in SQLite!
-    // Instead, reap ONLY the idle RAM worker after announcerWorkerIdleReapMs; user reply auto-resumes!
-    if (runtime.noTtl || runtime.sessionTier === "announcer_setup") {
-      const reapMs = this.config.announcerWorkerIdleReapMs ?? 600000;
-      runtime.ttlTimer = setTimeout(() => {
-        if (runtime.running) {
-          this._resetTtlTimer(runtime);
-          return;
-        }
-        this.reapIdlePersistentWorker(runtime.sessionId).catch(() => {});
-      }, reapMs);
-      if (runtime.ttlTimer.unref) runtime.ttlTimer.unref();
-      return;
-    }
-
     const ttlMs = this.getEffectiveSessionTtlMs();
     if (!ttlMs || ttlMs <= 0) {
-      // TTL disabled: session persists until evicted via LRU (maxActiveSessions) or !end
+      // Warm TTL disabled: session stays Warm until evicted via LRU (maxActiveSessions) or !end
       return;
     }
     runtime.ttlTimer = setTimeout(() => {
       if (runtime.running) {
-        // Never expire mid-turn; re-check after current turn finishes
+        // Never demote mid-turn; re-check after current turn finishes
         this._resetTtlTimer(runtime);
         return;
       }
-      this.expireSession(runtime.sessionId, { reason: "ttl_idle" }).catch(() => {});
+      this.demoteToCold(runtime.sessionId, { reason: "warm_ttl_idle" }).catch(() => {});
     }, ttlMs);
     if (runtime.ttlTimer.unref) runtime.ttlTimer.unref();
   }
 
+  _armColdTimer(coldEntry) {
+    if (coldEntry.coldTimer) {
+      clearTimeout(coldEntry.coldTimer);
+      coldEntry.coldTimer = null;
+    }
+    const coldTtlMs = this.getColdSessionTtlMs();
+    if (!coldTtlMs || coldTtlMs <= 0) return;
+
+    const elapsed = Date.now() - (coldEntry.lastActiveAt || coldEntry.coldEnteredAt || Date.now());
+    const remaining = Math.max(1000, coldTtlMs - elapsed);
+    coldEntry.coldTimer = setTimeout(() => {
+      this.expireColdSession(coldEntry.sessionId, { reason: "cold_ttl_expired" }).catch(() => {});
+    }, remaining);
+    if (coldEntry.coldTimer.unref) coldEntry.coldTimer.unref();
+  }
+
   /**
-   * Releases ONLY the in-memory `agy` worker for a persistent `announcer_setup` session to free RAM,
-   * while keeping the SQLite session row `active` & reply listeners intact for seamless auto-resume!
+   * Demotes an idle Warm session to Cold (0 MB agy RAM):
+   * - Disposes `agy` process WITHOUT deleting conversation history or sandbox dir
+   * - Marks SQLite row `status = 'cold'` so replies auto-resume via `agy --resume`
+   * - Arms 24h Cold TTL timer; after expiry, deletes sandbox + history just like `!end`
    */
-  async reapIdlePersistentWorker(sessionId) {
+  async demoteToCold(sessionId, { reason = "warm_ttl_idle" } = {}) {
     const runtime = this.sessions.get(sessionId);
     if (!runtime || runtime.closing || runtime.running) return false;
     runtime.closing = true;
     if (runtime.ttlTimer) clearTimeout(runtime.ttlTimer);
     this.sessions.delete(sessionId);
 
+    const convId = runtime.proc?.conversationId || runtime.agyConversationId || null;
     this.logger.info?.(
-      { sessionId, chatJid: runtime.chatJid },
-      "[session-manager] Reaping idle announcer_setup worker from RAM (SQLite session stays active)"
+      { sessionId, chatJid: runtime.chatJid, turns: runtime.turnCount, reason, hasConvId: Boolean(convId) },
+      "[session-manager] Demoting idle Warm session to Cold (0 MB RAM)"
     );
-    const convId = runtime.proc.conversationId;
-    this.bridgeServer.revokeToken(runtime.proc.processToken);
-    runtime.proc.dispose();
 
-    const sandboxToClean = runtime.sandboxDir;
-    setTimeout(() => {
-      this.historyCleaner.cleanupSandboxDir(sandboxToClean);
-      if (convId && this.config.cleanupAgyHistory && this.config.agyHistoryMode === "auto") {
-        this.historyCleaner.deleteConversationArtifacts(convId);
-      }
-    }, 1800).unref?.();
+    this.bridgeServer.revokeToken(runtime.proc.processToken);
+    runtime.proc.dispose({ preserveHistory: true });
+    this.db.markSessionCold(sessionId, { agyConversationId: convId });
+
+    const now = Date.now();
+    const coldEntry = {
+      sessionId: runtime.sessionId,
+      chatJid: runtime.chatJid,
+      initiatorJid: runtime.initiatorJid,
+      initiatorLid: runtime.initiatorLid || null,
+      initiatorName: runtime.initiatorName,
+      initiatorRole: runtime.initiatorRole,
+      isOwnerInitiator: runtime.isOwnerInitiator,
+      isElevated: runtime.isElevated,
+      ownerOnly: runtime.ownerOnly,
+      sessionTier: runtime.sessionTier,
+      model: runtime.model,
+      effort: runtime.effort,
+      agyConversationId: convId,
+      sandboxDir: runtime.sandboxDir,
+      turnCount: runtime.turnCount,
+      createdAt: runtime.createdAt,
+      lastActiveAt: runtime.lastActiveAt,
+      coldEnteredAt: now,
+      coldTimer: null
+    };
+    this.coldSessions.set(sessionId, coldEntry);
+    this._armColdTimer(coldEntry);
+    this._enforceTotalSessionCap({ reserveOne: false });
+
+    if (this.globalQueue.length > 0) {
+      setImmediate(() => this._drainGlobalQueue());
+    }
     return true;
   }
 
-  async _evictOldestIdleIfPossible() {
+  /**
+   * Backwards-compatible alias for `demoteToCold`.
+   */
+  async reapIdlePersistentWorker(sessionId) {
+    return this.demoteToCold(sessionId, { reason: "announcer_idle_cold" });
+  }
+
+  /**
+   * Permanently deletes a Cold session (sandbox + agy history + marks expired_unnotified -> 1x ❌ on stale reply).
+   */
+  async expireColdSession(sessionId, { reason = "cold_ttl_expired" } = {}) {
+    const cold = this.coldSessions.get(sessionId);
+    if (!cold) return false;
+    if (cold.coldTimer) clearTimeout(cold.coldTimer);
+    this.coldSessions.delete(sessionId);
+
+    this.logger.info?.(
+      { sessionId, chatJid: cold.chatJid, turns: cold.turnCount, reason },
+      "[session-manager] Expiring Cold session permanently"
+    );
+
+    this._cleanupSessionAssets(cold.sandboxDir, cold.agyConversationId);
+    this.db.markSessionExpiredUnnotified(sessionId);
+    return true;
+  }
+
+  _enforceTotalSessionCap({ reserveOne = false } = {}) {
+    const maxTotal = this.getMaxTotalSessions();
+    const limit = reserveOne ? Math.max(0, maxTotal - 1) : maxTotal;
+    while (this.sessions.size + this.coldSessions.size > limit && this.coldSessions.size > 0) {
+      let oldestCold = null;
+      for (const c of this.coldSessions.values()) {
+        if (!oldestCold || c.lastActiveAt < oldestCold.lastActiveAt) {
+          oldestCold = c;
+        }
+      }
+      if (!oldestCold) break;
+      this.expireColdSession(oldestCold.sessionId, { reason: "total_cap_evict" }).catch(() => {});
+    }
+  }
+
+  async _demoteOldestIdleWarmToCold() {
     let oldest = null;
     for (const s of this.sessions.values()) {
       if (!s.running && !s.closing) {
@@ -765,12 +1104,30 @@ export class SessionManager {
       }
     }
     if (!oldest) return false;
-    if (oldest.noTtl || oldest.sessionTier === "announcer_setup") {
-      await this.reapIdlePersistentWorker(oldest.sessionId);
-      return true;
+    return this.demoteToCold(oldest.sessionId, { reason: "warm_cap_lru" });
+  }
+
+  async _drainGlobalQueue() {
+    if (this._drainingGlobalQueue || this.paused || this.globalQueue.length === 0) return;
+    this._drainingGlobalQueue = true;
+    try {
+      while (this.globalQueue.length > 0 && !this.paused) {
+        const next = this.globalQueue[0];
+        let res;
+        if (next.type === "start") {
+          res = await this.startNewSession(next.msg, { ...next.opts, _fromGlobalQueue: true });
+        } else {
+          res = await this.continueSession(next.sessionId, next.msg, { ...next.opts, _fromGlobalQueue: true });
+        }
+        if (res?.reason === "capacity_full") {
+          // Still all Warm slots busy; stop draining and wait for next turn finish
+          break;
+        }
+        this.globalQueue.shift();
+      }
+    } finally {
+      this._drainingGlobalQueue = false;
     }
-    await this.expireSession(oldest.sessionId, { reason: "capacity_evict" });
-    return true;
   }
 
   /**
@@ -831,12 +1188,20 @@ export class SessionManager {
 
     // 3. Transition DB state -> expired_unnotified (ready for 1x ❌ on next reply, then unbind)
     this.db.markSessionExpiredUnnotified(sessionId);
+
+    if (this.globalQueue.length > 0) {
+      setImmediate(() => this._drainGlobalQueue());
+    }
   }
 
   getActiveConversationIds() {
     const ids = [...this.agyPool.getStandbyConversationIds()];
     for (const s of this.sessions.values()) {
       if (s.proc?.conversationId && !s.proc.closed) ids.push(s.proc.conversationId);
+      else if (s.agyConversationId) ids.push(s.agyConversationId);
+    }
+    for (const c of this.coldSessions.values()) {
+      if (c.agyConversationId) ids.push(c.agyConversationId);
     }
     return ids;
   }
@@ -846,6 +1211,9 @@ export class SessionManager {
     for (const s of this.sessions.values()) {
       if (s.sandboxDir) dirs.push(s.sandboxDir);
     }
+    for (const c of this.coldSessions.values()) {
+      if (c.sandboxDir) dirs.push(c.sandboxDir);
+    }
     for (const profile of ["sandboxed", "mod_elevated", "elevated"]) {
       const p = this.agyPool.standby?.[profile];
       if (p?.sandboxDir) dirs.push(p.sandboxDir);
@@ -853,9 +1221,29 @@ export class SessionManager {
     return dirs;
   }
 
+  getSessionStats() {
+    const warmCount = this.sessions.size;
+    const coldCount = this.coldSessions.size;
+    return {
+      warmCount,
+      warmCap: this.config.maxActiveSessions,
+      coldCount,
+      totalCount: warmCount + coldCount,
+      totalCap: this.getMaxTotalSessions(),
+      globalQueueCount: this.globalQueue.length,
+      warmTtlMs: this.getEffectiveSessionTtlMs(),
+      coldTtlMs: this.getColdSessionTtlMs()
+    };
+  }
+
   listRuntimeSessions() {
+    const now = Date.now();
+    const warmTtlMs = this.getEffectiveSessionTtlMs();
+    const coldTtlMs = this.getColdSessionTtlMs();
     const list = [];
+
     for (const s of this.sessions.values()) {
+      const idleMs = Math.max(0, now - s.lastActiveAt);
       list.push({
         sessionId: s.sessionId,
         chatJid: s.chatJid,
@@ -864,12 +1252,35 @@ export class SessionManager {
         isElevated: s.isElevated,
         ownerOnly: s.ownerOnly,
         sessionTier: s.sessionTier || (s.isElevated ? (s.ownerOnly ? "owner_admin" : "owner_shared") : "sandboxed"),
+        state: "warm",
         model: s.model,
         effort: s.effort,
         running: s.running,
         queuedTurns: s.queue.length,
         turnCount: s.turnCount,
-        idleSeconds: Math.floor((Date.now() - s.lastActiveAt) / 1000)
+        idleSeconds: Math.floor(idleMs / 1000),
+        ttlRemainingSeconds: warmTtlMs > 0 ? Math.max(0, Math.ceil((warmTtlMs - idleMs) / 1000)) : null
+      });
+    }
+
+    for (const c of this.coldSessions.values()) {
+      const idleMs = Math.max(0, now - c.lastActiveAt);
+      list.push({
+        sessionId: c.sessionId,
+        chatJid: c.chatJid,
+        initiatorName: c.initiatorName,
+        initiatorRole: c.initiatorRole || (c.isOwnerInitiator ? "owner" : "user"),
+        isElevated: c.isElevated,
+        ownerOnly: c.ownerOnly,
+        sessionTier: c.sessionTier || (c.isElevated ? (c.ownerOnly ? "owner_admin" : "owner_shared") : "sandboxed"),
+        state: "cold",
+        model: c.model,
+        effort: c.effort,
+        running: false,
+        queuedTurns: 0,
+        turnCount: c.turnCount,
+        idleSeconds: Math.floor(idleMs / 1000),
+        ttlRemainingSeconds: coldTtlMs > 0 ? Math.max(0, Math.ceil((coldTtlMs - idleMs) / 1000)) : null
       });
     }
     return list;
@@ -975,13 +1386,21 @@ export class SessionManager {
         s.activeAbort?.abort();
       } catch {}
       if (s.ttlTimer) clearTimeout(s.ttlTimer);
+      const convId = s.proc?.conversationId || s.agyConversationId || null;
       this.bridgeServer.revokeToken(s.proc.processToken);
-      s.proc.dispose();
-      if (!s.noTtl && s.sessionTier !== "announcer_setup") {
+      s.proc.dispose({ preserveHistory: Boolean(convId) });
+      if (convId) {
+        this.db.markSessionCold(s.sessionId, { agyConversationId: convId });
+      } else {
         this.db.markSessionExpiredUnnotified(s.sessionId);
       }
     }
     this.sessions.clear();
+    for (const c of this.coldSessions.values()) {
+      if (c.coldTimer) clearTimeout(c.coldTimer);
+    }
+    this.coldSessions.clear();
+    this.globalQueue.length = 0;
     this.agyPool.disposeStandby();
   }
 }

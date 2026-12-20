@@ -58,16 +58,20 @@ import {
 } from "./usage.js";
 import { AnnouncerPublisher } from "./announcer/publisher.js";
 import { AnnouncerEngine } from "./announcer/engine.js";
+import { PlaywrightLazyProxy } from "./playwright-proxy.js";
 
 ensureDirectories(config);
 const logger = createLogger("agent-daemon");
 const db = new BotDatabase(config.botDbPath);
 const startedAt = Date.now();
 
-// Mark any previously active DB sessions from an earlier daemon run as expired_unnotified
-const recovered = db.expireOrphanedActiveSessions();
-if (recovered > 0) {
-  logger.info({ count: recovered }, "[agent-daemon] Marked orphaned sessions from prior run as expired_unnotified");
+// Transition previously active DB sessions with saved conversationId -> 'cold' so they survive restarts
+const recovered = db.recoverOrphanedSessionsOnStartup();
+if (recovered.transitionedToCold > 0 || recovered.expired > 0) {
+  logger.info(
+    recovered,
+    "[agent-daemon] Recovered orphaned sessions from prior run (active -> cold/expired)"
+  );
 }
 
 const historyCleaner = new AgyHistoryCleaner({ db, config, logger });
@@ -93,6 +97,9 @@ async function gatewayCall(method, params = {}, timeoutMs = 25000) {
 
 let sessionManager = null;
 let announcerEngine = null;
+const playwrightProxy = config.playwrightProxyEnabled
+  ? new PlaywrightLazyProxy({ config, logger })
+  : null;
 
 const ownerAlerts = new OwnerAlertNotifier({
   config,
@@ -111,6 +118,18 @@ const usageService = new AgyUsageService({
 function getDaemonStatus() {
   const dbStats = db.getStats();
   const effectiveTtlMs = sessionManager ? sessionManager.getEffectiveSessionTtlMs() : config.sessionTtlMs;
+  const sessionStats = sessionManager
+    ? sessionManager.getSessionStats()
+    : {
+        warmCount: 0,
+        warmCap: config.maxActiveSessions,
+        coldCount: 0,
+        totalCount: 0,
+        totalCap: config.maxTotalSessions,
+        globalQueueCount: 0,
+        warmTtlMs: effectiveTtlMs,
+        coldTtlMs: config.coldSessionTtlMs
+      };
   return {
     daemon: {
       status: sessionManager?.isPaused() ? "PAUSED_WAITING_GATEWAY" : "ACTIVE",
@@ -119,10 +138,18 @@ function getDaemonStatus() {
       sessionTtlMs: effectiveTtlMs,
       sessionTtlSeconds: Math.floor(effectiveTtlMs / 1000),
       sessionTtlLabel: formatDurationLabel(effectiveTtlMs),
-      activeSessions: sessionManager ? sessionManager.listRuntimeSessions().length : 0,
+      coldSessionTtlMs: sessionStats.coldTtlMs,
+      coldSessionTtlLabel: formatDurationLabel(sessionStats.coldTtlMs),
+      activeSessions: sessionStats.warmCount,
+      warmSessions: sessionStats.warmCount,
+      coldSessions: sessionStats.coldCount,
+      totalSessions: sessionStats.totalCount,
       maxActiveSessions: config.maxActiveSessions,
-      ownerReservedSlots: config.ownerReservedSessionSlots ?? 1,
+      maxTotalSessions: sessionStats.totalCap,
+      globalQueueCount: sessionStats.globalQueueCount,
+      ownerReservedSlots: config.ownerReservedSessionSlots ?? 0,
       pool: agyPool.getStats(),
+      playwright: playwrightProxy ? playwrightProxy.getStats() : { enabled: false, state: "disabled", running: false },
       agyHistoryMode: config.agyHistoryMode,
       trackedAgySessions: dbStats.trackedAgy,
       ownerAlertsEnabled: ownerAlerts.isEnabled()
@@ -741,44 +768,67 @@ async function handleBuiltinCommand(msg, route) {
       );
     }
 
+    const warmList = sessions.filter((s) => s.state !== "cold");
+    const coldList = sessions.filter((s) => s.state === "cold");
+    const pw = st.daemon.playwright || { enabled: false, state: "disabled" };
+    const pwLabel = !pw.enabled
+      ? "OFF"
+      : pw.state === "warm"
+      ? `🔥 Warm (PID ${pw.pid}, sisa idle ${pw.idleRemainingSeconds ?? 0}s, calls=${pw.totalToolCalls})`
+      : pw.state === "starting"
+      ? "⏳ Starting..."
+      : `❄️ Cold (0 MB | TTL ${formatDurationLabel(pw.idleTtlMs)}, calls=${pw.totalToolCalls ?? 0})`;
+
     const lines = [
       `*📊 Status AgenticWhatsappBot v2.2*`,
       `• *Daemon:* ${st.daemon.status} (uptime ${Math.floor(st.daemon.uptimeSeconds / 60)}m)`,
       `• *Gateway:* ${st.gateway.state} | Mode: *${st.gateway.effectiveBotMode}* (config: ${st.gateway.configuredBotMode})`,
       `• *Model Chat Ini:* \`${active.model}\`${active.effort ? ` (effort: \`${active.effort}\`)` : ""}${active.isOverride ? " _(override)_" : " _(default)_"}`,
       `• *Akses Global:* ${accessMode} | Chat Muted: ${chatCfg.muted ? "Ya" : "Tidak"} | Story Grup: ${chatCfg.groupStatusPolicy || config.defaultGroupStatusPolicy}`,
-      `• *Sesi Paralel:* ${sessions.length}/${config.maxActiveSessions} aktif (+${st.daemon.ownerReservedSlots} reserved Owner) | TTL: ${st.daemon.sessionTtlLabel}`,
+      `• *Sesi:* 🔥 ${st.daemon.warmSessions}/${st.daemon.maxActiveSessions} Warm | ❄️ ${st.daemon.coldSessions} Cold | Total ${st.daemon.totalSessions}/${st.daemon.maxTotalSessions}${st.daemon.globalQueueCount > 0 ? ` | 🕒 Antre: ${st.daemon.globalQueueCount}` : ""}`,
+      `• *TTL:* Warm ${st.daemon.sessionTtlLabel} → Cold ${st.daemon.coldSessionTtlLabel} → Hapus`,
+      `• *Playwright MCP:* ${pwLabel}`,
       `• *Direktori & Moderasi:* ${st.database.chats} chat | ${st.database.mutedChats} muted | ${st.database.blockedUsers} user diblokir | ${st.database.activeMods} Mod`,
       `• *Memory & Jadwal:* ${st.database.memories} memori | ${st.database.pendingSchedules} pengingat aktif | 📢 Announcer: ${st.database.announcerActiveJobs || 0} job (${st.database.announcerTargets || 0} target)`
     ];
     if (isOwner) {
+      const prewarmAny = config.prewarmSandboxed || config.prewarmOwner || config.prewarmMod;
       lines.push(
-        `• *Standby Pool:* Sandboxed=${st.daemon.pool.sandboxedStandbyReady ? "🔥 Ready" : "idle"} | Mod=${st.daemon.pool.modStandbyReady ? "🔥 Ready" : "idle"} | Elevated=${st.daemon.pool.elevatedStandbyReady ? "🔥 Ready" : "idle"}`
+        `• *Prewarm:* ${prewarmAny ? `ON (S=${st.daemon.pool.sandboxedStandbyReady ? "🔥" : "idle"}, M=${st.daemon.pool.modStandbyReady ? "🔥" : "idle"}, E=${st.daemon.pool.elevatedStandbyReady ? "🔥" : "idle"})` : "OFF (hemat RAM)"}`
       );
       lines.push(
         `• *Agy History & Alerts:* mode=${config.agyHistoryMode} | tracked=${st.daemon.trackedAgySessions} | msg=${st.database.messages} | alerts=${st.daemon.ownerAlertsEnabled ? "ON" : "OFF"} | gatePending=${st.database.pendingApprovals || 0}`
       );
     }
 
-    if (sessions.length > 0) {
+    const formatSessionLine = (s) => {
+      const badge =
+        s.sessionTier === "owner_admin"
+          ? "🔒"
+          : s.sessionTier === "owner_shared"
+          ? "🔓"
+          : s.sessionTier === "mod_shared"
+          ? "🛡️"
+          : s.sessionTier === "announcer_setup"
+          ? "📢"
+          : "📦";
+      const stateIcon = s.state === "cold" ? "❄️" : s.running ? "⚙️" : "🔥";
+      const ttlInfo =
+        s.ttlRemainingSeconds !== null && s.ttlRemainingSeconds !== undefined
+          ? `, sisa ${formatDurationLabel(s.ttlRemainingSeconds * 1000)}`
+          : "";
+      return `• ${badge}${stateIcon} \`${s.sessionId}\` — *${s.initiatorName}* @ \`${s.chatJid}\` (${s.model}, ${s.turnCount} turn, idle ${s.idleSeconds}s${ttlInfo})`;
+    };
+
+    if (warmList.length > 0) {
       lines.push(``);
-      lines.push(`*🧵 Sesi Aktif:*`);
-      for (const s of sessions) {
-        const badge =
-          s.sessionTier === "owner_admin"
-            ? "🔒"
-            : s.sessionTier === "owner_shared"
-            ? "🔓"
-            : s.sessionTier === "mod_shared"
-            ? "🛡️"
-            : s.sessionTier === "announcer_setup"
-            ? "📢"
-            : "📦";
-        const stateIcon = s.running ? "⚙️" : "💤";
-        lines.push(
-          `• ${badge}${stateIcon} \`${s.sessionId}\` — *${s.initiatorName}* @ \`${s.chatJid}\` (${s.model}, ${s.turnCount} turn, idle ${s.idleSeconds}s)`
-        );
-      }
+      lines.push(`*🔥 Sesi Warm (${warmList.length}):*`);
+      for (const s of warmList) lines.push(formatSessionLine(s));
+    }
+    if (coldList.length > 0) {
+      lines.push(``);
+      lines.push(`*❄️ Sesi Cold (${coldList.length} — 0 MB RAM):*`);
+      for (const s of coldList) lines.push(formatSessionLine(s));
     }
     await reply(lines.join("\n"));
     return;
@@ -1507,6 +1557,7 @@ async function shutdown(signal) {
   ipcClient.close();
   await approvalGate.waitForPendingExecutions();
   await sessionManager.shutdownAll();
+  if (playwrightProxy) await playwrightProxy.stop();
   await bridgeServer.close();
   db.close();
   process.exit(0);
@@ -1516,7 +1567,9 @@ process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 (async () => {
-  historyCleaner.cleanupStaleSessionDirs([]);
+  sessionManager.restoreColdSessionsFromDb();
+  historyCleaner.cleanupStaleSessionDirs(sessionManager.getActiveSandboxDirs());
+  if (playwrightProxy) await playwrightProxy.start();
   await bridgeServer.start();
   scheduler.start();
   announcerEngine.start();
@@ -1525,9 +1578,13 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
   logger.info(
     {
       bridgePort: config.internalBridgePort,
+      playwrightProxyUrl: playwrightProxy ? playwrightProxy.getProxyUrl() : null,
       ipcSocket: config.ipcSocketPath,
       defaultModel: config.defaultModel,
-      sessionTtlMs: config.sessionTtlMs
+      warmCap: config.maxActiveSessions,
+      totalCap: config.maxTotalSessions,
+      warmTtlMs: config.sessionTtlMs,
+      coldTtlMs: config.coldSessionTtlMs
     },
     "[agent-daemon] Started 24/7 (waiting for wa-gateway connection)"
   );
