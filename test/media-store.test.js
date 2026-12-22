@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  convertToGifMp4Async,
   downloadMessageMedia,
   formatMediaDownloadError,
   injectWebpStickerExif,
@@ -301,6 +303,36 @@ test("downloadMessageMedia triggers sock.updateMediaMessage on Boom HTTP 404/410
         }),
       /fetch failed.*ETIMEDOUT/
     );
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("convertToGifMp4Async converts odd-dimension animated GIF to MP4 and cleans up temp files", async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "media-gif-test-"));
+  const gifPath = path.join(tempDir, "odd_anim.gif");
+  try {
+    execFileSync(
+      "ffmpeg",
+      ["-y", "-f", "lavfi", "-i", "testsrc=duration=0.6:size=101x83:rate=8", gifPath],
+      { stdio: "pipe" }
+    );
+    const mp4Buf = await convertToGifMp4Async(gifPath, tempDir);
+    assert.ok(Buffer.isBuffer(mp4Buf));
+    assert.ok(mp4Buf.length > 500);
+    // MP4 box header contains 'ftyp' within first 12 bytes
+    assert.equal(mp4Buf.subarray(4, 8).toString("ascii"), "ftyp");
+    // Temporary output mp4 should be cleaned up
+    const remainingMp4 = fs.readdirSync(tempDir).filter((f) => f.endsWith(".mp4"));
+    assert.equal(remainingMp4.length, 0);
+
+    // inspectMessageContent also surfaces gifPlayback flag on videoMessage
+    const inspected = inspectMessageContent({
+      videoMessage: { mimetype: "video/mp4", gifPlayback: true, caption: "loop!" }
+    });
+    assert.equal(inspected.ignored, false);
+    assert.equal(inspected.media?.mediaType, "video");
+    assert.equal(inspected.media?.gifPlayback, true);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

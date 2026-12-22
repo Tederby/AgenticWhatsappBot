@@ -921,7 +921,7 @@ export class BridgeServer {
       }
 
       if (url === "/send-media") {
-        const { to, filePath, caption, mimetype, fileName, asDocument, ptt, quoteMessageId } = body;
+        const { to, filePath, caption, mimetype, fileName, asDocument, ptt, gifPlayback, quoteMessageId } = body;
         if (!to || !filePath) return this._json(res, 400, { error: "Missing required fields: to, filePath" });
         const deny = this._checkChatScope(ctx, to, eff);
         if (deny) {
@@ -946,6 +946,7 @@ export class BridgeServer {
             fileName,
             asDocument,
             ptt,
+            gifPlayback: typeof gifPlayback === "boolean" ? gifPlayback : undefined,
             quoteMessageId
           },
           55000

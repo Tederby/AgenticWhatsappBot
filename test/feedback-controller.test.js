@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -475,4 +476,105 @@ test("Session footers distinguish sandboxed, owner-only elevated (🔒), and sha
   await fb.finish({ ok: true, stdout: "Sesi terbuka siap!" });
   const reply = sent.find((c) => c.method === "send_message");
   assert.ok(reply.params.text.includes(SHARED_ELEVATED_SESSION_FOOTER));
+});
+
+test("createGatewayActions send_media supports gifPlayback for MP4 and auto-converts .gif files", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "act-gif-"));
+  const mp4File = path.join(tmpDir, "clip.mp4");
+  const gifFile = path.join(tmpDir, "anim.gif");
+  const pngFile = path.join(tmpDir, "still.png");
+  fs.writeFileSync(mp4File, Buffer.from("fake-mp4-bytes"));
+  fs.writeFileSync(pngFile, Buffer.from("fake-png-bytes"));
+  execFileSync(
+    "ffmpeg",
+    ["-y", "-f", "lavfi", "-i", "testsrc=duration=0.5:size=97x65:rate=8", gifFile],
+    { stdio: "pipe" }
+  );
+
+  const sentPackets = [];
+  const handleRpc = createGatewayActions({
+    getSock: () => ({
+      user: { id: "bot@s.whatsapp.net" },
+      sendMessage: async (jid, content, opts) => {
+        const id = `GIF_${sentPackets.length + 1}`;
+        sentPackets.push({ jid, content, opts, id });
+        return { key: { remoteJid: jid, fromMe: true, id } };
+      }
+    }),
+    getState: () => ({ state: "connected" }),
+    db: null,
+    resolver: null,
+    presenceManager: { acquire() {}, release() {} },
+    config: { rootDir: tmpDir, tempMediaDir: tmpDir },
+    messageStore: new Map(),
+    recordSentMessageId: () => {},
+    recordMessage: () => {}
+  });
+
+  try {
+    // 1. MP4 with gifPlayback: true sends video payload with gifPlayback: true directly
+    const rMp4Gif = await handleRpc("send_media", {
+      to: "g@g.us",
+      filePath: mp4File,
+      caption: "Loop MP4",
+      gifPlayback: true
+    });
+    assert.equal(rMp4Gif.ok, true);
+    assert.equal(rMp4Gif.mimetype, "video/mp4");
+    assert.equal(rMp4Gif.gifPlayback, true);
+    assert.equal(sentPackets[0].content.gifPlayback, true);
+    assert.equal(sentPackets[0].content.mimetype, "video/mp4");
+    assert.equal(sentPackets[0].content.caption, "Loop MP4");
+    assert.deepEqual(sentPackets[0].content.video, Buffer.from("fake-mp4-bytes"));
+
+    // 2. MP4 without gifPlayback sends normal video without gifPlayback flag
+    const rMp4Normal = await handleRpc("send_media", {
+      to: "g@g.us",
+      filePath: mp4File
+    });
+    assert.equal(rMp4Normal.gifPlayback, undefined);
+    assert.equal(sentPackets[1].content.gifPlayback, undefined);
+    assert.ok(Buffer.isBuffer(sentPackets[1].content.video));
+
+    // 3. .gif without asDocument/gifPlayback auto-converts to MP4 with gifPlayback: true
+    const rGifAuto = await handleRpc("send_media", {
+      to: "g@g.us",
+      filePath: gifFile,
+      caption: "Auto GIF"
+    });
+    assert.equal(rGifAuto.ok, true);
+    assert.equal(rGifAuto.mimetype, "video/mp4");
+    assert.equal(rGifAuto.gifPlayback, true);
+    assert.equal(sentPackets[2].content.gifPlayback, true);
+    assert.equal(sentPackets[2].content.mimetype, "video/mp4");
+    assert.equal(sentPackets[2].content.video.subarray(4, 8).toString("ascii"), "ftyp");
+
+    // 4. .gif with explicit gifPlayback: false sends static image/gif
+    const rGifStatic = await handleRpc("send_media", {
+      to: "g@g.us",
+      filePath: gifFile,
+      gifPlayback: false
+    });
+    assert.equal(rGifStatic.mimetype, "image/gif");
+    assert.equal(rGifStatic.gifPlayback, undefined);
+    assert.ok(Buffer.isBuffer(sentPackets[3].content.image));
+
+    // 5. .gif with asDocument: true sends lossless raw .gif document
+    const rGifDoc = await handleRpc("send_media", {
+      to: "g@g.us",
+      filePath: gifFile,
+      asDocument: true
+    });
+    assert.equal(rGifDoc.mimetype, "image/gif");
+    assert.equal(rGifDoc.gifPlayback, undefined);
+    assert.ok(Buffer.isBuffer(sentPackets[4].content.document));
+
+    // 6. Static PNG with gifPlayback: true is rejected clearly
+    await assert.rejects(
+      () => handleRpc("send_media", { to: "g@g.us", filePath: pngFile, gifPlayback: true }),
+      /gifPlayback hanya didukung/i
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

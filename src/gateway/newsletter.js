@@ -322,11 +322,21 @@ async function uploadRawNewsletterMedia(sock, buffer, mediaKind) {
  */
 export async function sendNewsletterMedia(
   sock,
-  { to, filePath, caption = "", mimetype = "image/jpeg", fileName = null, mediaKind = "image" }
+  {
+    to,
+    filePath,
+    buffer: providedBuffer = null,
+    caption = "",
+    mimetype = "image/jpeg",
+    fileName = null,
+    mediaKind = "image",
+    gifPlayback = false
+  }
 ) {
-  const buffer = fs.readFileSync(filePath);
+  const buffer = Buffer.isBuffer(providedBuffer) ? providedBuffer : fs.readFileSync(filePath);
   const userJid = sock.user?.id;
   const cleanCaption = String(caption || "").trim() || undefined;
+  const isGifVideo = mediaKind === "video" && Boolean(gifPlayback);
 
   // Strategy 1: Dedicated `/newsletter/newsletter-<type>` plaintext upload + explicit mediatype relay
   try {
@@ -351,7 +361,8 @@ export async function sendNewsletterMedia(
           mimetype,
           caption: cleanCaption,
           fileSha256: uploaded.fileSha256,
-          fileLength: uploaded.fileLength
+          fileLength: uploaded.fileLength,
+          ...(isGifVideo ? { gifPlayback: true } : {})
         })
       };
     } else if (mediaKind === "audio") {
@@ -381,7 +392,7 @@ export async function sendNewsletterMedia(
     const messageId = generateMessageIDV2(userJid);
     const fullMsg = generateWAMessageFromContent(to, msgContent, { userJid, messageId });
     const additionalAttributes = {
-      mediatype: mediaKind
+      mediatype: isGifVideo ? "gif" : mediaKind
     };
     if (uploaded.handle) {
       additionalAttributes.media_id = String(uploaded.handle);
@@ -403,7 +414,7 @@ export async function sendNewsletterMedia(
       mediaKind === "image"
         ? { image: buffer, caption: cleanCaption, mimetype }
         : mediaKind === "video"
-        ? { video: buffer, caption: cleanCaption, mimetype }
+        ? { video: buffer, caption: cleanCaption, mimetype, ...(isGifVideo ? { gifPlayback: true } : {}) }
         : mediaKind === "audio"
         ? { audio: buffer, mimetype }
         : { document: buffer, fileName: fileName || path.basename(filePath), caption: cleanCaption, mimetype };

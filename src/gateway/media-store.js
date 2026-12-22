@@ -196,7 +196,8 @@ export function inspectMessageContent(rawMessage) {
       mimetype: unwrapped.videoMessage.mimetype || "video/mp4",
       fileName: null,
       sizeBytes: Number(unwrapped.videoMessage.fileLength) || null,
-      seconds: unwrapped.videoMessage.seconds || null
+      seconds: unwrapped.videoMessage.seconds || null,
+      gifPlayback: Boolean(unwrapped.videoMessage.gifPlayback)
     };
     hasContent = true;
   } else if (unwrapped.documentMessage) {
@@ -645,6 +646,42 @@ export async function convertToVoiceNoteOpusAsync(inputPath, tempDir) {
       "on",
       "-compression_level",
       "10",
+      outPath
+    ]);
+    const buf = fs.readFileSync(outPath);
+    return buf;
+  } finally {
+    try {
+      if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+    } catch {}
+  }
+}
+
+/**
+ * Converts a `.gif` or non-MP4 video asynchronously via ffmpeg into a silent,
+ * WhatsApp-compliant H.264/yuv420p MP4 suitable for `gifPlayback: true`.
+ */
+export async function convertToGifMp4Async(inputPath, tempDir) {
+  if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+  const outPath = path.join(tempDir, `gif_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.mp4`);
+  try {
+    await runFfmpegAsync([
+      "-y",
+      "-i",
+      inputPath,
+      "-movflags",
+      "+faststart",
+      "-pix_fmt",
+      "yuv420p",
+      "-vf",
+      "scale=max(2\\,trunc(iw/2)*2):max(2\\,trunc(ih/2)*2)",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "veryfast",
+      "-crf",
+      "24",
+      "-an",
       outPath
     ]);
     const buf = fs.readFileSync(outPath);

@@ -83,13 +83,15 @@ test("BridgeServer enforces Bearer tokens, chat isolation, and path traversal bo
     });
     assert.equal(rEvilPath.status, 403);
 
-    // Legitimate send inside own chat + sandbox -> 200
+    // Legitimate send inside own chat + sandbox -> 200 (including gifPlayback passthrough)
     const rOwnMedia = await fetch(`${baseUrl}/send-media`, {
       method: "POST",
       headers: { Authorization: "Bearer tok_groupA", "Content-Type": "application/json" },
-      body: JSON.stringify({ to: "groupA@g.us", filePath: path.join(sandboxA, "ok.txt") })
+      body: JSON.stringify({ to: "groupA@g.us", filePath: path.join(sandboxA, "ok.txt"), gifPlayback: true })
     });
     assert.equal(rOwnMedia.status, 200);
+    const lastSendMedia = [...sentCalls].reverse().find((c) => c.method === "send_media");
+    assert.equal(lastSendMedia?.params?.gifPlayback, true);
 
     // /send-album enforces chat scope, path boundary, and allows valid sandbox album -> 200
     const rAlbumCross = await fetch(`${baseUrl}/send-album`, {

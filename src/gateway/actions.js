@@ -7,6 +7,7 @@ import {
 } from "@whiskeysockets/baileys";
 import { extractDigits, normalizeJid } from "./jid-resolver.js";
 import {
+  convertToGifMp4Async,
   convertToStickerWebpAsync,
   convertToVoiceNoteOpusAsync,
   downloadMessageMedia,
@@ -503,6 +504,7 @@ export function createGatewayActions({
           fileName: explicitFileName,
           asDocument = false,
           ptt = false,
+          gifPlayback,
           quoteMessageId
         } = params;
         if (!to || !filePath) throw new Error("Missing required fields: to, filePath");
@@ -525,11 +527,18 @@ export function createGatewayActions({
         const ext = path.extname(fullPath).toLowerCase();
         const resolvedMime = resolveMimeType(fullPath, explicitMimetype);
         const fileName = explicitFileName || path.basename(fullPath);
+        const isGifInput = ext === ".gif" || resolvedMime === "image/gif";
+        const isVideoInput =
+          [".mp4", ".mov", ".webm", ".mkv", ".avi"].includes(ext) ||
+          resolvedMime.startsWith("video/");
+        const isMp4Input = ext === ".mp4" || resolvedMime === "video/mp4";
+        const wantsGifPlayback =
+          !asDocument && (gifPlayback === true || (gifPlayback !== false && isGifInput));
 
         const isMediaPreview =
           !asDocument &&
           (ext === ".webp" ||
-            [".jpg", ".jpeg", ".png", ".mp4", ".mov", ".webm", ".mkv", ".mp3", ".ogg", ".opus", ".m4a", ".wav", ".aac", ".flac"].includes(ext) ||
+            [".jpg", ".jpeg", ".png", ".gif", ".mp4", ".mov", ".webm", ".mkv", ".avi", ".mp3", ".ogg", ".opus", ".m4a", ".wav", ".aac", ".flac"].includes(ext) ||
             resolvedMime.startsWith("image/") ||
             resolvedMime.startsWith("video/") ||
             resolvedMime.startsWith("audio/"));
@@ -546,17 +555,36 @@ export function createGatewayActions({
 
         let buffer;
         let mediaPayload;
+        let actualMime = resolvedMime;
 
         if (asDocument) {
           buffer = fs.readFileSync(fullPath);
           mediaPayload = { document: buffer, fileName, caption, mimetype: resolvedMime };
+        } else if (wantsGifPlayback) {
+          if (!isGifInput && !isVideoInput) {
+            throw new Error(
+              `gifPlayback hanya didukung untuk file video (.mp4/.mov/.webm/.mkv) atau animasi .gif (diterima: ${resolvedMime}).`
+            );
+          }
+          if (isMp4Input && !isGifInput) {
+            buffer = fs.readFileSync(fullPath);
+          } else {
+            buffer = await convertToGifMp4Async(fullPath, config.tempMediaDir);
+          }
+          actualMime = "video/mp4";
+          mediaPayload = {
+            video: buffer,
+            caption,
+            mimetype: actualMime,
+            gifPlayback: true
+          };
         } else if (ext === ".webp") {
           buffer = fs.readFileSync(fullPath);
           mediaPayload = { sticker: buffer };
-        } else if ([".jpg", ".jpeg", ".png"].includes(ext) || resolvedMime.startsWith("image/")) {
+        } else if ([".jpg", ".jpeg", ".png", ".gif"].includes(ext) || resolvedMime.startsWith("image/")) {
           buffer = fs.readFileSync(fullPath);
           mediaPayload = { image: buffer, caption, mimetype: resolvedMime };
-        } else if ([".mp4", ".mov", ".webm", ".mkv"].includes(ext) || resolvedMime.startsWith("video/")) {
+        } else if (isVideoInput) {
           buffer = fs.readFileSync(fullPath);
           mediaPayload = { video: buffer, caption, mimetype: resolvedMime };
         } else if (
@@ -568,9 +596,10 @@ export function createGatewayActions({
           } else {
             buffer = fs.readFileSync(fullPath);
           }
+          actualMime = ptt ? "audio/ogg; codecs=opus" : resolvedMime;
           mediaPayload = {
             audio: buffer,
-            mimetype: ptt ? "audio/ogg; codecs=opus" : resolvedMime,
+            mimetype: actualMime,
             ptt: Boolean(ptt)
           };
         } else {
@@ -580,23 +609,24 @@ export function createGatewayActions({
 
         const isNewsletterTarget = String(to).trim().toLowerCase().endsWith("@newsletter");
         if (isNewsletterTarget) {
-          const mediaKind = asDocument
+          const mediaKind = mediaPayload.document
             ? "document"
-            : [".jpg", ".jpeg", ".png", ".webp"].includes(ext) || resolvedMime.startsWith("image/")
-            ? "image"
-            : [".mp4", ".mov", ".webm", ".mkv"].includes(ext) || resolvedMime.startsWith("video/")
+            : mediaPayload.video
             ? "video"
-            : [".mp3", ".ogg", ".opus", ".m4a", ".wav", ".aac", ".flac"].includes(ext) ||
-              resolvedMime.startsWith("audio/")
+            : mediaPayload.audio
             ? "audio"
+            : mediaPayload.image || mediaPayload.sticker
+            ? "image"
             : "document";
           const nlRes = await sendNewsletterMedia(sock, {
             to,
             filePath: fullPath,
+            buffer,
             caption,
-            mimetype: resolvedMime,
+            mimetype: actualMime,
             fileName,
-            mediaKind
+            mediaKind,
+            gifPlayback: Boolean(mediaPayload.gifPlayback)
           });
           const sent = nlRes.sent;
           if (sent?.key?.id) {
@@ -607,15 +637,16 @@ export function createGatewayActions({
               to,
               text: caption || "",
               mediaType: mediaKind,
-              mediaMimetype: resolvedMime,
+              mediaMimetype: actualMime,
               mediaFilename: fileName,
-              mediaSize: stat.size
+              mediaSize: buffer?.length ?? stat.size
             });
           }
           return {
             ok: true,
             messageId: sent?.key?.id || null,
-            mimetype: resolvedMime,
+            mimetype: actualMime,
+            ...(mediaPayload.gifPlayback ? { gifPlayback: true } : {}),
             newsletterMethod: nlRes.method
           };
         }
@@ -638,7 +669,7 @@ export function createGatewayActions({
             to,
             text: caption || "",
             mediaType: sentType,
-            mediaMimetype: resolvedMime,
+            mediaMimetype: actualMime,
             mediaFilename: fileName,
             mediaSize: buffer?.length ?? null
           });
@@ -647,7 +678,8 @@ export function createGatewayActions({
         return {
           ok: true,
           messageId: sent?.key?.id || null,
-          mimetype: resolvedMime
+          mimetype: actualMime,
+          ...(mediaPayload.gifPlayback ? { gifPlayback: true } : {})
         };
       }
 

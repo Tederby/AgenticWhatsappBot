@@ -106,7 +106,7 @@ server.tool(
 // 3. wa_send_media
 server.tool(
   "wa_send_media",
-  "Send an image, video, audio/voice note (ptt: true auto-converts to Opus), or uncompressed document (asDocument: true) from sandbox or temp/media",
+  "Send an image, video, native auto-looping GIF (gifPlayback: true, or auto-converted for .gif files), audio/voice note (ptt: true auto-converts to Opus), or uncompressed document (asDocument: true) from sandbox or temp/media",
   {
     to: z.string().describe("Target WhatsApp chat JID"),
     filePath: z.string().describe("Path to file inside your session sandbox or temp/media/"),
@@ -115,6 +115,12 @@ server.tool(
     fileName: z.string().optional().describe("Optional display filename for documents"),
     asDocument: z.boolean().optional().describe("Set true to send image/video/file as uncompressed lossless document"),
     ptt: z.boolean().optional().describe("Set true to send audio as native WhatsApp voice note (Push-To-Talk)"),
+    gifPlayback: z
+      .boolean()
+      .optional()
+      .describe(
+        "Set true to send video as a native auto-looping WhatsApp GIF bubble (.gif or non-MP4 video auto-converts to MP4 via ffmpeg; .gif defaults to true unless asDocument: true or gifPlayback: false)"
+      ),
     quoteMessageId: z.string().optional().describe("Optional message ID to quote")
   },
   async (params) => {

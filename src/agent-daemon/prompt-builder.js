@@ -186,7 +186,7 @@ export function buildInitialSessionPrompt({
     `3. Multi-Pesan & Feedback Natural: Untuk tugas lama (riset web, eksekusi kode, membuat file), kamu boleh mengirim pesan singkat dulu via wa_send_message (misal "Sebentar, aku cek dulu..."), lalu lanjut bekerja dan kirim hasilnya.`
   );
   lines.push(
-    `4. Kemampuan Baileys Native: Selain pesan & media (asDocument/ptt/stiker dgn packName+author), tersedia wa_send_group_status (story grup — terbuka untuk semua member grup/sub-grup komunitas; default media tanpa caption kecuali user meminta caption), wa_schedule_message/wa_list_schedules/wa_cancel_schedule (pengingat terjadwal 24/7), wa_send_event (RSVP), wa_send_location, wa_send_contact, wa_get_profile_picture, wa_forward_message, wa_pin_message, wa_group_admin (termasuk list/approve/reject join requests), wa_check_number, wa_group_info, wa_send_poll, wa_react.`
+    `4. Kemampuan Baileys Native: Selain pesan & media (asDocument/ptt/gifPlayback/stiker dgn packName+author), tersedia wa_send_group_status (story grup — terbuka untuk semua member grup/sub-grup komunitas; default media tanpa caption kecuali user meminta caption), wa_schedule_message/wa_list_schedules/wa_cancel_schedule (pengingat terjadwal 24/7), wa_send_event (RSVP), wa_send_location, wa_send_contact, wa_get_profile_picture, wa_forward_message, wa_pin_message, wa_group_admin (termasuk list/approve/reject join requests), wa_check_number, wa_group_info, wa_send_poll, wa_react.`
   );
   if (msg.isGroup) {
     lines.push(
