@@ -56,6 +56,10 @@ import {
   formatUsageMessage,
   parseUsageCommandArgs
 } from "./usage.js";
+import {
+  collectVpsMetrics,
+  formatVpsMessage
+} from "./vps-monitor.js";
 import { AnnouncerPublisher } from "./announcer/publisher.js";
 import { AnnouncerEngine } from "./announcer/engine.js";
 import { PlaywrightLazyProxy } from "./playwright-proxy.js";
@@ -342,7 +346,7 @@ async function handleBuiltinCommand(msg, route) {
       lines.push(`• \`${p}mute [jid]\` / \`${p}unmute [jid]\` — Bisukan/aktifkan bot di chat target.`);
       lines.push(`• \`${p}blockuser <@tag|nomor>\` / \`${p}unblockuser\` — Blokir/buka user secara global.`);
       lines.push(`• \`${p}access [open|whitelist|allow [jid]|disallow [jid]]\` — Atur mode akses global/whitelist.`);
-      lines.push(`• \`${p}status\` / \`${p}sessions\` / \`${p}usage [refresh|raw]\` / \`${p}flush [dry-run]\` — Status, sesi aktif, kuota agy, dan bersihkan history agy.`);
+      lines.push(`• \`${p}status\` / \`${p}sessions\` / \`${p}usage [refresh|raw]\` / \`${p}vps\` / \`${p}flush [dry-run]\` — Status, sesi aktif, kuota agy, monitor VPS, dan bersihkan history agy.`);
     }
     await reply(lines.join("\n"));
     return;
@@ -863,6 +867,27 @@ async function handleBuiltinCommand(msg, route) {
         reason: err?.message || "usage_fetch_failed"
       });
       await reply(`❌ Gagal mengambil data kuota \`agy usage\`: ${err?.message || "unknown error"}`);
+    }
+    return;
+  }
+
+  if (command === "vps" || command === "monitor") {
+    try {
+      const metrics = await collectVpsMetrics();
+      auditCommand(msg, roleInfo, {
+        action: "cmd_vps",
+        paramsSummary: { command },
+        outcome: "allowed"
+      });
+      await reply(formatVpsMessage(metrics));
+    } catch (err) {
+      auditCommand(msg, roleInfo, {
+        action: "cmd_vps",
+        paramsSummary: { command },
+        outcome: "error",
+        reason: err?.message || "vps_metrics_failed"
+      });
+      await reply(`❌ Gagal membaca metrik VPS: ${err?.message || "unknown error"}`);
     }
     return;
   }

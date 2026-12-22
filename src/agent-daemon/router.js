@@ -61,7 +61,9 @@ const BUILTIN_COMMANDS = new Set([
   "alerts",
   "gate",
   "announcer-save",
-  "aktif"
+  "aktif",
+  "vps",
+  "monitor"
 ]);
 
 const OWNER_ONLY_COMMANDS = new Set([
@@ -71,7 +73,9 @@ const OWNER_ONLY_COMMANDS = new Set([
   "flush",
   "mod",
   "alerts",
-  "gate"
+  "gate",
+  "vps",
+  "monitor"
 ]);
 
 const MOD_OR_OWNER_COMMANDS = new Set([
