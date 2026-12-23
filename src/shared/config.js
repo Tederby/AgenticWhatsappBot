@@ -212,6 +212,8 @@ const ConfigSchema = z.object({
   enableLiveStatusBubble: z.boolean(),
   thinkingBubbleDelayMs: z.number().int().min(500),
   statusEditThrottleMs: z.number().int().min(1000),
+  statusBubbleBuriedThreshold: z.number().int().min(0),
+  statusBubbleMaxEditAgeMs: z.number().int().min(0),
   userCooldownMs: z.number().int().min(0),
 
   agyHistoryMode: z.enum(["auto", "manual"]),
@@ -374,6 +376,8 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
     enableLiveStatusBubble: parseBool(env.ENABLE_LIVE_STATUS_BUBBLE, true),
     thinkingBubbleDelayMs: parseIntSafe(env.THINKING_BUBBLE_DELAY_MS, 3000, 500),
     statusEditThrottleMs: parseIntSafe(env.STATUS_EDIT_THROTTLE_MS, 2500, 1000),
+    statusBubbleBuriedThreshold: parseIntSafe(env.STATUS_BUBBLE_BURIED_THRESHOLD, 3, 0),
+    statusBubbleMaxEditAgeMs: parseIntSafe(env.STATUS_BUBBLE_MAX_EDIT_AGE_MS, 60000, 0),
     userCooldownMs: parseIntSafe(env.USER_COOLDOWN_MS, 3000, 0),
 
     agyHistoryMode,

@@ -719,6 +719,7 @@ export class SessionManager {
       db: this.db,
       config: this.config,
       chatJid: runtime.chatJid,
+      chatAlt: msg.chatAlt || null,
       triggerMsgId: msg.id,
       triggerKey: msg.key,
       sessionId: runtime.sessionId,

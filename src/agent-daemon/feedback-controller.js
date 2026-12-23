@@ -43,6 +43,7 @@ export class TurnFeedbackController {
     db,
     config,
     chatJid,
+    chatAlt = null,
     triggerMsgId,
     triggerKey,
     sessionId,
@@ -51,12 +52,14 @@ export class TurnFeedbackController {
     ownerOnly = isElevated,
     sessionTier = null,
     timeoutMs = 900000,
-    inactivityTimeoutMs = 300000
+    inactivityTimeoutMs = 300000,
+    nowFn = () => Date.now()
   }) {
     this.gatewayCall = gatewayCall;
     this.db = db;
     this.config = config;
     this.chatJid = chatJid;
+    this.chatAlt = chatAlt || null;
     this.triggerMsgId = triggerMsgId;
     this.triggerKey = triggerKey;
     this.sessionId = sessionId;
@@ -66,8 +69,11 @@ export class TurnFeedbackController {
     this.sessionTier = sessionTier || (this.isElevated ? (this.ownerOnly ? "owner_admin" : "owner_shared") : "sandboxed");
     this.timeoutMs = timeoutMs;
     this.inactivityTimeoutMs = inactivityTimeoutMs;
+    this._now = typeof nowFn === "function" ? nowFn : () => Date.now();
 
     this.statusMsgId = null;
+    this.statusBubbleCreatedAt = null;
+    this.statusBubbleBaselineRowId = null;
     this.lastStatusText = "";
     this.lastStatusEditAt = 0;
     this.lastPresenceRefreshAt = 0;
@@ -77,7 +83,7 @@ export class TurnFeedbackController {
     this._bubbleCreating = null;
 
     this.mcpMessages = []; // { id, kind, text }
-    this.startedAt = Date.now();
+    this.startedAt = this._now();
   }
 
   async start() {
@@ -181,6 +187,8 @@ export class TurnFeedbackController {
           .then((res) => {
             if (res?.messageId) {
               this.statusMsgId = res.messageId;
+              this.statusBubbleCreatedAt = this._now();
+              this.statusBubbleBaselineRowId = this._captureLatestMessageRowId();
             }
           })
           .catch(() => {})
@@ -198,6 +206,66 @@ export class TurnFeedbackController {
     } catch {}
   }
 
+  _captureLatestMessageRowId() {
+    if (typeof this.db?.getLatestMessageRowId !== "function") return null;
+    try {
+      const rowId = this.db.getLatestMessageRowId(this.chatJid, { chatAlt: this.chatAlt });
+      return Number.isFinite(Number(rowId)) ? Number(rowId) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Hybrid buried-bubble detector:
+   * 1. Primary trigger: count of newer messages in this chat after bubble creation >= threshold (default 3).
+   * 2. Time safety net: bubble age >= maxEditAgeMs (default 60000 ms / 1 minute).
+   * Fail-safe: DB helper missing or throwing falls back cleanly to time check / normal edit.
+   */
+  _isStatusBubbleBuried() {
+    if (!this.statusMsgId) return false;
+
+    const rawThreshold = this.config?.statusBubbleBuriedThreshold;
+    const minMessages =
+      rawThreshold === undefined || rawThreshold === null ? 3 : Number(rawThreshold);
+    const rawMaxAge = this.config?.statusBubbleMaxEditAgeMs;
+    const maxAgeMs =
+      rawMaxAge === undefined || rawMaxAge === null ? 60000 : Number(rawMaxAge);
+
+    if (
+      Number.isFinite(minMessages) &&
+      minMessages > 0 &&
+      this.statusBubbleBaselineRowId !== null &&
+      typeof this.db?.countMessagesAfterRowId === "function"
+    ) {
+      try {
+        const newerCount = this.db.countMessagesAfterRowId(
+          this.chatJid,
+          this.statusBubbleBaselineRowId,
+          { chatAlt: this.chatAlt, excludeMessageId: this.statusMsgId }
+        );
+        if (Number(newerCount) >= minMessages) {
+          return true;
+        }
+      } catch {
+        // Fail-safe: continue to time safety net without crashing
+      }
+    }
+
+    if (
+      Number.isFinite(maxAgeMs) &&
+      maxAgeMs > 0 &&
+      typeof this.statusBubbleCreatedAt === "number"
+    ) {
+      const ageMs = this._now() - this.statusBubbleCreatedAt;
+      if (ageMs >= maxAgeMs) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   async _deleteBubbleIfPresent() {
     if (this._bubbleCreating) {
       await this._bubbleCreating;
@@ -205,6 +273,8 @@ export class TurnFeedbackController {
     if (!this.statusMsgId) return;
     const idToDelete = this.statusMsgId;
     this.statusMsgId = null;
+    this.statusBubbleCreatedAt = null;
+    this.statusBubbleBaselineRowId = null;
     try {
       await this.gatewayCall("delete_message", {
         to: this.chatJid,
@@ -270,19 +340,32 @@ export class TurnFeedbackController {
         errText = `❌ *Terjadi kendala saat memproses permintaan.*${errorMessage ? `\n_${String(errorMessage).slice(0, 180)}_` : ""}`;
       }
 
-      if (this.statusMsgId && this.mcpMessages.length === 0) {
-        await this.gatewayCall("edit_message", {
+      const bubbleBuried = this._isStatusBubbleBuried();
+      if (this.statusMsgId && this.mcpMessages.length === 0 && !bubbleBuried) {
+        const edited = await this.gatewayCall("edit_message", {
           to: this.chatJid,
           messageId: this.statusMsgId,
           text: errText
-        }).catch(() => {});
+        }).catch(() => null);
+        if (edited?.ok) {
+          this.db?.bindBotMessageToSession(this.statusMsgId, this.sessionId, this.chatJid);
+        } else {
+          await this._deleteBubbleIfPresent();
+          const sent = await this.gatewayCall("send_message", {
+            to: this.chatJid,
+            text: errText,
+            quoteMessageId: this.triggerMsgId
+          }).catch(() => null);
+          this._bindResultIds(sent);
+        }
       } else {
         await this._deleteBubbleIfPresent();
-        await this.gatewayCall("send_message", {
+        const sent = await this.gatewayCall("send_message", {
           to: this.chatJid,
           text: errText,
           quoteMessageId: this.triggerMsgId
-        }).catch(() => {});
+        }).catch(() => null);
+        this._bindResultIds(sent);
       }
 
       this._safeCall("send_reaction", {
@@ -298,7 +381,8 @@ export class TurnFeedbackController {
     if (this.mcpMessages.length === 0) {
       if (cleanStdout) {
         const finalText = appendSessionFooter(cleanStdout, this.isElevated, this.ownerOnly, this.sessionTier);
-        if (this.statusMsgId && finalText.length <= 3600) {
+        const bubbleBuried = this._isStatusBubbleBuried();
+        if (this.statusMsgId && finalText.length <= 3600 && !bubbleBuried) {
           // Seamless in-place edit of thinking bubble into final answer!
           const edited = await this.gatewayCall("edit_message", {
             to: this.chatJid,
@@ -319,7 +403,8 @@ export class TurnFeedbackController {
             this._bindResultIds(sent);
           }
         } else {
-          // Too long for single edit or no bubble -> delete bubble if present & send auto-chunked reply
+          // Too long for single edit, buried by newer chats/age, or no bubble ->
+          // delete bubble if present & send fresh quoted reply + re-bind session
           await this._deleteBubbleIfPresent();
           const sent = await this.gatewayCall("send_message", {
             to: this.chatJid,

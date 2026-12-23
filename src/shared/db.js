@@ -602,6 +602,72 @@ export class BotDatabase {
     };
   }
 
+  _buildChatMatchClause(chatJid, { chatAlt = null, primaryCol = "chat_jid", altCol = "chat_alt" } = {}) {
+    const seeds = [chatJid, chatAlt].filter(Boolean).map((v) => String(v));
+    const list = new Set();
+    for (const seed of seeds) {
+      list.add(seed);
+      for (const eq of this.resolveEquivalentChatJids(seed)) {
+        if (eq) list.add(eq);
+      }
+    }
+    const values = Array.from(list);
+    if (values.length === 0) {
+      return { sql: "1 = 0", params: [] };
+    }
+    const placeholders = values.map(() => "?").join(",");
+    const primarySql = values.length === 1 ? `${primaryCol} = ?` : `${primaryCol} IN (${placeholders})`;
+    if (!altCol) {
+      return { sql: primarySql, params: values };
+    }
+    const altSql = values.length === 1 ? `${altCol} = ?` : `${altCol} IN (${placeholders})`;
+    return {
+      sql: `(${primarySql} OR ${altSql})`,
+      params: [...values, ...values]
+    };
+  }
+
+  /**
+   * Returns the latest SQLite rowid in `messages` for a chat (matching both `chat_jid` and `chat_alt`
+   * across equivalent LID <-> PN JIDs). Used as a lightweight baseline for buried-bubble detection.
+   */
+  getLatestMessageRowId(chatJid, { chatAlt = null } = {}) {
+    if (!chatJid && !chatAlt) return 0;
+    const chatClause = this._buildChatMatchClause(chatJid, { chatAlt });
+    const row = this.db
+      .prepare(`SELECT MAX(rowid) AS max_rowid FROM messages WHERE ${chatClause.sql}`)
+      .get(...chatClause.params);
+    return Number(row?.max_rowid || 0);
+  }
+
+  /**
+   * Counts messages inserted in a chat strictly after `afterRowId` (lightweight primary-key range scan),
+   * compatible with `chat_jid` / `chat_alt` and LID <-> PN equivalence.
+   */
+  countMessagesAfterRowId(chatJid, afterRowId = 0, { chatAlt = null, excludeMessageId = null } = {}) {
+    if (!chatJid && !chatAlt) return 0;
+    const baseline = Math.max(0, Number(afterRowId) || 0);
+    const chatClause = this._buildChatMatchClause(chatJid, { chatAlt });
+    if (excludeMessageId) {
+      const row = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM messages
+           WHERE rowid > ? AND ${chatClause.sql} AND id != ?`
+        )
+        .get(baseline, ...chatClause.params, String(excludeMessageId));
+      return Number(row?.cnt || 0);
+    }
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM messages
+         WHERE rowid > ? AND ${chatClause.sql}`
+      )
+      .get(baseline, ...chatClause.params);
+    return Number(row?.cnt || 0);
+  }
+
   /**
    * Pull-based context recall (like git log):
    * - If aroundMessageId is provided: fetches `before` messages before + anchor + `after` messages after.

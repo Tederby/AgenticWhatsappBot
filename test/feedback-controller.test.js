@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { loadConfig } from "../src/shared/config.js";
 import { BotDatabase } from "../src/shared/db.js";
 import { PresenceManager } from "../src/gateway/presence.js";
 import {
@@ -577,4 +578,305 @@ test("createGatewayActions send_media supports gifPlayback for MP4 and auto-conv
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("TurnFeedbackController hybrid buried-bubble check: <3 chats edits in place; >=3 chats (incl. chat_alt/LID) deletes & resends with quote + re-bind", async () => {
+  const db = new BotDatabase(":memory:");
+  db.upsertLidPair("278228098900185@lid", "6287825136146@s.whatsapp.net");
+  db.createSession({
+    sessionId: "ses_buried_chat",
+    chatJid: "278228098900185@lid",
+    initiatorJid: "6287825136146@s.whatsapp.net"
+  });
+
+  // Seed baseline trigger message before bubble creation
+  db.insertMessage({
+    id: "trig_1",
+    chatJid: "278228098900185@lid",
+    chatAlt: "6287825136146@s.whatsapp.net",
+    senderJid: "6287825136146@s.whatsapp.net",
+    text: "!ai pertanyaan",
+    timestamp: 1000
+  });
+
+  // --- Case A: Only 2 newer messages (< 3) and age < 60s -> in-place edit_message ---
+  let nowA = 10_000;
+  let seqA = 1;
+  const callsA = [];
+  const fbA = new TurnFeedbackController({
+    gatewayCall: async (method, params) => {
+      callsA.push({ method, params });
+      if (method === "send_message") return { ok: true, messageId: `bubble_a_${seqA++}` };
+      return { ok: true };
+    },
+    db,
+    config: {
+      enableLiveStatusBubble: true,
+      thinkingBubbleDelayMs: 15,
+      statusEditThrottleMs: 10,
+      statusBubbleBuriedThreshold: 3,
+      statusBubbleMaxEditAgeMs: 60000
+    },
+    chatJid: "278228098900185@lid",
+    chatAlt: "6287825136146@s.whatsapp.net",
+    triggerMsgId: "trig_1",
+    sessionId: "ses_buried_chat",
+    turnId: "t_not_buried",
+    nowFn: () => nowA
+  });
+
+  await fbA.start();
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(fbA.statusMsgId, "bubble_a_1");
+
+  // 2 newer messages in the same chat + 5 messages in another chat (must NOT affect count!)
+  db.insertMessage({ id: "c_a_1", chatJid: "278228098900185@lid", text: "chat 1", timestamp: 2000 });
+  db.insertMessage({ id: "c_a_2", chatJid: "6287825136146@s.whatsapp.net", text: "chat 2 via PN", timestamp: 2001 });
+  for (let i = 0; i < 5; i++) {
+    db.insertMessage({ id: `other_${i}`, chatJid: "other@g.us", text: "noise", timestamp: 2002 + i });
+  }
+  nowA += 15_000; // 15s < 60s
+
+  await fbA.finish({ ok: true, stdout: "Jawaban belum tenggelam" });
+
+  const editA = callsA.find((c) => c.method === "edit_message");
+  const delA = callsA.find((c) => c.method === "delete_message");
+  assert.ok(editA, "Bubble with <3 newer messages and <60s age should be edited in place");
+  assert.equal(delA, undefined, "Bubble that is not buried must not be deleted");
+  assert.equal(db.findSessionByBotMessageId("bubble_a_1")?.sessionId, "ses_buried_chat");
+
+  // --- Case B: >= 3 newer messages (including via chat_alt) -> delete old bubble + send fresh quoted reply + re-bind ---
+  let nowB = 50_000;
+  let seqB = 1;
+  const callsB = [];
+  const fbB = new TurnFeedbackController({
+    gatewayCall: async (method, params) => {
+      callsB.push({ method, params });
+      if (method === "send_message") return { ok: true, messageId: `bubble_b_${seqB++}` };
+      return { ok: true };
+    },
+    db,
+    config: {
+      enableLiveStatusBubble: true,
+      thinkingBubbleDelayMs: 15,
+      statusEditThrottleMs: 10,
+      statusBubbleBuriedThreshold: 3,
+      statusBubbleMaxEditAgeMs: 60000
+    },
+    chatJid: "278228098900185@lid",
+    chatAlt: "6287825136146@s.whatsapp.net",
+    triggerMsgId: "trig_2",
+    sessionId: "ses_buried_chat",
+    turnId: "t_buried_count",
+    nowFn: () => nowB
+  });
+
+  await fbB.start();
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(fbB.statusMsgId, "bubble_b_1");
+
+  // 3 newer messages across LID, PN, and chat_alt
+  db.insertMessage({ id: "c_b_1", chatJid: "278228098900185@lid", text: "msg 1", timestamp: 3001 });
+  db.insertMessage({ id: "c_b_2", chatJid: "6287825136146@s.whatsapp.net", text: "msg 2", timestamp: 3002 });
+  db.insertMessage({ id: "c_b_3", chatJid: "some_alias@lid", chatAlt: "278228098900185@lid", text: "msg 3 via chat_alt", timestamp: 3003 });
+  nowB += 5_000; // only 5s old, triggered purely by chat count >= 3
+
+  await fbB.finish({ ok: true, stdout: "Jawaban setelah tenggelam 3 chat" });
+
+  assert.equal(callsB.filter((c) => c.method === "edit_message").length, 0, "Must not edit buried bubble");
+  const delB = callsB.find((c) => c.method === "delete_message");
+  assert.equal(delB?.params?.messageId, "bubble_b_1", "Must delete buried thinking bubble");
+  const sendCallsB = callsB.filter((c) => c.method === "send_message");
+  assert.equal(sendCallsB.length, 2, "1 ephemeral bubble + 1 fresh final reply");
+  assert.equal(sendCallsB[1].params.quoteMessageId, "trig_2", "Fresh reply must quote trigger message");
+  assert.ok(sendCallsB[1].params.text.includes("Jawaban setelah tenggelam 3 chat"));
+  assert.ok(sendCallsB[1].params.text.includes(NORMAL_SESSION_FOOTER));
+  assert.equal(db.findSessionByBotMessageId("bubble_b_2")?.sessionId, "ses_buried_chat", "Fresh reply must re-bind session");
+
+  db.close();
+});
+
+test("TurnFeedbackController hybrid buried-bubble time safety net (>=60s) deletes & resends even with 0 newer chats", async () => {
+  const db = new BotDatabase(":memory:");
+  db.createSession({
+    sessionId: "ses_buried_age",
+    chatJid: "g_age@g.us",
+    initiatorJid: "u1@s.whatsapp.net"
+  });
+
+  let now = 100_000;
+  let seq = 1;
+  const calls = [];
+  const fb = new TurnFeedbackController({
+    gatewayCall: async (method, params) => {
+      calls.push({ method, params });
+      if (method === "send_message") return { ok: true, messageId: `age_msg_${seq++}` };
+      return { ok: true };
+    },
+    db,
+    config: {
+      enableLiveStatusBubble: true,
+      thinkingBubbleDelayMs: 15,
+      statusEditThrottleMs: 10,
+      statusBubbleBuriedThreshold: 3,
+      statusBubbleMaxEditAgeMs: 60000
+    },
+    chatJid: "g_age@g.us",
+    triggerMsgId: "trig_age",
+    sessionId: "ses_buried_age",
+    turnId: "t_age",
+    nowFn: () => now
+  });
+
+  await fb.start();
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(fb.statusMsgId, "age_msg_1");
+
+  // 0 newer chats, but advance clock by exactly 60000 ms (safety net!)
+  now += 60000;
+  await fb.finish({ ok: true, stdout: "Jawaban setelah 60 detik" });
+
+  assert.equal(calls.filter((c) => c.method === "edit_message").length, 0);
+  const delCall = calls.find((c) => c.method === "delete_message");
+  assert.equal(delCall?.params?.messageId, "age_msg_1");
+  const finalSend = calls.filter((c) => c.method === "send_message")[1];
+  assert.equal(finalSend?.params?.quoteMessageId, "trig_age");
+  assert.ok(finalSend?.params?.text.includes("Jawaban setelah 60 detik"));
+  assert.equal(db.findSessionByBotMessageId("age_msg_2")?.sessionId, "ses_buried_age");
+
+  db.close();
+});
+
+test("TurnFeedbackController buried-bubble check applies to error/timeout and fails safe when DB helper errors or is missing", async () => {
+  const db = new BotDatabase(":memory:");
+  db.createSession({
+    sessionId: "ses_buried_err",
+    chatJid: "g_err@g.us",
+    initiatorJid: "u1@s.whatsapp.net"
+  });
+
+  // 1. Timeout error when buried by >= 3 chats -> delete old bubble + send fresh quoted timeout + re-bind session
+  let seq1 = 1;
+  const calls1 = [];
+  const fbTimeout = new TurnFeedbackController({
+    gatewayCall: async (method, params) => {
+      calls1.push({ method, params });
+      if (method === "send_message") return { ok: true, messageId: `err_msg_${seq1++}` };
+      return { ok: true };
+    },
+    db,
+    config: {
+      enableLiveStatusBubble: true,
+      thinkingBubbleDelayMs: 15,
+      statusEditThrottleMs: 10
+    },
+    chatJid: "g_err@g.us",
+    triggerMsgId: "trig_timeout",
+    sessionId: "ses_buried_err",
+    turnId: "t_err_buried",
+    inactivityTimeoutMs: 300000
+  });
+
+  await fbTimeout.start();
+  await new Promise((r) => setTimeout(r, 35));
+  db.insertMessage({ id: "e1", chatJid: "g_err@g.us", text: "1", timestamp: 1 });
+  db.insertMessage({ id: "e2", chatJid: "g_err@g.us", text: "2", timestamp: 2 });
+  db.insertMessage({ id: "e3", chatJid: "g_err@g.us", text: "3", timestamp: 3 });
+
+  await fbTimeout.finish({ ok: false, timedOut: true, timeoutReason: "inactivity" });
+
+  assert.equal(calls1.filter((c) => c.method === "edit_message").length, 0);
+  assert.equal(calls1.find((c) => c.method === "delete_message")?.params?.messageId, "err_msg_1");
+  const timeoutSend = calls1.filter((c) => c.method === "send_message")[1];
+  assert.equal(timeoutSend?.params?.quoteMessageId, "trig_timeout");
+  assert.ok(timeoutSend?.params?.text.includes("Timeout"));
+  assert.equal(db.findSessionByBotMessageId("err_msg_2")?.sessionId, "ses_buried_err");
+
+  // 2. Generic error when buried by >= 60s age -> delete old bubble + send fresh quoted error + re-bind
+  let now2 = 200_000;
+  let seq2 = 1;
+  const calls2 = [];
+  const fbErrAge = new TurnFeedbackController({
+    gatewayCall: async (method, params) => {
+      calls2.push({ method, params });
+      if (method === "send_message") return { ok: true, messageId: `err2_msg_${seq2++}` };
+      return { ok: true };
+    },
+    db,
+    config: {
+      enableLiveStatusBubble: true,
+      thinkingBubbleDelayMs: 15,
+      statusEditThrottleMs: 10
+    },
+    chatJid: "g_err@g.us",
+    triggerMsgId: "trig_err_age",
+    sessionId: "ses_buried_err",
+    turnId: "t_err_age",
+    nowFn: () => now2
+  });
+
+  await fbErrAge.start();
+  await new Promise((r) => setTimeout(r, 35));
+  now2 += 61_000;
+  await fbErrAge.finish({ ok: false, errorMessage: "boom" });
+
+  assert.equal(calls2.filter((c) => c.method === "edit_message").length, 0);
+  assert.equal(calls2.find((c) => c.method === "delete_message")?.params?.messageId, "err2_msg_1");
+  const errSend = calls2.filter((c) => c.method === "send_message")[1];
+  assert.equal(errSend?.params?.quoteMessageId, "trig_err_age");
+  assert.ok(errSend?.params?.text.includes("boom"));
+  assert.equal(db.findSessionByBotMessageId("err2_msg_2")?.sessionId, "ses_buried_err");
+
+  // 3. Fail-safe when DB helper throws -> does not crash, falls back safely to normal edit when < 60s
+  const brokenDb = {
+    getLatestMessageRowId() {
+      return 10;
+    },
+    countMessagesAfterRowId() {
+      throw new Error("SQLITE_BUSY simulated");
+    },
+    bindBotMessageToSession() {}
+  };
+  let now3 = 300_000;
+  let seq3 = 1;
+  const calls3 = [];
+  const fbFailSafe = new TurnFeedbackController({
+    gatewayCall: async (method, params) => {
+      calls3.push({ method, params });
+      if (method === "send_message") return { ok: true, messageId: `fs_msg_${seq3++}` };
+      return { ok: true };
+    },
+    db: brokenDb,
+    config: {
+      enableLiveStatusBubble: true,
+      thinkingBubbleDelayMs: 15,
+      statusEditThrottleMs: 10
+    },
+    chatJid: "g_fs@g.us",
+    triggerMsgId: "trig_fs",
+    sessionId: "ses_fs",
+    turnId: "t_fs",
+    nowFn: () => now3
+  });
+
+  await fbFailSafe.start();
+  await new Promise((r) => setTimeout(r, 35));
+  now3 += 5_000;
+  await fbFailSafe.finish({ ok: true, stdout: "Tetap aman walau DB error" });
+
+  assert.ok(calls3.find((c) => c.method === "edit_message"), "Should fall back safely to in-place edit");
+  assert.equal(calls3.find((c) => c.method === "delete_message"), undefined);
+
+  // 4. Config env defaults & custom overrides
+  const defaultCfg = loadConfig({});
+  assert.equal(defaultCfg.statusBubbleBuriedThreshold, 3);
+  assert.equal(defaultCfg.statusBubbleMaxEditAgeMs, 60000);
+  const customCfg = loadConfig({
+    STATUS_BUBBLE_BURIED_THRESHOLD: "5",
+    STATUS_BUBBLE_MAX_EDIT_AGE_MS: "90000"
+  });
+  assert.equal(customCfg.statusBubbleBuriedThreshold, 5);
+  assert.equal(customCfg.statusBubbleMaxEditAgeMs, 90000);
+
+  db.close();
 });
