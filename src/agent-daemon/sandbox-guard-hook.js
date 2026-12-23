@@ -17,6 +17,7 @@
  */
 
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -642,56 +643,145 @@ export function evaluateToolPolicy(payload, env = process.env, livePolicy = null
   return { decision: "allow" };
 }
 
-async function fetchLiveTurnPolicy(env) {
-  const token = String(env.AGY_SESSION_TOKEN || "").trim();
-  if (!token) return null;
-  const port = String(env.INTERNAL_BRIDGE_PORT || "39173").replace(/\D/g, "") || "39173";
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 400);
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/internal/turn-policy`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${token}` },
-      signal: controller.signal
-    });
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    const data = await res.json();
-    return data?.ok ? data : null;
-  } catch {
-    clearTimeout(timer);
-    return null;
-  }
+/**
+ * Lightweight native `node:http` loopback JSON request (no `undici`/`fetch` lazy-load overhead
+ * and immune to `HTTP_PROXY` env vars) so parallel PreToolUse hook spawns finish in ~40-120ms
+ * instead of tripping timeouts under CPU contention.
+ */
+function requestBridgeJson({ port, reqPath, method = "GET", token, body = null, timeoutMs = 2500 }) {
+  return new Promise((resolve, reject) => {
+    const payloadStr = body !== null ? JSON.stringify(body) : null;
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Connection: "close"
+    };
+    if (payloadStr !== null) {
+      headers["Content-Type"] = "application/json";
+      headers["Content-Length"] = Buffer.byteLength(payloadStr);
+    }
+
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port: Number(port),
+        path: reqPath,
+        method,
+        headers,
+        agent: false
+      },
+      (res) => {
+        let raw = "";
+        res.setEncoding("utf-8");
+        res.on("data", (chunk) => {
+          raw += chunk;
+        });
+        res.on("end", () => {
+          let parsed = null;
+          if (raw) {
+            try {
+              parsed = JSON.parse(raw);
+            } catch {
+              parsed = null;
+            }
+          }
+          finish(null, { status: res.statusCode || 0, data: parsed });
+        });
+        res.on("error", (err) => finish(err));
+      }
+    );
+
+    const hardTimer = setTimeout(() => {
+      const err = new Error(`bridge_timeout_${timeoutMs}ms`);
+      err.code = "ETIMEDOUT";
+      req.destroy(err);
+      finish(err);
+    }, timeoutMs);
+    if (hardTimer.unref) hardTimer.unref();
+
+    req.on("error", (err) => finish(err));
+    if (payloadStr !== null) req.write(payloadStr);
+    req.end();
+  });
 }
 
-async function reportHookDenial(env, payload, result) {
+export function buildFailClosedPolicy(env = process.env) {
+  const rawMode = String(env.AGY_SESSION_MODE || "").trim().toLowerCase();
+  const blockShellOnFailClosed =
+    rawMode === "elevated" ||
+    rawMode === "announcer_setup" ||
+    rawMode === "announcer_runtime";
+  return {
+    effectiveTier: "sandboxed",
+    sessionTier: "sandboxed",
+    denyBotKitchen: true,
+    allowShell: !blockShellOnFailClosed,
+    failClosed: true
+  };
+}
+
+export async function fetchLiveTurnPolicy(env = process.env, { timeoutMs = 2500 } = {}) {
+  const token = String(env.AGY_SESSION_TOKEN || "").trim();
+  if (!token) return { policy: null, error: "missing_token" };
+  const port = String(env.INTERNAL_BRIDGE_PORT || "39173").replace(/\D/g, "") || "39173";
+
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await requestBridgeJson({
+        port,
+        reqPath: "/internal/turn-policy",
+        method: "GET",
+        token,
+        timeoutMs
+      });
+      if (res.status >= 200 && res.status < 300 && res.data?.ok) {
+        return { policy: res.data, error: null };
+      }
+      // Auth/scope errors (401/403/404) are deterministic; do not retry
+      return { policy: null, error: `http_${res.status}` };
+    } catch (err) {
+      lastError = err?.code || err?.message || "request_failed";
+      const transient = ["ECONNRESET", "EPIPE", "ETIMEDOUT"].includes(err?.code);
+      if (!transient || attempt === 1) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+  }
+  return { policy: null, error: lastError };
+}
+
+async function reportHookDenial(env, payload, result, { failClosed = false, policyError = null } = {}) {
   const token = String(env.AGY_SESSION_TOKEN || "").trim();
   if (!token) return;
   const port = String(env.INTERNAL_BRIDGE_PORT || "39173").replace(/\D/g, "") || "39173";
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 250);
   try {
     const toolName = String(payload?.toolCall?.name || "unknown");
     const args = payload?.toolCall?.args || {};
     const targetSummary =
       args.Path || args.path || args.TargetFile || args.CommandLine || args.command || "";
-    await fetch(`http://127.0.0.1:${port}/internal/hook-audit`, {
+    await requestBridgeJson({
+      port,
+      reqPath: "/internal/hook-audit",
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
+      token,
+      body: {
         toolName,
         target: String(targetSummary).slice(0, 180),
-        reason: result.reason || "denied_by_hook"
-      }),
-      signal: controller.signal
+        reason: result.reason || "denied_by_hook",
+        ...(failClosed ? { failClosed: true, policyError: policyError || "bridge_policy_unavailable" } : {})
+      },
+      timeoutMs: 800
     });
   } catch {
     // Never block hook output on audit reporting failures
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -709,21 +799,24 @@ if (isMain) {
     try {
       const payload = raw.trim() ? JSON.parse(raw) : {};
       let livePolicy = null;
+      let usedFailClosed = false;
+      let policyError = null;
       if (process.env.AGY_SESSION_TOKEN) {
-        livePolicy = await fetchLiveTurnPolicy(process.env);
+        const fetched = await fetchLiveTurnPolicy(process.env);
+        livePolicy = fetched.policy;
+        policyError = fetched.error;
         if (!livePolicy) {
           // Fail-closed: if bridge policy query fails on a bot process, force strictest sandboxed mode
-          livePolicy = {
-            effectiveTier: "sandboxed",
-            sessionTier: "sandboxed",
-            denyBotKitchen: true,
-            allowShell: true
-          };
+          usedFailClosed = true;
+          livePolicy = buildFailClosedPolicy(process.env);
         }
       }
       const result = evaluateToolPolicy(payload, process.env, livePolicy);
       if (result.decision === "deny" && process.env.AGY_SESSION_TOKEN) {
-        await reportHookDenial(process.env, payload, result);
+        await reportHookDenial(process.env, payload, result, {
+          failClosed: usedFailClosed,
+          policyError
+        });
       }
       process.stdout.write(JSON.stringify(result) + "\n");
     } catch (err) {

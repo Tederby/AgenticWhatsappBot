@@ -446,10 +446,18 @@ export class BridgeServer {
         const toolName = String(body.toolName || "unknown");
         const target = String(body.target || "").slice(0, 180);
         const reason = String(body.reason || "denied_by_hook");
+        const failClosed = Boolean(body.failClosed);
+        const policyError = body.policyError ? String(body.policyError).slice(0, 80) : null;
         this._audit(ctx, eff, {
           channel: "hook",
           action: `hook_deny:${toolName}`,
-          paramsSummary: { toolName, target, sessionTier: eff.sessionTier, effectiveTier: eff.effectiveTier },
+          paramsSummary: {
+            toolName,
+            target,
+            sessionTier: eff.sessionTier,
+            effectiveTier: eff.effectiveTier,
+            ...(failClosed ? { failClosed: true, policyError } : {})
+          },
           outcome: "denied",
           reason
         });
