@@ -251,17 +251,17 @@ test("resolveRetryMessage enforces fromMe, TTL age cap, and defensive rawMsg tex
     timestamp: now - 60_000
   });
 
-  // 2. Old bot message (> 24h) -> MUST NOT be returned for Signal retry
+  // 2. Old bot message (> 15m) -> MUST NOT be returned for Signal retry
   db.insertMessage({
-    id: "BOT_OLD_2D",
+    id: "BOT_OLD_20M",
     chatJid: "g1@g.us",
     senderJid: "bot@s.whatsapp.net",
     fromMe: true,
     isGroup: true,
-    text: "Jawaban 2 hari lalu",
-    rawKey: { remoteJid: "g1@g.us", fromMe: true, id: "BOT_OLD_2D" },
-    rawMsg: { conversation: "Jawaban 2 hari lalu" },
-    timestamp: now - 48 * 60 * 60 * 1000
+    text: "Jawaban 20 menit lalu",
+    rawKey: { remoteJid: "g1@g.us", fromMe: true, id: "BOT_OLD_20M" },
+    rawMsg: { conversation: "Jawaban 20 menit lalu" },
+    timestamp: now - 20 * 60 * 1000
   });
 
   // 3. Inbound user message (fromMe=false) -> MUST NOT be returned
@@ -282,7 +282,7 @@ test("resolveRetryMessage enforces fromMe, TTL age cap, and defensive rawMsg tex
   assert.equal(synced?.extendedTextMessage?.contextInfo?.stanzaId, "USER_Q1");
   assert.equal(synced?.messageContextInfo?.messageSecret, "sec-fresh");
 
-  assert.equal(resolveRetryMessage({ key: { id: "BOT_OLD_2D" }, messageStore, db, now }), undefined);
+  assert.equal(resolveRetryMessage({ key: { id: "BOT_OLD_20M" }, messageStore, db, now }), undefined);
   assert.equal(resolveRetryMessage({ key: { id: "INBOUND_1" }, messageStore, db, now }), undefined);
 
   // 4. Plain non-quoted text edit cleans stale mentionedJid when mentions are removed

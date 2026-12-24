@@ -223,7 +223,7 @@ export function resolveMentionsList(text = "", mentions = [], resolver = null) {
   return resolved;
 }
 
-export const DEFAULT_RETRY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_RETRY_MAX_AGE_MS = 15 * 60 * 1000;
 
 /**
  * Rebuilds a WhatsApp text protobuf payload after an in-place edit while preserving
@@ -275,7 +275,7 @@ export function buildUpdatedTextProtoMessage(existingProtoMsg, text, uniqueMenti
  * Resolves an outbound message payload for Baileys Signal retry receipts (`getMessage`).
  * Guards against:
  * - re-transmitting non-bot (`fromMe: false`) messages,
- * - re-transmitting stale historical messages older than `maxAgeMs` (default 24h),
+ * - re-transmitting stale historical messages older than `maxAgeMs` (default 15m),
  * - re-transmitting pre-edit placeholder text if `rawMsg` ever lagged behind `row.text`.
  */
 export function resolveRetryMessage({
