@@ -10,7 +10,11 @@
  *   Owner/Mod RBAC Control Plane, cross-chat management via `--chat <jid>`, audit trail, and DM alerts.
  */
 
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import os from "node:os";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import config, {
   MODEL_SHORTCUTS,
   ensureDirectories,
@@ -915,15 +919,37 @@ async function handleBuiltinCommand(msg, route) {
 
     if (sub === "list") {
       try {
-        const res = spawnSync(config.agyBin, ["models"], { encoding: "utf-8", timeout: 10000 });
-        const out = (res.stdout || res.stderr || "").trim();
+        const { stdout } = await execFileAsync(config.agyBin, ["models"], {
+          encoding: "utf-8",
+          timeout: 20000,
+          maxBuffer: 1024 * 1024,
+          cwd: os.tmpdir()
+        });
+        const cleaned = String(stdout || "")
+          .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
+          .replace(/\r/g, "")
+          .trim();
         await reply(
-          out
-            ? `*📋 Daftar Model Tersedia (\`agy models\`):*\n\`\`\`\n${out.slice(0, 3000)}\n\`\`\``
-            : `ℹ️ Gagal membaca daftar model. Shortcut tersedia: \`low\`, \`medium\`, \`high\`.`
+          cleaned
+            ? `*📋 Daftar Model Tersedia (\`agy models\`):*\n\`\`\`\n${cleaned.slice(0, 3000)}\n\`\`\``
+            : `ℹ️ Daftar model kosong. Shortcut tersedia: \`low\`, \`medium\`, \`high\`.`
         );
       } catch (err) {
-        await reply(`❌ Gagal menjalankan \`agy models\`: ${err.message}`);
+        const fallbackOut = String(err?.stdout || "")
+          .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
+          .replace(/\r/g, "")
+          .trim();
+        if (fallbackOut) {
+          await reply(`*📋 Daftar Model Tersedia (\`agy models\`):*\n\`\`\`\n${fallbackOut.slice(0, 3000)}\n\`\`\``);
+        } else {
+          const reason = err?.killed || err?.code === "ETIMEDOUT"
+            ? "timeout (>20 detik)"
+            : (err?.stderr || err?.message || "unknown error").trim().slice(0, 200);
+          logger.warn({ err: err?.message, code: err?.code, killed: err?.killed }, "[model] Failed to list agy models");
+          await reply(
+            `❌ Gagal menjalankan \`agy models\` (${reason}).\nShortcut tersedia: \`low\`, \`medium\`, \`high\`.`
+          );
+        }
       }
       return;
     }
