@@ -815,6 +815,9 @@ export class SessionManager {
 
       let prompt;
       if (isFirstTurn) {
+        if (promptText && !runtime.firstUserPrompt) {
+          runtime.firstUserPrompt = String(promptText).replace(/\s+/g, " ").trim();
+        }
         const recentOverviews = this.db.getRecentOverviews(
           runtime.chatJid,
           3,
@@ -911,6 +914,9 @@ export class SessionManager {
       runtime.resumedFromCold = false;
       runtime.turnCount++;
       runtime.lastActiveAt = Date.now();
+      if (result?.ok && typeof result.stdout === "string" && result.stdout.trim()) {
+        runtime.lastBotReply = result.stdout.replace(/\s+/g, " ").trim().slice(0, 160);
+      }
       const resolvedConvId = result?.conversationId || runtime.proc.conversationId || runtime.agyConversationId || null;
       if (resolvedConvId) runtime.agyConversationId = resolvedConvId;
       this.db.touchSession(runtime.sessionId, {
@@ -1154,8 +1160,23 @@ export class SessionManager {
       "[session-manager] Expiring session"
     );
 
-    // 1. Optional compact micro-summary while process is warm & idle
-    if (!skipSummary && runtime.turnCount >= 1 && !runtime.proc.closed && !runtime.proc.busy) {
+    // 1. Optional compact micro-summary:
+    //    - 1-turn sessions: deterministic 0-token overview from initial prompt (avoids an extra LLM turn)
+    //    - Multi-turn (>=2) sessions: warm LLM micro-summary while process is idle
+    if (!skipSummary && runtime.turnCount === 1) {
+      const basePrompt = String(runtime.firstUserPrompt || "").trim();
+      if (basePrompt) {
+        const topic = basePrompt.slice(0, 50);
+        const replySnippet = runtime.lastBotReply ? ` -> ${runtime.lastBotReply.slice(0, 140)}` : "";
+        const summary = `${basePrompt.slice(0, 160)}${replySnippet}`.slice(0, 320);
+        this.db.saveSessionOverview({
+          sessionId: runtime.sessionId,
+          chatJid: runtime.chatJid,
+          topic,
+          summary
+        });
+      }
+    } else if (!skipSummary && runtime.turnCount >= 2 && !runtime.proc.closed && !runtime.proc.busy) {
       try {
         this.bridgeServer.setTokenDisabled(runtime.proc.processToken, true);
         const sumRes = await runtime.proc.sendTurn(buildCompactSummaryPrompt(), {

@@ -120,13 +120,27 @@ test("SessionManager runs parallel !agent sessions, summarizes before TTL purge,
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(concurrentPeak, 2, "Both !agent sessions in the same group must run in parallel");
 
-    // Expire session 1 -> captures compact overview & marks expired_unnotified
+    // Expire 1-turn session 1 -> captures deterministic 0-token overview & marks expired_unnotified
     await mgr.expireSession(r1.sessionId, { reason: "ttl_idle" });
     assert.equal(db.getSession(r1.sessionId).status, "expired_unnotified");
 
-    const overviews = db.getRecentOverviews("group@g.us", 5);
-    assert.equal(overviews.length, 1);
-    assert.equal(overviews[0].topic, "Uji paralel");
+    const overviewsAfter1 = db.getRecentOverviews("group@g.us", 5);
+    assert.equal(overviewsAfter1.length, 1);
+    assert.equal(overviewsAfter1[0].topic, "Tugas A");
+
+    // Send a 2nd turn on session 2 -> multi-turn expiry uses warm LLM micro-summary
+    const f2 = await mgr.continueSession(
+      r2.sessionId,
+      { id: "u2_b", chatJid: "group@g.us", senderJid: "b@s.whatsapp.net", senderName: "Budi", isGroup: true, isOwner: false },
+      { promptText: "Lanjutan tugas B" }
+    );
+    assert.equal(f2.ok, true);
+    await new Promise((r) => setTimeout(r, 150));
+
+    await mgr.expireSession(r2.sessionId, { reason: "ttl_idle" });
+    const overviewsAfter2 = db.getRecentOverviews("group@g.us", 5);
+    assert.equal(overviewsAfter2.length, 2);
+    assert.ok(overviewsAfter2.some((o) => o.topic === "Uji paralel"));
   } finally {
     await mgr.shutdownAll();
     db.close();
