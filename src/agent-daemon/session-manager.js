@@ -820,6 +820,7 @@ export class SessionManager {
           3,
           24 * 60 * 60 * 1000
         );
+        const chatPersona = this.db.getChatSettings(runtime.chatJid)?.persona || null;
         prompt = buildInitialSessionPrompt({
           msg: msgWithRole,
           promptText,
@@ -829,6 +830,7 @@ export class SessionManager {
           groupRoles,
           recentOverviews,
           memoryContext,
+          chatPersona,
           projectsDir: this.config.projectsDir,
           announcerResumeNote
         });
@@ -879,6 +881,7 @@ export class SessionManager {
           this.bridgeServer.setTokenTurnSender(runtime.proc.processToken, turnSenderPayload);
 
           const recentOverviews = this.db.getRecentOverviews(runtime.chatJid, 3, 24 * 60 * 60 * 1000);
+          const fallbackPersona = this.db.getChatSettings(runtime.chatJid)?.persona || null;
           const fallbackPrompt = buildInitialSessionPrompt({
             msg: msgWithRole,
             promptText,
@@ -888,6 +891,7 @@ export class SessionManager {
             groupRoles,
             recentOverviews,
             memoryContext,
+            chatPersona: fallbackPersona,
             projectsDir: this.config.projectsDir,
             announcerResumeNote:
               announcerResumeNote ||

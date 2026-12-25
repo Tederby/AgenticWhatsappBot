@@ -11,10 +11,10 @@
  */
 
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
 import config, {
   MODEL_SHORTCUTS,
   ensureDirectories,
@@ -51,6 +51,8 @@ import {
   parseGateCommandArgs
 } from "./approval-gate.js";
 import { routeIncomingMessage } from "./router.js";
+import { buildLogsReply, collectLogs, parseLogsArgs } from "./log-viewer.js";
+import { handlePersonaCommand } from "./persona.js";
 import {
   handleGroupParticipantsUpdate,
   handleTriggerCommand
@@ -71,6 +73,7 @@ import { PlaywrightLazyProxy } from "./playwright-proxy.js";
 ensureDirectories(config);
 const logger = createLogger("agent-daemon");
 const db = new BotDatabase(config.botDbPath);
+const execFileAsync = promisify(execFile);
 const startedAt = Date.now();
 
 // Transition previously active DB sessions with saved conversationId -> 'cold' so they survive restarts
@@ -308,8 +311,11 @@ async function handleBuiltinCommand(msg, route) {
       `• \`${p}announcer-save\` / \`${p}aktif\` — Tutup sesi setup & aktifkan Announcer.`,
       `• \`${p}announce <topik/link/media>\` — Terbitkan pengumuman on-demand ke target adminmu.`,
       ...(msg.isGroup
-        ? [`• \`${p}trigger [welcome|goodbye|status|reset]\` — Atur pesan otomatis masuk/keluar grup _(Admin Grup / Mod / Owner)_.`]
-        : []),
+        ? [
+            `• \`${p}trigger [welcome|goodbye|status|reset]\` — Atur pesan otomatis masuk/keluar grup _(Admin Grup / Mod / Owner)_.`,
+            `• \`${p}persona [<gaya bahasa>|reset]\` — Atur gaya bicara/persona bot khusus grup ini _(Admin Grup / Mod / Owner)_.`
+          ]
+        : [`• \`${p}persona [<gaya bahasa>|reset]\` — Lihat/atur gaya bicara/persona khusus chat ini.`]),
       `• \`${p}end\` / \`${p}cancel\` — Menghentikan/menutup sesi aktif milikmu (membatalkan setup tanpa mengaktifkan draft).`
     ];
 
@@ -324,6 +330,7 @@ async function handleBuiltinCommand(msg, route) {
       lines.push(`• \`${p}groupstatus [--chat <jid>] [members|admins|off|reset]\` — Kebijakan Story Grup.`);
       lines.push(`• \`${p}memory [--chat <jid>] [list|del|clear]\` & \`${p}schedules [--chat <jid>] [list|cancel]\` — Kelola memori & jadwal lintas-chat.`);
       lines.push(`• \`${p}trigger [--chat <groupJid>] ...\` — Atur welcome/goodbye grup dari DM/grup.`);
+      lines.push(`• \`${p}persona [--chat <jid>] [<teks>|reset]\` — Atur/reset persona bot per chat.`);
       lines.push(`• \`${p}status\` / \`${p}sessions\` / \`${p}usage [refresh|raw]\` / \`${p}audit\` — Monitoring, kuota agy, & jejak aksi milikmu.`);
     }
 
@@ -350,6 +357,8 @@ async function handleBuiltinCommand(msg, route) {
       lines.push(`• \`${p}mute [jid]\` / \`${p}unmute [jid]\` — Bisukan/aktifkan bot di chat target.`);
       lines.push(`• \`${p}blockuser <@tag|nomor>\` / \`${p}unblockuser\` — Blokir/buka user secara global.`);
       lines.push(`• \`${p}access [open|whitelist|allow [jid]|disallow [jid]]\` — Atur mode akses global/whitelist.`);
+      lines.push(`• \`${p}logs [gateway|daemon|all] [lines] [level] [filter] [--file]\` — Baca tail log JSONL produksi (inline / dokumen .txt).`);
+      lines.push(`• \`${p}persona [--chat <jid>] [<teks>|reset]\` — Atur/reset persona bot per chat.`);
       lines.push(`• \`${p}status\` / \`${p}sessions\` / \`${p}usage [refresh|raw]\` / \`${p}vps\` / \`${p}flush [dry-run]\` — Status, sesi aktif, kuota agy, monitor VPS, dan bersihkan history agy.`);
     }
     await reply(lines.join("\n"));
@@ -896,6 +905,68 @@ async function handleBuiltinCommand(msg, route) {
     return;
   }
 
+  if (command === "logs") {
+    const parsedArgs = parseLogsArgs(args);
+    try {
+      const result = collectLogs({
+        logsDir: config.logsDir,
+        targets: parsedArgs.targets,
+        lines: parsedArgs.lines,
+        minLevel: parsedArgs.minLevel,
+        query: parsedArgs.query
+      });
+      const built = buildLogsReply({ parsedArgs, result, prefix: prefix || "!" });
+      auditCommand(msg, roleInfo, {
+        action: "cmd_logs",
+        paramsSummary: {
+          target: parsedArgs.targetKey,
+          lines: parsedArgs.lines,
+          level: parsedArgs.minLevelName,
+          query: parsedArgs.query || null,
+          asFile: built.sendAsFile
+        },
+        outcome: "allowed"
+      });
+
+      if (built.sendAsFile) {
+        const tmpDir = config.tempMediaDir || os.tmpdir();
+        if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
+        const tmpPath = path.join(tmpDir, built.fileName);
+        fs.writeFileSync(tmpPath, built.fileContent, "utf-8");
+        try {
+          await gatewayCall(
+            "send_media",
+            {
+              to: msg.chatJid,
+              filePath: tmpPath,
+              fileName: built.fileName,
+              mimetype: "text/plain",
+              asDocument: true,
+              caption: built.caption,
+              quotedKey: msg.key
+            },
+            30000
+          );
+        } finally {
+          try {
+            if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+          } catch {}
+        }
+      } else {
+        await reply(built.chatText);
+      }
+    } catch (err) {
+      auditCommand(msg, roleInfo, {
+        action: "cmd_logs",
+        paramsSummary: { target: parsedArgs.targetKey, lines: parsedArgs.lines },
+        outcome: "error",
+        reason: err?.message || "logs_read_failed"
+      });
+      await reply(`❌ Gagal membaca log: ${err?.message || "unknown error"}`);
+    }
+    return;
+  }
+
   if (command === "model") {
     const { targetChatJid, restArgs, invalidChatArg } = extractChatFlag(args);
     if (invalidChatArg) {
@@ -1383,6 +1454,22 @@ async function handleBuiltinCommand(msg, route) {
 
   if (command === "trigger") {
     await handleTriggerCommand({ args, prefix, msg, db, config, gatewayCall, reply });
+    return;
+  }
+
+  if (command === "persona") {
+    await handlePersonaCommand({
+      args,
+      prefix: prefix || "!",
+      msg,
+      db,
+      config,
+      gatewayCall,
+      ownerAlerts,
+      auditCommand,
+      historyCleaner,
+      reply
+    });
     return;
   }
 

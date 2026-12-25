@@ -157,6 +157,7 @@ export class BotDatabase {
         model TEXT,
         effort TEXT,
         group_status_policy TEXT,
+        persona TEXT,
         updated_at INTEGER NOT NULL
       );
 
@@ -433,6 +434,9 @@ export class BotDatabase {
     if (!chatSettingsCols.some((c) => c.name === "group_status_policy")) {
       this.db.exec(`ALTER TABLE chat_settings ADD COLUMN group_status_policy TEXT`);
     }
+    if (!chatSettingsCols.some((c) => c.name === "persona")) {
+      this.db.exec(`ALTER TABLE chat_settings ADD COLUMN persona TEXT`);
+    }
     const sessionCols = this.db.prepare(`PRAGMA table_info(sessions)`).all();
     if (!sessionCols.some((c) => c.name === "session_tier")) {
       this.db.exec(`ALTER TABLE sessions ADD COLUMN session_tier TEXT NOT NULL DEFAULT 'sandboxed'`);
@@ -681,11 +685,16 @@ export class BotDatabase {
     beforeMessageId = null,
     before = 5,
     after = 2,
-    limit = 10
+    limit = 10,
+    sinceMinutes = null
   }) {
-    const safeLimit = Math.max(1, Math.min(Number(limit) || 10, 50));
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 10, 100));
     const safeBefore = Math.max(0, Math.min(Number(before) || 5, 30));
     const safeAfter = Math.max(0, Math.min(Number(after) || 2, 20));
+    const safeSinceMinutes =
+      sinceMinutes !== null && sinceMinutes !== undefined && Number(sinceMinutes) > 0
+        ? Math.max(1, Math.min(Number(sinceMinutes), 10080))
+        : null;
     const chatClause = this._buildChatJidClause(chatJid, "chat_jid");
 
     if (aroundMessageId) {
@@ -734,6 +743,20 @@ export class BotDatabase {
           .reverse();
         return rows.map((r) => this._formatMessageRow(r, false));
       }
+    }
+
+    if (safeSinceMinutes) {
+      const sinceTs = Date.now() - safeSinceMinutes * 60 * 1000;
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM messages
+           WHERE ${chatClause.sql} AND timestamp >= ?
+           ORDER BY timestamp DESC, rowid DESC
+           LIMIT ?`
+        )
+        .all(...chatClause.params, sinceTs, safeLimit)
+        .reverse();
+      return rows.map((r) => this._formatMessageRow(r, false));
     }
 
     const rows = this.db
@@ -1270,7 +1293,8 @@ export class BotDatabase {
         allowed: false,
         model: null,
         effort: null,
-        groupStatusPolicy: null
+        groupStatusPolicy: null,
+        persona: null
       };
     }
     return {
@@ -1280,6 +1304,7 @@ export class BotDatabase {
       model: row.model || null,
       effort: row.effort || null,
       groupStatusPolicy: row.group_status_policy || null,
+      persona: row.persona || null,
       updatedAt: row.updated_at
     };
   }
@@ -1292,18 +1317,20 @@ export class BotDatabase {
       model: patch.model !== undefined ? patch.model : current.model,
       effort: patch.effort !== undefined ? patch.effort : current.effort,
       groupStatusPolicy:
-        patch.groupStatusPolicy !== undefined ? patch.groupStatusPolicy : current.groupStatusPolicy
+        patch.groupStatusPolicy !== undefined ? patch.groupStatusPolicy : current.groupStatusPolicy,
+      persona: patch.persona !== undefined ? patch.persona : current.persona
     };
     this.db
       .prepare(
-        `INSERT INTO chat_settings(chat_jid, muted, allowed, model, effort, group_status_policy, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO chat_settings(chat_jid, muted, allowed, model, effort, group_status_policy, persona, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(chat_jid) DO UPDATE SET
            muted = excluded.muted,
            allowed = excluded.allowed,
            model = excluded.model,
            effort = excluded.effort,
            group_status_policy = excluded.group_status_policy,
+           persona = excluded.persona,
            updated_at = excluded.updated_at`
       )
       .run(
@@ -1313,6 +1340,7 @@ export class BotDatabase {
         next.model,
         next.effort,
         next.groupStatusPolicy,
+        next.persona,
         Date.now()
       );
     return this.getChatSettings(chatJid);

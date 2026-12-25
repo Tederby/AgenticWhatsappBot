@@ -289,7 +289,8 @@ server.tool(
     beforeMessageId: z.string().optional().describe("Message ID cursor to paginate further back in history"),
     before: z.number().int().min(0).max(30).default(5).describe("Number of messages before aroundMessageId"),
     after: z.number().int().min(0).max(20).default(2).describe("Number of messages after aroundMessageId"),
-    limit: z.number().int().min(1).max(50).default(10).describe("Max messages when fetching latest or beforeMessageId")
+    limit: z.number().int().min(1).max(100).default(10).describe("Max messages when fetching latest, sinceMinutes, or beforeMessageId (up to 100)"),
+    sinceMinutes: z.number().int().min(1).max(10080).optional().describe("Optional lookback window in minutes (e.g. 180 for last 3 hours) when fetching recent chat context in a single call")
   },
   async (params) => {
     const res = await callBridge("/chat-context", "POST", params);

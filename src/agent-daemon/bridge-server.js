@@ -1187,7 +1187,8 @@ export class BridgeServer {
           beforeMessageId: body.beforeMessageId || null,
           before: body.before ?? 5,
           after: body.after ?? 2,
-          limit: body.limit ?? 10
+          limit: body.limit ?? 10,
+          sinceMinutes: body.sinceMinutes ?? null
         });
         return this._json(res, 200, { ok: true, chatJid: effectiveChat, count: rows.length, messages: rows });
       }
