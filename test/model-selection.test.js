@@ -10,9 +10,9 @@ import {
 } from "../src/shared/config.js";
 import { buildAgySpawnArgs } from "../src/agent-daemon/agy-pool.js";
 
-test("loadConfig defaults to gemini-4-hydrogen-medium with no forced --effort", () => {
+test("loadConfig defaults to gemini-helium-medium with no forced --effort", () => {
   const cfg = loadConfig({});
-  assert.equal(cfg.defaultModel, "gemini-4-hydrogen-medium");
+  assert.equal(cfg.defaultModel, "gemini-helium-medium");
   assert.equal(cfg.defaultEffort, null);
 
   // Legacy .env that sets BOTH suffixed DEFAULT_MODEL and DEFAULT_EFFORT must not conflict
@@ -163,9 +163,9 @@ test("buildAgySpawnArgs never emits conflicting --effort alongside suffixed --mo
 });
 
 test("MODEL_SHORTCUTS and formatModelLabel stay clean and conflict-free", () => {
-  assert.deepEqual(MODEL_SHORTCUTS.low, { model: "gemini-4-hydrogen-low", effort: null });
-  assert.deepEqual(MODEL_SHORTCUTS.medium, { model: "gemini-4-hydrogen-medium", effort: null });
-  assert.deepEqual(MODEL_SHORTCUTS.high, { model: "gemini-4-hydrogen-high", effort: null });
+  assert.deepEqual(MODEL_SHORTCUTS.low, { model: "gemini-helium-medium", effort: null });
+  assert.deepEqual(MODEL_SHORTCUTS.medium, { model: "gemini-helium-medium", effort: null });
+  assert.deepEqual(MODEL_SHORTCUTS.high, { model: "gemini-helium-high", effort: null });
 
   assert.equal(formatModelLabel("gemini-4-hydrogen-medium", "medium"), "gemini-4-hydrogen-medium");
   assert.equal(formatModelLabel("gemini-4-neon", "high"), "gemini-4-neon (effort: high)");

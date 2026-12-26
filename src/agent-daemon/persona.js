@@ -6,7 +6,7 @@ import {
   resolveSenderRole
 } from "../shared/rbac.js";
 
-const DEFAULT_VALIDATOR_MODEL = "gemini-4-hydrogen-low";
+const DEFAULT_VALIDATOR_MODEL = "gemini-helium-medium";
 const SAFE_VALIDATOR_ENV_KEYS = new Set([
   "PATH",
   "HOME",

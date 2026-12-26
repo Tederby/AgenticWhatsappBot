@@ -280,7 +280,7 @@ export class SessionManager {
 
     const chatSettings = this.db.getChatSettings(msg.chatJid);
     const { model, effort } = isAnnouncerSetup
-      ? { model: this.config.announcerSetupModel || "gemini-4-neon-medium", effort: null }
+      ? { model: this.config.announcerSetupModel || "gemini-helium-medium", effort: null }
       : resolveChatModel(chatSettings, this.config);
 
     const sessionId = isAnnouncerSetup
@@ -430,7 +430,7 @@ export class SessionManager {
         const model =
           source.model ||
           (source.sessionTier === "announcer_setup"
-            ? this.config.announcerSetupModel || "gemini-4-neon-medium"
+            ? this.config.announcerSetupModel || "gemini-helium-medium"
             : this.config.defaultModel);
         const effort = source.effort ?? null;
         const resumeConvId = source.agyConversationId || dbSession?.agyConversationId || null;

@@ -289,13 +289,13 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
     env.DEFAULT_MODEL ||
     env.WORKER_MODEL ||
     env.AGY_MODEL ||
-    "gemini-4-hydrogen-medium"
+    "gemini-helium-medium"
   ).trim();
   const rawEffort = (env.DEFAULT_EFFORT || env.WORKER_EFFORT || env.AGY_EFFORT || "")
     .trim()
     .toLowerCase();
   const normalizedDefault = normalizeModelSelection(rawDefaultModel, rawEffort || null);
-  const defaultModel = normalizedDefault.model || "gemini-4-hydrogen-medium";
+  const defaultModel = normalizedDefault.model || "gemini-helium-medium";
   const defaultEffort = normalizedDefault.effort;
 
   const rawHistoryMode = (env.AGY_HISTORY_MODE || "auto").trim().toLowerCase();
@@ -415,8 +415,8 @@ export function loadConfig(env = process.env, rootDir = ROOT_DIR) {
     maxSchedulesPerUser: parseIntSafe(env.MAX_SCHEDULES_PER_USER, 5, 1),
     maxSchedulesPerChat: parseIntSafe(env.MAX_SCHEDULES_PER_CHAT, 15, 1),
 
-    announcerSetupModel: (env.ANNOUNCER_SETUP_MODEL || "gemini-4-neon-medium").trim(),
-    announcerPublishModel: (env.ANNOUNCER_PUBLISH_MODEL || "gemini-4-hydrogen-medium").trim(),
+    announcerSetupModel: (env.ANNOUNCER_SETUP_MODEL || "gemini-helium-medium").trim(),
+    announcerPublishModel: (env.ANNOUNCER_PUBLISH_MODEL || "gemini-helium-medium").trim(),
     announcerSetupTriggerWords: parseLowerList(env.ANNOUNCER_SETUP_TRIGGER_WORDS, ["announcer"]),
     announcerSaveTriggerWords: parseLowerList(env.ANNOUNCER_SAVE_TRIGGER_WORDS, ["announcer-save", "aktif"]),
     announcerOnDemandTriggerWords: parseLowerList(env.ANNOUNCER_ONDEMAND_TRIGGER_WORDS, ["announce"]),
@@ -497,9 +497,9 @@ export function ensureIpcSecret(cfg = config, env = process.env) {
 }
 
 export const MODEL_SHORTCUTS = {
-  low: { model: "gemini-4-hydrogen-low", effort: null },
-  medium: { model: "gemini-4-hydrogen-medium", effort: null },
-  high: { model: "gemini-4-hydrogen-high", effort: null }
+  low: { model: "gemini-helium-medium", effort: null },
+  medium: { model: "gemini-helium-medium", effort: null },
+  high: { model: "gemini-helium-high", effort: null }
 };
 
 export const config = loadConfig();

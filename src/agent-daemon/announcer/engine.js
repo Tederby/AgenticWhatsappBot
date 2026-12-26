@@ -380,7 +380,7 @@ export class AnnouncerEngine {
    * - Performs mandatory baseline seeding on first run (`seeded !== true`) so old articles are NEVER spammed.
    * - Queues newly found items during Quiet Hours or Cooldown until wake/ready time.
    * - Applies Burst Protection (merge into digest or cap per cycle).
-   * - Spawns ephemeral `gemini-4-hydrogen-medium` ONLY when genuine new items are ready to publish!
+   * - Spawns ephemeral `gemini-helium-medium` ONLY when genuine new items are ready to publish!
    */
   async _processWatcherJob(job, nowMs) {
     const wc = job.watcherConfig || {};

@@ -296,7 +296,7 @@ export function buildRuntimePublishPrompt({
 }
 
 /**
- * Ephemeral stateless publisher powered by `gemini-4-hydrogen-medium`.
+ * Ephemeral stateless publisher powered by `gemini-helium-medium`.
  * Spawns a throwaway `agy` worker, runs 1 turn, guarantees cleanup of worker + sandbox + agy brain history.
  */
 export class AnnouncerPublisher {
@@ -400,7 +400,7 @@ export class AnnouncerPublisher {
       });
     }
 
-    // 3. Spawn ephemeral throwaway agy process (gemini-4-hydrogen-medium, announcer_runtime)
+    // 3. Spawn ephemeral throwaway agy process (gemini-helium-medium, announcer_runtime)
     const runId = `annrun_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
     const sandboxDir = path.join(this.config.announcerRuntimeDir, runId);
     fs.mkdirSync(sandboxDir, { recursive: true });
@@ -420,7 +420,7 @@ export class AnnouncerPublisher {
       sessionId: runId,
       chatJid: validTargets[0].targetJid,
       sessionTier: "announcer_runtime",
-      model: this.config.announcerPublishModel || "gemini-4-hydrogen-medium",
+      model: this.config.announcerPublishModel || "gemini-helium-medium",
       effort: null,
       sandboxDir,
       announcerContext: {

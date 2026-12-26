@@ -315,7 +315,7 @@ test("ApprovalGate async flow: submit -> Owner DM alert -> atomic grant -> async
   assert.equal(gTool.ok, true);
   const toolExec = await gTool.executionPromise;
   assert.equal(toolExec.ok, true);
-  assert.equal(db.getChatSettings("modgroup@g.us").model, "gemini-4-hydrogen-high");
+  assert.equal(db.getChatSettings("modgroup@g.us").model, "gemini-helium-high");
   assert.equal(db.getApprovalRequest(subTool.request.id).status, "executed");
 
   // 4. Veto flow -> reuses slot #1 again, marks vetoed & notifies source chat
